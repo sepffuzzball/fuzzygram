@@ -31,8 +31,8 @@ use telegram::local_chats::{LocalChats, LocalChatsStore};
 use telegram::model::AuthState;
 use telegram::notifications::{AudioSoundPlayer, NotificationPolicy, Notifier, SoundPlayer};
 use telegram::privacy_prefs::{
-    FilterAction, FilterRule, FilterScope, MAX_FILTERS, MAX_PATTERN_CHARS, NotificationRedaction,
-    PrivacyPrefs,
+    FilterAction, FilterRule, FilterScope, KeywordAlert, MAX_FILTERS, MAX_KEYWORD_ALERTS,
+    MAX_PATTERN_CHARS, NotificationRedaction, PrivacyPrefs,
 };
 use telegram::session::TelegramSession;
 use telegram::settings_presets::{self, PresetsUi, SettingsSnapshot};
@@ -1485,6 +1485,10 @@ struct AppearanceUiState {
 /// A sentinel key used to store the "Add filter for all chats" draft's live compile
 /// error in [`FilterEditorUi::compile_errors`]. Never collides with a real rule id.
 const FILTER_EDITOR_DRAFT_KEY: u64 = u64::MAX;
+/// A sentinel key used to store the "Add alert for all chats" draft's live compile
+/// error in [`AlertEditorUi::compile_errors`]. Distinct from
+/// [`FILTER_EDITOR_DRAFT_KEY`] so the two editor error maps never collide.
+const ALERT_EDITOR_DRAFT_KEY: u64 = u64::MAX - 1;
 
 /// Transient UI state for the Settings > Privacy "Message filters" editor. This lives
 /// on the host (which owns the shared `Arc<PrivacyPrefs>`), so every edit is applied
@@ -1522,6 +1526,27 @@ impl Default for FilterEditorUi {
             draft_action: FilterAction::Hide,
         }
     }
+}
+
+/// Transient UI state for the Settings > Privacy "Keyword alerts" editor. Same
+/// contract as [`FilterEditorUi`] but alerts carry no action, so the draft holds no
+/// action field. Lives on the host, which owns the shared `Arc<PrivacyPrefs>`, so
+/// every edit is applied immediately via `Arc::make_mut`.
+#[derive(Default)]
+struct AlertEditorUi {
+    /// Per-alert pattern edit buffers, keyed by alert id. Never reset while typing.
+    pattern_buffers: BTreeMap<u64, String>,
+    /// Live compile errors keyed by alert id (plus [`ALERT_EDITOR_DRAFT_KEY`] for the
+    /// draft row). Recomputed on change only.
+    compile_errors: BTreeMap<u64, String>,
+    /// Whether the initial per-alert error pass has run once.
+    seeded: bool,
+    /// Draft pattern for "Add alert for all chats" (Global scope).
+    draft_pattern: String,
+    /// Draft "treat as regex" flag.
+    draft_is_regex: bool,
+    /// Draft "match case" flag.
+    draft_case_sensitive: bool,
 }
 
 struct TelegramApp {
@@ -1600,6 +1625,9 @@ struct TelegramApp {
     /// Transient UI state for the Settings > Privacy "Message filters" editor: per-rule
     /// pattern buffers, live compile errors, and the "Add filter for all chats" draft.
     filter_editor: FilterEditorUi,
+    /// Transient UI state for the Settings > Privacy "Keyword alerts" editor: per-alert
+    /// pattern buffers, live compile errors, and the "Add alert for all chats" draft.
+    alert_editor: AlertEditorUi,
     /// Tray preferences (show/minimize/close/start-minimized).
     tray_prefs: TrayPrefs,
     /// The running system tray, when it started successfully.
@@ -1734,6 +1762,7 @@ impl TelegramApp {
                 appearance_ui: AppearanceUiState::default(),
                 privacy: Arc::new(PrivacyPrefs::default()),
                 filter_editor: FilterEditorUi::default(),
+                alert_editor: AlertEditorUi::default(),
                 tray_prefs: TrayPrefs::default(),
                 tray: None,
                 window_visible: true,
@@ -1829,6 +1858,7 @@ impl TelegramApp {
             appearance_ui: AppearanceUiState::default(),
             privacy: Arc::new(PrivacyPrefs::default()),
             filter_editor: FilterEditorUi::default(),
+            alert_editor: AlertEditorUi::default(),
             tray_prefs: TrayPrefs::default(),
             tray: None,
             window_visible: true,
@@ -2568,6 +2598,7 @@ impl TelegramApp {
             appearance_ui: AppearanceUiState::default(),
             privacy: Arc::new(PrivacyPrefs::default()),
             filter_editor: FilterEditorUi::default(),
+            alert_editor: AlertEditorUi::default(),
             tray_prefs: TrayPrefs::default(),
             tray: None,
             window_visible: true,
@@ -2868,9 +2899,20 @@ impl TelegramApp {
             let is_active_account = slot == active;
             for notice in notices {
                 let is_open_chat = open_chat == Some(notice.chat_id);
+                // A keyword alert bypasses chat mute (unless a Hide filter suppressed
+                // it entirely), so an alerting message in a muted chat still notifies.
+                // Account mute, outgoing and the focused-open-chat suppression still
+                // apply unchanged.
+                let alert_bypasses_mute =
+                    notice.keyword_alert && notice.filter != FilterVerdict::Hide;
+                let effective_chat_muted = if alert_bypasses_mute {
+                    false
+                } else {
+                    notice.chat_muted
+                };
                 let decision = NotificationPolicy::should_notify(
                     account_muted,
-                    notice.chat_muted,
+                    effective_chat_muted,
                     notice.is_outgoing,
                     app_focused,
                     is_active_account,
@@ -2917,6 +2959,7 @@ impl TelegramApp {
                                 sender_name: notice.sender_name.clone(),
                                 text: notice.text.clone(),
                                 chat_hidden_locally: notice.chat_hidden_locally,
+                                keyword_alert: notice.keyword_alert,
                             },
                             &self.privacy,
                         )
@@ -3594,6 +3637,10 @@ impl TelegramApp {
             self.privacy_filters_ui(ui);
             ui.add_space(6.0);
         }
+        if self.settings_nav.entry_visible("privacy_keyword_alerts") {
+            self.privacy_keyword_alerts_ui(ui);
+            ui.add_space(6.0);
+        }
         let show_logout = self.settings_nav.entry_visible("log_out");
         let show_sessions = self.settings_nav.entry_visible("active_sessions");
         if let Some(session) = self.sessions.get_mut(&active) {
@@ -3925,6 +3972,243 @@ impl TelegramApp {
         self.filter_editor.draft_action = action;
     }
 
+    /// The Settings > Privacy "Keyword alerts" editor. Lists every keyword alert
+    /// (global, chat and topic-scoped) and applies each edit immediately to the shared
+    /// prefs via `Arc::make_mut`, exactly like [`Self::privacy_filters_ui`]. Compile
+    /// errors are recomputed only on a field change, never per frame.
+    fn privacy_keyword_alerts_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("Keyword alerts").strong());
+        ui.weak("Notify me about messages that match, even in muted chats.");
+        ui.weak(format!(
+            "{} of {} alerts",
+            self.privacy.keyword_alerts.len(),
+            MAX_KEYWORD_ALERTS
+        ));
+        ui.add_space(4.0);
+        // Seed the per-alert compile errors once: any alert already broken in the
+        // persisted prefs shows its error on first render, without recompiling.
+        if !self.alert_editor.seeded {
+            self.alert_editor.compile_errors.clear();
+            for alert in &self.privacy.keyword_alerts {
+                if !alert.enabled {
+                    continue;
+                }
+                if let Err(err) =
+                    Matcher::compile(&alert.pattern, alert.is_regex, alert.case_sensitive)
+                {
+                    self.alert_editor.compile_errors.insert(alert.id, err);
+                }
+            }
+            self.alert_editor.seeded = true;
+        }
+        let alerts: Vec<KeywordAlert> = self.privacy.keyword_alerts.clone();
+        if alerts.is_empty() {
+            ui.weak("No keyword alerts yet.");
+        } else {
+            egui::ScrollArea::vertical()
+                .max_height(300.0)
+                .show(ui, |ui| {
+                    for alert in &alerts {
+                        self.alert_settings_rule_row(ui, alert);
+                    }
+                });
+        }
+        ui.separator();
+        self.alert_settings_draft_row(ui);
+    }
+    /// Render one keyword-alert row in the Settings editor and apply any change to the
+    /// shared prefs immediately. The per-alert pattern text edit persists across
+    /// frames; the live compile error is recomputed only when a field in this row
+    /// changes. No action combo (alerts do not carry one).
+    fn alert_settings_rule_row(&mut self, ui: &mut egui::Ui, alert: &KeywordAlert) {
+        let alert_id = alert.id;
+        ui.push_id(("settings-alert-rule", alert_id), |ui| {
+            let mut buffer = self
+                .alert_editor
+                .pattern_buffers
+                .get(&alert_id)
+                .cloned()
+                .unwrap_or_else(|| alert.pattern.clone());
+            let mut enabled = alert.enabled;
+            let mut is_regex = alert.is_regex;
+            let mut case_sensitive = alert.case_sensitive;
+            let mut changed = false;
+            let mut pattern_commit = false;
+            let mut flag_changed = false;
+            let mut pattern_focused = false;
+            ui.horizontal(|ui| {
+                if ui.checkbox(&mut enabled, "").changed() {
+                    changed = true;
+                    flag_changed = true;
+                }
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut buffer)
+                        .char_limit(MAX_PATTERN_CHARS)
+                        .desired_width(220.0)
+                        .hint_text("pattern"),
+                );
+                if resp.changed() {
+                    changed = true;
+                }
+                pattern_focused = resp.has_focus();
+                if resp.lost_focus() && buffer != alert.pattern {
+                    pattern_commit = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui
+                    .checkbox(&mut is_regex, "Regex")
+                    .on_hover_text("Treat the pattern as a regular expression")
+                    .changed()
+                {
+                    changed = true;
+                    flag_changed = true;
+                }
+                if ui
+                    .checkbox(&mut case_sensitive, "Aa")
+                    .on_hover_text("Match letter case")
+                    .changed()
+                {
+                    changed = true;
+                    flag_changed = true;
+                }
+                let scope_label = self.filter_scope_label(&alert.scope);
+                ui.label(egui::RichText::new(scope_label).weak().small());
+            });
+            let mut delete = false;
+            ui.horizontal(|ui| {
+                if ui.button("Delete").clicked() {
+                    delete = true;
+                }
+                if changed {
+                    match Matcher::compile(&buffer, is_regex, case_sensitive).err() {
+                        Some(err) => {
+                            self.alert_editor.compile_errors.insert(alert_id, err);
+                        }
+                        None => {
+                            self.alert_editor.compile_errors.remove(&alert_id);
+                        }
+                    }
+                }
+                if let Some(err) = self
+                    .alert_editor
+                    .compile_errors
+                    .get(&alert_id)
+                    .filter(|s| !s.is_empty())
+                {
+                    ui.label(egui::RichText::new(err).color(egui::Color32::from_rgb(220, 90, 90)));
+                }
+            });
+            if delete {
+                let prefs = Arc::make_mut(&mut self.privacy);
+                prefs.keyword_alerts.retain(|a| a.id != alert_id);
+                self.alert_editor.pattern_buffers.remove(&alert_id);
+            } else if pattern_commit || flag_changed {
+                let commit_pattern = if pattern_commit {
+                    buffer.clone()
+                } else {
+                    alert.pattern.clone()
+                };
+                let prefs = Arc::make_mut(&mut self.privacy);
+                if let Some(existing) = prefs.keyword_alerts.iter_mut().find(|a| a.id == alert_id) {
+                    existing.pattern = commit_pattern;
+                    existing.is_regex = is_regex;
+                    existing.case_sensitive = case_sensitive;
+                    existing.enabled = enabled;
+                }
+            }
+            if pattern_commit || delete {
+                self.alert_editor.pattern_buffers.remove(&alert_id);
+            } else if !pattern_focused && !changed && buffer != alert.pattern {
+                self.alert_editor
+                    .pattern_buffers
+                    .insert(alert_id, alert.pattern.clone());
+            } else if buffer != alert.pattern {
+                self.alert_editor
+                    .pattern_buffers
+                    .insert(alert_id, buffer.clone());
+            } else {
+                self.alert_editor.pattern_buffers.remove(&alert_id);
+            }
+        });
+    }
+    /// The "Add alert for all chats" draft row (scope is always
+    /// [`FilterScope::Global`]). On add, a new alert is pushed with a fresh id,
+    /// respecting [`MAX_KEYWORD_ALERTS`]; the pattern is trimmed and an empty pattern
+    /// is ignored.
+    fn alert_settings_draft_row(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("Add alert for all chats").small());
+        let mut pattern = self.alert_editor.draft_pattern.clone();
+        let mut is_regex = self.alert_editor.draft_is_regex;
+        let mut case_sensitive = self.alert_editor.draft_case_sensitive;
+        let mut changed = false;
+        if ui
+            .add(
+                egui::TextEdit::singleline(&mut pattern)
+                    .char_limit(MAX_PATTERN_CHARS)
+                    .desired_width(220.0)
+                    .hint_text("pattern"),
+            )
+            .changed()
+        {
+            changed = true;
+        }
+        ui.horizontal(|ui| {
+            if ui.checkbox(&mut is_regex, "Regex").changed() {
+                changed = true;
+            }
+            if ui.checkbox(&mut case_sensitive, "Aa").changed() {
+                changed = true;
+            }
+            let can_add = !pattern.trim().is_empty()
+                && self.privacy.keyword_alerts.len() < MAX_KEYWORD_ALERTS;
+            if ui
+                .add_enabled(can_add, egui::Button::new("Add for all chats"))
+                .clicked()
+            {
+                let prefs = Arc::make_mut(&mut self.privacy);
+                prefs.keyword_alerts.push(KeywordAlert {
+                    id: prefs.next_rule_id(),
+                    scope: FilterScope::Global,
+                    pattern: pattern.trim().to_string(),
+                    is_regex,
+                    case_sensitive,
+                    enabled: true,
+                });
+                pattern.clear();
+                // Mark as changed so the (now-empty) draft pattern is re-validated and a
+                // stale error from the previous pattern is cleared.
+                changed = true;
+            }
+            if changed {
+                match Matcher::compile(&pattern, is_regex, case_sensitive).err() {
+                    Some(err) => {
+                        self.alert_editor
+                            .compile_errors
+                            .insert(ALERT_EDITOR_DRAFT_KEY, err);
+                    }
+                    None => {
+                        self.alert_editor
+                            .compile_errors
+                            .remove(&ALERT_EDITOR_DRAFT_KEY);
+                    }
+                }
+            }
+            if let Some(err) = self
+                .alert_editor
+                .compile_errors
+                .get(&ALERT_EDITOR_DRAFT_KEY)
+                .filter(|s| !s.is_empty())
+            {
+                ui.label(egui::RichText::new(err).color(egui::Color32::from_rgb(220, 90, 90)));
+            }
+        });
+        // Persist the draft fields (the pattern may have been cleared by an Add).
+        self.alert_editor.draft_pattern = pattern;
+        self.alert_editor.draft_is_regex = is_regex;
+        self.alert_editor.draft_case_sensitive = case_sensitive;
+    }
+
     /// Proxy & network: the proxy panel (list/ping/auto-switch/import) and network stats.
     fn proxy_rows_ui(&mut self, ui: &mut egui::Ui) {
         let active = self.registry.active();
@@ -4213,6 +4497,23 @@ impl TelegramApp {
             let prefs = Arc::make_mut(&mut self.privacy);
             for edit in edits {
                 prefs.apply_filter_edit(&edit);
+            }
+        }
+    }
+
+    /// Apply any keyword-alert edits staged by the per-chat filters window this frame
+    /// to the shared privacy prefs. Same pattern as [`Self::sync_filter_edits`]: the
+    /// session's read-only `Arc` is never mutated directly, and the prefs are only
+    /// re-allocated once per frame and only when at least one session staged an edit.
+    fn sync_alert_edits(&mut self) {
+        for session in self.sessions.values_mut() {
+            let edits = session.take_alert_edits();
+            if edits.is_empty() {
+                continue;
+            }
+            let prefs = Arc::make_mut(&mut self.privacy);
+            for edit in edits {
+                prefs.apply_alert_edit(&edit);
             }
         }
     }
@@ -4603,6 +4904,8 @@ impl eframe::App for TelegramApp {
         // Likewise drain any filter edits staged by the per-chat "Message filters"
         // window, applying them to the shared prefs so they take effect everywhere.
         self.sync_filter_edits();
+        // And any keyword-alert edits staged by the same window.
+        self.sync_alert_edits();
     }
 }
 
@@ -4847,9 +5150,12 @@ mod tests {
         }
     }
     use super::*;
+    use crate::telegram::chat_mute::ChatNotificationSettings;
     use crate::telegram::desktop_notify::RecordingToasts;
     use crate::telegram::local_chats::LocalChats;
-    use crate::telegram::model::{AuthState, ContentKind, Message, TgEvent};
+    use crate::telegram::model::{
+        AuthState, ChatInfo, ChatKind, ChatPermissions, ChatUpdate, ContentKind, Message, TgEvent,
+    };
     use crate::telegram::notifications::SoundPlayer;
     use eframe::Storage;
     use std::sync::{Arc, Mutex};
@@ -5297,6 +5603,261 @@ mod tests {
             rec.0[0].body, "Filtered message",
             "a Conceal verdict must not leak the matched text into the toast"
         );
+    }
+
+    /// A muted-by-TDLib notification settings block (`use_default_mute_for` false,
+    /// `mute_for > 0`), used to simulate a chat that is muted but not account-muted.
+    fn muted_chat_settings() -> ChatNotificationSettings {
+        ChatNotificationSettings {
+            use_default_mute_for: false,
+            mute_for: 300,
+            use_default_sound: true,
+            sound_id: 0,
+            use_default_show_preview: true,
+            show_preview: true,
+            use_default_mute_stories: true,
+            mute_stories: false,
+            use_default_story_sound: true,
+            story_sound_id: 0,
+            use_default_show_story_poster: true,
+            show_story_poster: true,
+            use_default_disable_pinned_message_notifications: true,
+            disable_pinned_message_notifications: false,
+            use_default_disable_mention_notifications: true,
+            disable_mention_notifications: false,
+        }
+    }
+
+    /// Queue a chat that TDLib reports as muted into `slot`'s session, so a notice for
+    /// that chat reports `chat_muted = true` while the account stays unmuted.
+    fn push_muted_chat(
+        handles: &BTreeMap<u32, super::test_client::FakeClient>,
+        slot: u32,
+        chat_id: i64,
+    ) {
+        handles[&slot].push(TgEvent::Chat(ChatUpdate::Full(ChatInfo {
+            id: chat_id,
+            title: "Project Alpha".to_string(),
+            unread_count: 0,
+            last_message: None,
+            order: Some(100),
+            kind: ChatKind::Private,
+            user_id: Some(chat_id),
+            avatar: None,
+            permissions: ChatPermissions::default(),
+            message_auto_delete_time: None,
+            notification_settings: Some(muted_chat_settings()),
+            positions: Vec::new(),
+        })));
+    }
+
+    #[test]
+    fn keyword_alert_bypasses_chat_mute() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, handles) = test_app_with_slots(&temp, 1); // slot 0
+        // A global keyword alert matching the incoming text, plus desktop toasts on.
+        let prefs = crate::telegram::privacy_prefs::PrivacyPrefs {
+            desktop_notifications: true,
+            keyword_alerts: vec![KeywordAlert {
+                id: 1,
+                scope: FilterScope::Global,
+                pattern: "hi".to_string(),
+                is_regex: false,
+                case_sensitive: false,
+                enabled: true,
+            }],
+            ..Default::default()
+        };
+        app.privacy = Arc::new(prefs);
+        app.toast_sink = Some(Box::new(RecordingToasts::default()));
+        // Propagate the alert and filter rules to the session so the match/verdict is
+        // computed when the notice is queued.
+        app.sessions
+            .get_mut(&0)
+            .unwrap()
+            .set_privacy(app.privacy.clone());
+        let ctx = egui::Context::default();
+        // The chat is TDLib-muted, so an ordinary message would not notify. A matching
+        // keyword alert must bypass the chat mute (but not account mute or Hide).
+        push_muted_chat(&handles, 0, 10);
+        deliver_notice(&mut app, &handles, 0, 10, false, &ctx);
+        let rec = app
+            .toast_sink
+            .as_ref()
+            .unwrap()
+            .as_any()
+            .downcast_ref::<RecordingToasts>()
+            .expect("recording sink");
+        assert_eq!(
+            rec.len(),
+            1,
+            "a keyword alert in a muted chat must raise exactly one toast"
+        );
+        assert_eq!(
+            rec.0[0].summary, "Keyword alert: Project Alpha",
+            "the toast must be labelled as a keyword alert"
+        );
+        assert_eq!(rec.0[0].body, "hi");
+        assert_eq!(app.notifier.pending(0), 1, "a keyword alert must badge");
+        // A second matching message in the same chat raises a replacing toast (same key).
+        deliver_notice(&mut app, &handles, 0, 10, false, &ctx);
+        let rec = app
+            .toast_sink
+            .as_ref()
+            .unwrap()
+            .as_any()
+            .downcast_ref::<RecordingToasts>()
+            .expect("recording sink");
+        assert_eq!(rec.len(), 2);
+        assert_eq!(rec.0[1].key, "0:10");
+    }
+
+    #[test]
+    fn keyword_alert_non_matching_message_in_muted_chat_stays_silent() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, handles) = test_app_with_slots(&temp, 1); // slot 0
+        // The alert pattern never matches the incoming "hi", so the muted chat is not
+        // bypassed and no toast/badge is raised.
+        let prefs = crate::telegram::privacy_prefs::PrivacyPrefs {
+            desktop_notifications: true,
+            keyword_alerts: vec![KeywordAlert {
+                id: 1,
+                scope: FilterScope::Global,
+                pattern: "deploy".to_string(),
+                is_regex: false,
+                case_sensitive: false,
+                enabled: true,
+            }],
+            ..Default::default()
+        };
+        app.privacy = Arc::new(prefs);
+        app.toast_sink = Some(Box::new(RecordingToasts::default()));
+        app.sessions
+            .get_mut(&0)
+            .unwrap()
+            .set_privacy(app.privacy.clone());
+        let ctx = egui::Context::default();
+        push_muted_chat(&handles, 0, 10);
+        deliver_notice(&mut app, &handles, 0, 10, false, &ctx);
+        let rec = app
+            .toast_sink
+            .as_ref()
+            .unwrap()
+            .as_any()
+            .downcast_ref::<RecordingToasts>()
+            .expect("recording sink");
+        assert_eq!(
+            rec.len(),
+            0,
+            "a non-matching message in a muted chat must not toast"
+        );
+        // Chat mute suppresses only the sound/toast, never the unread badge for an
+        // incoming message (only an account mute suppresses the badge).
+        assert_eq!(
+            app.notifier.pending(0),
+            1,
+            "a muted chat still badges an incoming message"
+        );
+    }
+
+    #[test]
+    fn keyword_alert_hide_filter_still_suppresses_toast() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, handles) = test_app_with_slots(&temp, 1); // slot 0
+        // The message matches a keyword alert AND a Global Hide filter. The Hide verdict
+        // means the alert must not bypass the mute, and the toast must be suppressed.
+        let prefs = crate::telegram::privacy_prefs::PrivacyPrefs {
+            desktop_notifications: true,
+            keyword_alerts: vec![KeywordAlert {
+                id: 1,
+                scope: FilterScope::Global,
+                pattern: "hi".to_string(),
+                is_regex: false,
+                case_sensitive: false,
+                enabled: true,
+            }],
+            filters: vec![FilterRule {
+                id: 2,
+                scope: FilterScope::Global,
+                pattern: "hi".to_string(),
+                is_regex: false,
+                case_sensitive: false,
+                action: FilterAction::Hide,
+                enabled: true,
+            }],
+            ..Default::default()
+        };
+        app.privacy = Arc::new(prefs);
+        app.toast_sink = Some(Box::new(RecordingToasts::default()));
+        app.sessions
+            .get_mut(&0)
+            .unwrap()
+            .set_privacy(app.privacy.clone());
+        let ctx = egui::Context::default();
+        push_muted_chat(&handles, 0, 10);
+        deliver_notice(&mut app, &handles, 0, 10, false, &ctx);
+        let rec = app
+            .toast_sink
+            .as_ref()
+            .unwrap()
+            .as_any()
+            .downcast_ref::<RecordingToasts>()
+            .expect("recording sink");
+        assert_eq!(
+            rec.len(),
+            0,
+            "a Hide verdict plus a muted chat must suppress the keyword-alert toast"
+        );
+        // Even a Hide-verdict message badges (a muted chat suppresses only the sound
+        // and toast), so the alert does not cause an extra badge beyond the incoming
+        // message's own.
+        assert_eq!(
+            app.notifier.pending(0),
+            1,
+            "a muted chat still badges an incoming (hidden) message"
+        );
+    }
+
+    #[test]
+    fn keyword_alert_does_not_bypass_account_mute() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, handles) = test_app_with_slots(&temp, 1); // slot 0
+        // The account itself is muted, so even a matching keyword alert in an unmuted
+        // chat must not notify.
+        app.registry.set_notify_muted(0, true).unwrap();
+        let prefs = crate::telegram::privacy_prefs::PrivacyPrefs {
+            desktop_notifications: true,
+            keyword_alerts: vec![KeywordAlert {
+                id: 1,
+                scope: FilterScope::Global,
+                pattern: "hi".to_string(),
+                is_regex: false,
+                case_sensitive: false,
+                enabled: true,
+            }],
+            ..Default::default()
+        };
+        app.privacy = Arc::new(prefs);
+        app.toast_sink = Some(Box::new(RecordingToasts::default()));
+        app.sessions
+            .get_mut(&0)
+            .unwrap()
+            .set_privacy(app.privacy.clone());
+        let ctx = egui::Context::default();
+        deliver_notice(&mut app, &handles, 0, 10, false, &ctx);
+        let rec = app
+            .toast_sink
+            .as_ref()
+            .unwrap()
+            .as_any()
+            .downcast_ref::<RecordingToasts>()
+            .expect("recording sink");
+        assert_eq!(
+            rec.len(),
+            0,
+            "a matching keyword alert must not bypass an account mute"
+        );
+        assert_eq!(app.notifier.pending(0), 0);
     }
 
     #[test]

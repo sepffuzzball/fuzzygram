@@ -205,6 +205,28 @@ pub enum FilterEdit {
     Remove(u64),
 }
 
+/// A staged mutation to the keyword-alert list, produced by surfaces that cannot
+/// write the shared [`PrivacyPrefs`] (e.g. the per-chat filters window in the
+/// session). The host drains these and applies them via
+/// [`PrivacyPrefs::apply_alert_edit`]; the host's own settings editor mutates the
+/// prefs directly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlertEdit {
+    /// Add a brand-new alert with the given scope and options. The id is assigned by
+    /// [`PrivacyPrefs::apply_alert_edit`] on application.
+    Add {
+        scope: FilterScope,
+        pattern: String,
+        is_regex: bool,
+        case_sensitive: bool,
+    },
+    /// Replace the alert with the given id wholesale (the caller supplies the full
+    /// [`KeywordAlert`], including the unchanged fields).
+    Update(KeywordAlert),
+    /// Remove the alert with the given id, if present.
+    Remove(u64),
+}
+
 /// User-facing privacy preferences, persisted as JSON.
 ///
 /// Container-level `#[serde(default)]` means a missing/partial field falls back to
@@ -392,6 +414,60 @@ impl PrivacyPrefs {
             }
             FilterEdit::Remove(id) => {
                 self.filters.retain(|r| r.id != *id);
+            }
+        }
+    }
+    /// Apply a staged [`AlertEdit`] to the keyword-alert list.
+    ///
+    /// * [`AlertEdit::Add`] appends a new alert with a fresh id, respecting the
+    ///   [`MAX_KEYWORD_ALERTS`] cap (an Add at the cap is ignored). The pattern is
+    ///   sanitized (trim, truncate to [`MAX_PATTERN_CHARS`]); an empty pattern is
+    ///   dropped (the Add is ignored).
+    /// * [`AlertEdit::Update`] replaces the alert with the matching id. The pattern
+    ///   is sanitized; an empty resulting pattern drops the alert.
+    /// * [`AlertEdit::Remove`] deletes the matching alert, if present.
+    ///
+    /// Never panics; unknown ids are ignored.
+    pub fn apply_alert_edit(&mut self, edit: &AlertEdit) {
+        match edit {
+            AlertEdit::Add {
+                scope,
+                pattern,
+                is_regex,
+                case_sensitive,
+            } => {
+                if self.keyword_alerts.len() >= MAX_KEYWORD_ALERTS {
+                    return;
+                }
+                let pattern = sanitize_filter_pattern(pattern);
+                if pattern.is_empty() {
+                    return;
+                }
+                self.keyword_alerts.push(KeywordAlert {
+                    id: self.next_rule_id(),
+                    scope: scope.clone(),
+                    pattern,
+                    is_regex: *is_regex,
+                    case_sensitive: *case_sensitive,
+                    enabled: true,
+                });
+            }
+            AlertEdit::Update(alert) => {
+                let pattern = sanitize_filter_pattern(&alert.pattern);
+                if pattern.is_empty() {
+                    self.keyword_alerts.retain(|a| a.id != alert.id);
+                    return;
+                }
+                if let Some(existing) = self.keyword_alerts.iter_mut().find(|a| a.id == alert.id) {
+                    existing.scope = alert.scope.clone();
+                    existing.pattern = pattern;
+                    existing.is_regex = alert.is_regex;
+                    existing.case_sensitive = alert.case_sensitive;
+                    existing.enabled = alert.enabled;
+                }
+            }
+            AlertEdit::Remove(id) => {
+                self.keyword_alerts.retain(|a| a.id != *id);
             }
         }
     }
@@ -1182,5 +1258,152 @@ mod tests {
         // Removing an unknown id is a no-op.
         prefs.apply_filter_edit(&FilterEdit::Remove(1234));
         assert_eq!(prefs.filters.len(), 1);
+    }
+
+    fn sample_alert(id: u64, pattern: &str) -> KeywordAlert {
+        KeywordAlert {
+            id,
+            scope: FilterScope::Global,
+            pattern: pattern.to_string(),
+            is_regex: false,
+            case_sensitive: true,
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn apply_alert_add_assigns_fresh_id_and_sanitizes_pattern() {
+        let mut prefs = PrivacyPrefs::default();
+        prefs.filters.push(sample_rule(3, "a"));
+        prefs.keyword_alerts.push(sample_alert(7, "b"));
+        let edit = AlertEdit::Add {
+            scope: FilterScope::Global,
+            pattern: "  keyword  ".to_string(),
+            is_regex: false,
+            case_sensitive: false,
+        };
+        prefs.apply_alert_edit(&edit);
+        assert_eq!(prefs.keyword_alerts.len(), 2);
+        let added = &prefs.keyword_alerts[1];
+        assert_eq!(
+            added.id, 8,
+            "the next rule id (shared space) must be assigned"
+        );
+        assert_eq!(added.pattern, "keyword", "the pattern must be trimmed");
+        assert!(added.enabled);
+        assert_eq!(added.scope, FilterScope::Global);
+    }
+
+    #[test]
+    fn apply_alert_add_drops_empty_pattern() {
+        let mut prefs = PrivacyPrefs::default();
+        let edit = AlertEdit::Add {
+            scope: FilterScope::Global,
+            pattern: "   ".to_string(),
+            is_regex: false,
+            case_sensitive: false,
+        };
+        prefs.apply_alert_edit(&edit);
+        assert!(
+            prefs.keyword_alerts.is_empty(),
+            "an empty pattern must be dropped"
+        );
+    }
+
+    #[test]
+    fn apply_alert_add_respects_cap() {
+        let mut prefs = PrivacyPrefs::default();
+        for i in 0..MAX_KEYWORD_ALERTS {
+            prefs
+                .keyword_alerts
+                .push(sample_alert(i as u64, &format!("kw {i}")));
+        }
+        let edit = AlertEdit::Add {
+            scope: FilterScope::Global,
+            pattern: "over".to_string(),
+            is_regex: false,
+            case_sensitive: false,
+        };
+        prefs.apply_alert_edit(&edit);
+        assert_eq!(
+            prefs.keyword_alerts.len(),
+            MAX_KEYWORD_ALERTS,
+            "at the cap, Add is ignored"
+        );
+    }
+
+    #[test]
+    fn apply_alert_update_replaces_and_sanitizes() {
+        let mut prefs = PrivacyPrefs::default();
+        prefs.keyword_alerts.push(sample_alert(5, "old"));
+        let mut updated = sample_alert(5, "new");
+        updated.is_regex = true;
+        updated.case_sensitive = true;
+        updated.enabled = false;
+        prefs.apply_alert_edit(&AlertEdit::Update(updated));
+        assert_eq!(prefs.keyword_alerts.len(), 1);
+        let alert = &prefs.keyword_alerts[0];
+        assert_eq!(alert.pattern, "new");
+        assert!(alert.is_regex);
+        assert!(alert.case_sensitive);
+        assert!(!alert.enabled);
+    }
+
+    #[test]
+    fn apply_alert_update_drops_alert_on_empty_pattern() {
+        let mut prefs = PrivacyPrefs::default();
+        prefs.keyword_alerts.push(sample_alert(5, "old"));
+        let updated = sample_alert(5, "   ");
+        prefs.apply_alert_edit(&AlertEdit::Update(updated));
+        assert!(
+            prefs.keyword_alerts.is_empty(),
+            "an empty pattern must drop the alert"
+        );
+    }
+
+    #[test]
+    fn apply_alert_update_unknown_id_is_ignored() {
+        let mut prefs = PrivacyPrefs::default();
+        prefs.keyword_alerts.push(sample_alert(5, "old"));
+        let updated = sample_alert(99, "new");
+        prefs.apply_alert_edit(&AlertEdit::Update(updated));
+        assert_eq!(prefs.keyword_alerts.len(), 1);
+        assert_eq!(prefs.keyword_alerts[0].pattern, "old");
+    }
+
+    #[test]
+    fn apply_alert_remove_deletes_matching_alert() {
+        let mut prefs = PrivacyPrefs::default();
+        prefs.keyword_alerts.push(sample_alert(5, "a"));
+        prefs.keyword_alerts.push(sample_alert(6, "b"));
+        prefs.apply_alert_edit(&AlertEdit::Remove(5));
+        assert_eq!(prefs.keyword_alerts.len(), 1);
+        assert_eq!(prefs.keyword_alerts[0].id, 6);
+        // Removing an unknown id is a no-op.
+        prefs.apply_alert_edit(&AlertEdit::Remove(1234));
+        assert_eq!(prefs.keyword_alerts.len(), 1);
+    }
+
+    #[test]
+    fn alert_and_filter_ids_share_a_global_space() {
+        let mut prefs = PrivacyPrefs::default();
+        prefs.filters.push(sample_rule(3, "a"));
+        prefs.apply_alert_edit(&AlertEdit::Add {
+            scope: FilterScope::Global,
+            pattern: "kw".to_string(),
+            is_regex: false,
+            case_sensitive: false,
+        });
+        // The alert must not collide with the existing filter id 3.
+        assert_eq!(prefs.keyword_alerts[0].id, 4);
+        // The next filter id skips both spaces.
+        prefs.apply_filter_edit(&FilterEdit::Add {
+            scope: FilterScope::Global,
+            pattern: "f".to_string(),
+            is_regex: false,
+            case_sensitive: false,
+            action: FilterAction::Hide,
+        });
+        assert_eq!(prefs.filters[1].id, 5);
     }
 }

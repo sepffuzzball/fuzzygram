@@ -177,10 +177,73 @@ pub enum FilterVerdict {
     Hide,
 }
 
+/// One compiled, enabled keyword alert: its scope and its matcher.
+struct CompiledAlert {
+    scope: FilterScope,
+    matcher: Matcher,
+}
+
+/// The set of compiled keyword alerts plus any per-alert compile errors.
+///
+/// Built with [`CompiledAlerts::from_prefs`]; only [`KeywordAlert::enabled`] alerts
+/// are compiled. An alert that fails to compile is skipped and its error recorded in
+/// [`CompiledAlerts::errors`], so an invalid alert never takes the whole set down.
+pub struct CompiledAlerts {
+    alerts: Vec<CompiledAlert>,
+    errors: BTreeMap<u64, String>,
+}
+
+impl CompiledAlerts {
+    /// Compile every enabled alert in `prefs`. Never panics; an alert that fails to
+    /// compile is skipped and reported via [`Self::errors`].
+    #[must_use]
+    pub fn from_prefs(prefs: &PrivacyPrefs) -> Self {
+        let mut alerts = Vec::new();
+        let mut errors = BTreeMap::new();
+        for alert in &prefs.keyword_alerts {
+            if !alert.enabled {
+                continue;
+            }
+            match Matcher::compile(&alert.pattern, alert.is_regex, alert.case_sensitive) {
+                Ok(matcher) => alerts.push(CompiledAlert {
+                    scope: alert.scope.clone(),
+                    matcher,
+                }),
+                Err(err) => {
+                    errors.insert(alert.id, err);
+                }
+            }
+        }
+        CompiledAlerts { alerts, errors }
+    }
+
+    /// The compile errors, keyed by alert id, for alerts that were skipped.
+    #[must_use]
+    pub fn errors(&self) -> &BTreeMap<u64, String> {
+        &self.errors
+    }
+
+    /// Whether any enabled, in-scope alert matches `text` at the given
+    /// (slot, chat, optional topic).
+    ///
+    /// Uses [`FilterScope::applies_to`] to check scope and reuses [`Matcher`] for
+    /// the pattern match. Empty text always yields `false` (a media-only message
+    /// with no caption never alerts).
+    #[must_use]
+    pub fn matches(&self, slot: &str, chat_id: i64, topic_id: Option<i64>, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        self.alerts.iter().any(|alert| {
+            alert.scope.applies_to(slot, chat_id, topic_id) && alert.matcher.is_match(text)
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::telegram::privacy_prefs::FilterRule;
+    use crate::telegram::privacy_prefs::{FilterRule, KeywordAlert};
 
     fn global_rule(
         id: u64,
@@ -248,6 +311,30 @@ mod tests {
     fn prefs_with(rules: Vec<FilterRule>) -> PrivacyPrefs {
         PrivacyPrefs {
             filters: rules,
+            ..Default::default()
+        }
+    }
+
+    fn global_alert(
+        id: u64,
+        pattern: &str,
+        is_regex: bool,
+        case_sensitive: bool,
+        enabled: bool,
+    ) -> KeywordAlert {
+        KeywordAlert {
+            id,
+            scope: FilterScope::Global,
+            pattern: pattern.to_string(),
+            is_regex,
+            case_sensitive,
+            enabled,
+        }
+    }
+
+    fn alert_prefs_with(alerts: Vec<KeywordAlert>) -> PrivacyPrefs {
+        PrivacyPrefs {
+            keyword_alerts: alerts,
             ..Default::default()
         }
     }
@@ -410,5 +497,122 @@ mod tests {
         )]);
         let compiled = CompiledFilters::from_prefs(&prefs);
         assert_eq!(compiled.verdict("0", 1, None, ""), FilterVerdict::Show);
+    }
+
+    // -------------------------------------------------------- compiled alerts
+
+    #[test]
+    fn alert_keyword_literal_is_matched() {
+        let prefs = alert_prefs_with(vec![global_alert(1, "deploy", false, false, true)]);
+        let compiled = CompiledAlerts::from_prefs(&prefs);
+        assert!(compiled.matches("0", 1, None, "the deploy is ready"));
+        assert!(!compiled.matches("0", 1, None, "nothing relevant"));
+    }
+
+    #[test]
+    fn alert_case_sensitivity_is_honoured() {
+        let prefs = alert_prefs_with(vec![
+            global_alert(1, "hello", false, false, true),
+            global_alert(2, "world", false, true, true),
+        ]);
+        let compiled = CompiledAlerts::from_prefs(&prefs);
+        assert!(
+            compiled.matches("0", 1, None, "HELLO there"),
+            "case-insensitive"
+        );
+        assert!(
+            !compiled.matches("0", 1, None, "WORLD"),
+            "case-sensitive alert must not match a different case"
+        );
+        assert!(compiled.matches("0", 1, None, "world"));
+    }
+
+    #[test]
+    fn alert_regex_is_compiled_as_expression() {
+        let prefs = alert_prefs_with(vec![
+            global_alert(1, "v\\d+", true, false, true),
+            global_alert(2, "a.b", false, false, true),
+        ]);
+        let compiled = CompiledAlerts::from_prefs(&prefs);
+        // The regex matches the pattern as an expression, not literally.
+        assert!(compiled.matches("0", 1, None, "version v42 shipped"));
+        assert!(!compiled.matches("0", 1, None, "version vabc shipped"));
+        // The literal alert is escaped, so "." never matches "any char".
+        assert!(compiled.matches("0", 1, None, "a.b"));
+        assert!(!compiled.matches("0", 1, None, "axb"));
+    }
+
+    #[test]
+    fn alert_scope_is_respected() {
+        let prefs = alert_prefs_with(vec![
+            global_alert(1, "g", false, false, true),
+            KeywordAlert {
+                id: 2,
+                scope: FilterScope::Chat {
+                    slot: "0".to_string(),
+                    chat_id: 10,
+                },
+                pattern: "c".to_string(),
+                is_regex: false,
+                case_sensitive: false,
+                enabled: true,
+            },
+            KeywordAlert {
+                id: 3,
+                scope: FilterScope::Topic {
+                    slot: "0".to_string(),
+                    chat_id: 10,
+                    topic_id: 7,
+                },
+                pattern: "t".to_string(),
+                is_regex: false,
+                case_sensitive: false,
+                enabled: true,
+            },
+        ]);
+        let compiled = CompiledAlerts::from_prefs(&prefs);
+        // Global applies everywhere.
+        assert!(compiled.matches("0", 5, None, "g"));
+        // Chat scope matches the slot+chat regardless of topic.
+        assert!(compiled.matches("0", 10, None, "c"));
+        assert!(compiled.matches("0", 10, Some(3), "c"));
+        // Topic scope requires the exact topic.
+        assert!(compiled.matches("0", 10, Some(7), "t"));
+        assert!(!compiled.matches("0", 10, None, "t"));
+        // Wrong slot: nothing applies.
+        assert!(!compiled.matches("1", 10, None, "c"));
+        assert!(!compiled.matches("0", 11, None, "c"));
+    }
+
+    #[test]
+    fn disabled_alert_is_ignored() {
+        let prefs = alert_prefs_with(vec![global_alert(1, "word", false, false, false)]);
+        let compiled = CompiledAlerts::from_prefs(&prefs);
+        assert!(compiled.errors().is_empty());
+        assert!(!compiled.matches("0", 1, None, "has a word"));
+    }
+
+    #[test]
+    fn invalid_alert_regex_is_recorded_and_skipped() {
+        let prefs = alert_prefs_with(vec![
+            global_alert(1, "[unclosed", true, false, true),
+            global_alert(2, "ok", false, false, true),
+        ]);
+        let compiled = CompiledAlerts::from_prefs(&prefs);
+        assert_eq!(compiled.errors().len(), 1);
+        assert_eq!(
+            compiled.errors().get(&1).map(String::as_str),
+            Some("Invalid pattern")
+        );
+        assert!(!compiled.errors().contains_key(&2));
+        // The valid alert still matches.
+        assert!(compiled.matches("0", 1, None, "this is ok"));
+    }
+
+    #[test]
+    fn alert_empty_text_never_matches() {
+        let prefs = alert_prefs_with(vec![global_alert(1, "anything", false, false, true)]);
+        let compiled = CompiledAlerts::from_prefs(&prefs);
+        assert!(!compiled.matches("0", 1, None, ""));
     }
 }

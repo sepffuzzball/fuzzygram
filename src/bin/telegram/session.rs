@@ -35,7 +35,7 @@ use crate::telegram::favorites::{
 use crate::telegram::favorites_ui;
 use crate::telegram::favorites_write::{self, FavoritesWriteCoordinator};
 use crate::telegram::filing::{FilingCoordinator, FilingResult};
-use crate::telegram::filters::{CompiledFilters, FilterVerdict};
+use crate::telegram::filters::{CompiledAlerts, CompiledFilters, FilterVerdict};
 use crate::telegram::forward::{self, ForwardFlow, ForwardOutcome};
 use crate::telegram::inline_bots::InlineBotCoordinator;
 use crate::telegram::inline_bots_ui::{InlineBotPanel, Intent as InlineBotIntent};
@@ -62,7 +62,8 @@ use crate::telegram::poll_compose::{self, PollCompose, PollComposeAction};
 use crate::telegram::polls;
 use crate::telegram::preview;
 use crate::telegram::privacy_prefs::{
-    FilterAction, FilterEdit, FilterRule, FilterScope, MAX_FILTERS, MAX_PATTERN_CHARS, PrivacyPrefs,
+    AlertEdit, FilterAction, FilterEdit, FilterRule, FilterScope, KeywordAlert, MAX_FILTERS,
+    MAX_KEYWORD_ALERTS, MAX_PATTERN_CHARS, PrivacyPrefs,
 };
 use crate::telegram::proxy::{self, ProxySettings, ProxyUiState};
 use crate::telegram::raster;
@@ -160,6 +161,9 @@ pub struct IncomingNotice {
     /// The filter verdict for this message (Hide/Conceal/Show). The host uses it to
     /// suppress or replace the desktop toast body.
     pub filter: FilterVerdict,
+    /// Whether an enabled, in-scope keyword alert matched this message. The host uses
+    /// it to let the alert bypass chat mute (the notice still notifies a muted chat).
+    pub keyword_alert: bool,
     /// Whether the chat is locally hidden.
     pub chat_hidden_locally: bool,
 }
@@ -170,6 +174,10 @@ const MAX_INCOMING_NOTICES: usize = 64;
 /// A sentinel key used to store the "Add a filter" draft's live compile error in
 /// [`Self::filter_compile_errors`]. Never collides with a real rule id (ids start at 1).
 const FILTER_DRAFT_ERR_KEY: u64 = u64::MAX;
+/// A sentinel key used to store the "Add a keyword alert" draft's live compile error in
+/// [`Self::alert_compile_errors`]. Distinct from [`FILTER_DRAFT_ERR_KEY`] so the two
+/// per-surface error maps never collide. Never collides with a real rule id (ids start at 1).
+const ALERT_DRAFT_ERR_KEY: u64 = u64::MAX - 1;
 /// A not-yet-staged filter draft for the per-chat filters window. The session has no
 /// write access, so a draft is held (and its pattern edited) until the user commits
 /// a non-empty pattern, at which point a [`FilterEdit::Add`] is staged for the host.
@@ -180,6 +188,15 @@ struct FilterDraft {
     is_regex: bool,
     case_sensitive: bool,
     action: FilterAction,
+}
+/// A not-yet-staged keyword-alert draft for the per-chat filters window. Same
+/// commit-on-commit pattern as [`FilterDraft`], but alerts carry no action.
+#[derive(Debug, Clone)]
+struct AlertDraft {
+    scope: FilterScope,
+    pattern: String,
+    is_regex: bool,
+    case_sensitive: bool,
 }
 /// A transient folder-editor outcome notice shown to the user (success or error).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1934,12 +1951,21 @@ pub struct TelegramSession {
     /// The last filter-rules Vec the compiled set was built from, so `set_privacy`
     /// can detect a real content change (the Arc ptr alone is not enough).
     last_filters: Vec<FilterRule>,
+    /// The compiled keyword alerts, rebuilt only when the actual keyword_alerts Vec
+    /// changes (never per frame). Used by the notification lane.
+    compiled_alerts: CompiledAlerts,
+    /// The last keyword-alerts Vec the compiled set was built from, so `set_privacy`
+    /// can detect a real content change (the Arc ptr alone is not enough).
+    last_alerts: Vec<KeywordAlert>,
     /// (chat_id, message_id) keys the user clicked to reveal on a filter-concealed
     /// placeholder. While a key is present a concealed message renders normally.
     filter_revealed: HashSet<(i64, i64)>,
     /// Filter edits staged by the chat-filters window during rendering. The host
     /// drains these each frame and applies them to the shared [`PrivacyPrefs`].
     pending_filter_edits: Vec<FilterEdit>,
+    /// Keyword-alert edits staged by the chat-filters window during rendering. The
+    /// host drains these each frame and applies them to the shared [`PrivacyPrefs`].
+    pending_alert_edits: Vec<AlertEdit>,
     /// Per-rule pattern edit buffers for the chat-filters window, keyed by rule id.
     /// Buffers are never reset while the user is typing; committed edits stage a
     /// [`FilterEdit`] for the host to apply.
@@ -1948,15 +1974,28 @@ pub struct TelegramSession {
     /// only when a row's pattern/flags change, never per frame, so a broken pattern
     /// shows an inline red error without rebuilding on every paint.
     filter_compile_errors: BTreeMap<u64, String>,
+    /// Per-alert pattern edit buffers for the chat-filters keyword-alert rows, keyed
+    /// by alert id. Same semantics as [`Self::filter_edit_buffers`].
+    alert_edit_buffers: BTreeMap<u64, String>,
+    /// Live compile errors for the chat-filters keyword-alert rows, keyed by alert id.
+    /// Recomputed only when a row changes, never per frame.
+    alert_compile_errors: BTreeMap<u64, String>,
     /// A draft (not-yet-staged) filter for "Add filter for this chat/topic" in the
     /// chat-filters window, held until the user commits a non-empty pattern.
     filter_draft: Option<FilterDraft>,
+    /// A draft (not-yet-staged) keyword alert for "Add alert for this chat/topic" in
+    /// the chat-filters window, held until the user commits a non-empty pattern.
+    alert_draft: Option<AlertDraft>,
     /// Whether the per-chat "Message filters…" window is open.
     chat_filters_open: bool,
     /// How many times the compiled filters were rebuilt (test-only, to prove that
     /// `set_privacy` does not rebuild when the filters Vec is unchanged).
     #[cfg(test)]
     filter_rebuilds: usize,
+    /// How many times the compiled keyword alerts were rebuilt (test-only, to prove
+    /// that `set_privacy` does not rebuild when the keyword_alerts Vec is unchanged).
+    #[cfg(test)]
+    alert_rebuilds: usize,
     /// The rect of the filter-concealed placeholder row actually drawn this frame, recorded
     /// in test builds so a test can simulate a click on it.
     #[cfg(test)]
@@ -2566,14 +2605,22 @@ impl TelegramSession {
             pending_alias_edits: Vec::new(),
             compiled_filters: CompiledFilters::from_prefs(&PrivacyPrefs::default()),
             last_filters: Vec::new(),
+            compiled_alerts: CompiledAlerts::from_prefs(&PrivacyPrefs::default()),
+            last_alerts: Vec::new(),
             filter_revealed: HashSet::new(),
             pending_filter_edits: Vec::new(),
+            pending_alert_edits: Vec::new(),
             filter_edit_buffers: BTreeMap::new(),
             filter_compile_errors: BTreeMap::new(),
+            alert_edit_buffers: BTreeMap::new(),
+            alert_compile_errors: BTreeMap::new(),
             filter_draft: None,
+            alert_draft: None,
             chat_filters_open: false,
             #[cfg(test)]
             filter_rebuilds: 0,
+            #[cfg(test)]
+            alert_rebuilds: 0,
             #[cfg(test)]
             filter_reveal_rect: None,
             pending_folder_load: None,
@@ -2808,6 +2855,16 @@ impl TelegramSession {
                 self.filter_rebuilds += 1;
             }
         }
+        // Rebuild the compiled keyword alerts only when the keyword_alerts Vec
+        // actually changed (the Arc ptr alone is not enough; see the filters branch).
+        if prefs.keyword_alerts != self.last_alerts {
+            self.compiled_alerts = CompiledAlerts::from_prefs(&prefs);
+            self.last_alerts = prefs.keyword_alerts.clone();
+            #[cfg(test)]
+            {
+                self.alert_rebuilds += 1;
+            }
+        }
         self.privacy = prefs;
         // Re-enabling SFW must not carry over reveals from a previous SFW session:
         // start fully concealed again.
@@ -2848,6 +2905,16 @@ impl TelegramSession {
     fn push_filter_edit(&mut self, edit: FilterEdit) {
         self.pending_filter_edits.push(edit);
     }
+    /// Drain any keyword-alert edits staged by the per-chat filters window. The host
+    /// consumes these each frame and applies them to the shared [`PrivacyPrefs`] (the
+    /// session never mutates its own read-only `Arc`).
+    pub fn take_alert_edits(&mut self) -> Vec<AlertEdit> {
+        std::mem::take(&mut self.pending_alert_edits)
+    }
+    /// Stage a keyword-alert edit for the host to apply in the next drain.
+    fn push_alert_edit(&mut self, edit: AlertEdit) {
+        self.pending_alert_edits.push(edit);
+    }
     /// The [`FilterVerdict`] for a message, applying the compiled rules against this
     /// session's slot and the message's own chat/topic. Media-only messages with no
     /// text (no caption) always yield [`FilterVerdict::Show`].
@@ -2868,6 +2935,22 @@ impl TelegramSession {
         let topic = m.topic_id.map(i64::from);
         self.compiled_filters
             .verdict(&self.slot, m.chat_id, topic, text)
+    }
+    /// Whether an enabled, in-scope keyword alert matches this message.
+    ///
+    /// Keyword alerts are for incoming content, so a message the local user sent is
+    /// never alerted: `is_outgoing` always yields `false`. Only [`ContentKind::Text`]
+    /// messages match (a media-only message with no caption cannot alert). Matching
+    /// uses the raw message text (spoilers included for matching only) with this
+    /// session's slot and the message's own chat/topic.
+    #[must_use]
+    fn keyword_alert_for(&self, m: &Message) -> bool {
+        if m.is_outgoing || m.content_kind != ContentKind::Text {
+            return false;
+        }
+        let topic = m.topic_id.map(i64::from);
+        self.compiled_alerts
+            .matches(&self.slot, m.chat_id, topic, &m.text)
     }
     /// Whether a message is currently filter-concealed (a matching Conceal rule and no
     /// user reveal for this key this session).
@@ -11163,6 +11246,7 @@ impl TelegramSession {
         };
         let chat_hidden_locally = self.local_chats.is_hidden(chat_id);
         let filter = self.filter_verdict_for(message);
+        let keyword_alert = self.keyword_alert_for(message);
         let notice = IncomingNotice {
             chat_id,
             chat_muted,
@@ -11171,6 +11255,7 @@ impl TelegramSession {
             sender_name,
             text,
             filter,
+            keyword_alert,
             chat_hidden_locally,
         };
         if self.incoming_notices.len() >= MAX_INCOMING_NOTICES {
@@ -15456,17 +15541,28 @@ impl TelegramSession {
     fn open_chat_filters_window(&mut self, chat_id: i64) {
         let scope = self.current_filter_scope_for_chat(chat_id);
         self.filter_draft = Some(FilterDraft {
-            scope,
+            scope: scope.clone(),
             pattern: String::new(),
             is_regex: false,
             case_sensitive: false,
             action: FilterAction::Hide,
+        });
+        self.alert_draft = Some(AlertDraft {
+            scope: scope.clone(),
+            pattern: String::new(),
+            is_regex: false,
+            case_sensitive: false,
         });
         // Seed the live compile-error map from any rules that failed to compile in the
         // committed prefs, so the user immediately sees why an existing rule is inert.
         self.filter_compile_errors.clear();
         for (id, err) in self.compiled_filters.errors() {
             self.filter_compile_errors.insert(*id, err.clone());
+        }
+        // Same seeding for keyword alerts that failed to compile in the committed prefs.
+        self.alert_compile_errors.clear();
+        for (id, err) in self.compiled_alerts.errors() {
+            self.alert_compile_errors.insert(*id, err.clone());
         }
         self.chat_filters_open = true;
     }
@@ -15731,6 +15827,195 @@ impl TelegramSession {
         }
         self.filter_draft = Some(draft);
     }
+    /// Render one editable keyword-alert row in the chat-filters window. Mirrors
+    /// [`Self::filter_rule_row_ui`] minus the action combo: an enable toggle, a
+    /// pattern field committed on lost focus, Regex/Aa toggles, a scope label and a
+    /// Delete button. Returns a staged [`AlertEdit`] (Update, or Remove on Delete) if
+    /// the user changed the row.
+    fn alert_rule_row_ui(&mut self, ui: &mut egui::Ui, alert: &KeywordAlert) -> Option<AlertEdit> {
+        let alert_id = alert.id;
+        let mut edit = None;
+        ui.push_id(("alert-rule", alert_id), |ui| {
+            let mut buffer = self
+                .alert_edit_buffers
+                .get(&alert_id)
+                .cloned()
+                .unwrap_or_else(|| alert.pattern.clone());
+            let mut enabled = alert.enabled;
+            let mut is_regex = alert.is_regex;
+            let mut case_sensitive = alert.case_sensitive;
+            let mut changed = false;
+            let mut pattern_commit = false;
+            let mut flag_changed = false;
+            ui.horizontal(|ui| {
+                if ui.checkbox(&mut enabled, "").changed() {
+                    changed = true;
+                    flag_changed = true;
+                }
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut buffer)
+                        .char_limit(MAX_PATTERN_CHARS)
+                        .desired_width(220.0)
+                        .hint_text("pattern"),
+                );
+                if resp.changed() {
+                    changed = true;
+                }
+                if resp.lost_focus() && buffer != alert.pattern {
+                    pattern_commit = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui
+                    .checkbox(&mut is_regex, "Regex")
+                    .on_hover_text("Treat the pattern as a regular expression")
+                    .changed()
+                {
+                    changed = true;
+                    flag_changed = true;
+                }
+                if ui
+                    .checkbox(&mut case_sensitive, "Aa")
+                    .on_hover_text("Match letter case")
+                    .changed()
+                {
+                    changed = true;
+                    flag_changed = true;
+                }
+                let scope_label = self.filter_scope_label(&alert.scope);
+                ui.label(egui::RichText::new(scope_label).weak().small());
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Delete").clicked() {
+                    edit = Some(AlertEdit::Remove(alert_id));
+                    self.alert_edit_buffers.remove(&alert_id);
+                }
+                if changed {
+                    match crate::telegram::filters::Matcher::compile(
+                        &buffer,
+                        is_regex,
+                        case_sensitive,
+                    )
+                    .err()
+                    {
+                        Some(err) => {
+                            self.alert_compile_errors.insert(alert_id, err);
+                        }
+                        None => {
+                            self.alert_compile_errors.remove(&alert_id);
+                        }
+                    }
+                }
+                if let Some(err) = self
+                    .alert_compile_errors
+                    .get(&alert_id)
+                    .filter(|s| !s.is_empty())
+                {
+                    ui.label(egui::RichText::new(err).color(egui::Color32::from_rgb(220, 90, 90)));
+                }
+            });
+            if edit.is_none() && (pattern_commit || flag_changed) {
+                let commit_pattern = if pattern_commit {
+                    buffer.clone()
+                } else {
+                    alert.pattern.clone()
+                };
+                edit = Some(AlertEdit::Update(KeywordAlert {
+                    id: alert_id,
+                    scope: alert.scope.clone(),
+                    pattern: commit_pattern,
+                    is_regex,
+                    case_sensitive,
+                    enabled,
+                }));
+            }
+            if buffer != alert.pattern && !pattern_commit {
+                self.alert_edit_buffers.insert(alert_id, buffer.clone());
+            } else {
+                self.alert_edit_buffers.remove(&alert_id);
+            }
+        });
+        edit
+    }
+    /// Render the "Add alert for this chat/topic" draft row. The draft's scope is
+    /// kept in sync with the current chat each frame; the Add button stages an
+    /// [`AlertEdit::Add`] (disabled at [`MAX_KEYWORD_ALERTS`]) and clears the pattern
+    /// (but keeps the flags for repeated adds).
+    fn alert_draft_row_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        current_scope: &FilterScope,
+        staged: &mut Vec<AlertEdit>,
+    ) {
+        let scope_label = self.filter_scope_label(current_scope);
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new(format!("Add alert for {scope_label}")).small());
+        let mut draft = self.alert_draft.clone().unwrap_or_else(|| AlertDraft {
+            scope: current_scope.clone(),
+            pattern: String::new(),
+            is_regex: false,
+            case_sensitive: false,
+        });
+        draft.scope = current_scope.clone();
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut draft.pattern)
+                        .char_limit(MAX_PATTERN_CHARS)
+                        .desired_width(220.0)
+                        .hint_text("pattern"),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            if ui.checkbox(&mut draft.is_regex, "Regex").changed() {
+                changed = true;
+            }
+            if ui.checkbox(&mut draft.case_sensitive, "Aa").changed() {
+                changed = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            let can_add = !draft.pattern.trim().is_empty()
+                && self.privacy().keyword_alerts.len() < MAX_KEYWORD_ALERTS;
+            if ui.add_enabled(can_add, egui::Button::new("Add")).clicked() {
+                staged.push(AlertEdit::Add {
+                    scope: draft.scope.clone(),
+                    pattern: draft.pattern.clone(),
+                    is_regex: draft.is_regex,
+                    case_sensitive: draft.case_sensitive,
+                });
+                draft.pattern.clear();
+                changed = true;
+            }
+        });
+        if changed {
+            match crate::telegram::filters::Matcher::compile(
+                &draft.pattern,
+                draft.is_regex,
+                draft.case_sensitive,
+            )
+            .err()
+            {
+                Some(err) => {
+                    self.alert_compile_errors.insert(ALERT_DRAFT_ERR_KEY, err);
+                }
+                None => {
+                    self.alert_compile_errors.remove(&ALERT_DRAFT_ERR_KEY);
+                }
+            }
+        }
+        if let Some(err) = self
+            .alert_compile_errors
+            .get(&ALERT_DRAFT_ERR_KEY)
+            .filter(|s| !s.is_empty())
+        {
+            ui.label(egui::RichText::new(err).color(egui::Color32::from_rgb(220, 90, 90)));
+        }
+        self.alert_draft = Some(draft);
+    }
     /// The per-chat "Message filters" window. Lists rules scoped to *exactly* this chat
     /// or topic (never a global rule), stages edits via the outbox, and offers an
     /// "Add a filter for this chat/topic" draft. Closed with the window's own close
@@ -15745,6 +16030,7 @@ impl TelegramSession {
         };
         let current_scope = self.current_filter_scope_for_chat(chat_id);
         let mut staged: Vec<FilterEdit> = Vec::new();
+        let mut staged_alerts: Vec<AlertEdit> = Vec::new();
         // Mirror the open flag into a local so the `.show` closure can hold `&mut self`
         // without conflicting with the `&mut bool` the Window's `.open` keeps alive.
         let mut open = self.chat_filters_open;
@@ -15788,10 +16074,44 @@ impl TelegramSession {
                 }
                 ui.separator();
                 self.filter_draft_row_ui(ui, &current_scope, &mut staged);
+                // Keyword alerts: notify about matching messages even in muted chats.
+                ui.separator();
+                ui.label(egui::RichText::new("Keyword alerts").strong());
+                ui.weak("Notify me about messages that match, even in muted chats.");
+                let alerts_scoped: Vec<KeywordAlert> = self
+                    .privacy()
+                    .keyword_alerts
+                    .iter()
+                    .filter(|a| {
+                        matches!(
+                            a.scope,
+                            FilterScope::Chat { .. } | FilterScope::Topic { .. }
+                        ) && a.scope.applies_to(&self.slot, chat_id, current_topic)
+                    })
+                    .cloned()
+                    .collect();
+                if alerts_scoped.is_empty() {
+                    ui.weak("No keyword alerts for this chat yet.");
+                } else {
+                    egui::ScrollArea::vertical()
+                        .max_height(180.0)
+                        .show(ui, |ui| {
+                            for alert in &alerts_scoped {
+                                if let Some(edit) = self.alert_rule_row_ui(ui, alert) {
+                                    staged_alerts.push(edit);
+                                }
+                            }
+                        });
+                }
+                ui.separator();
+                self.alert_draft_row_ui(ui, &current_scope, &mut staged_alerts);
             });
         self.chat_filters_open = open;
         for edit in staged {
             self.push_filter_edit(edit);
+        }
+        for edit in staged_alerts {
+            self.push_alert_edit(edit);
         }
     }
     /// Secret-chat/private-chat affordances for the chat header. For a secret chat: a
@@ -21011,6 +21331,59 @@ mod tests {
         });
         session.set_privacy(std::sync::Arc::new(changed));
         assert_eq!(session.filter_rebuilds, initial + 1);
+    }
+    #[test]
+    fn set_privacy_rebuilds_alerts_only_when_alerts_change() {
+        use crate::telegram::privacy_prefs::{FilterScope, KeywordAlert};
+        let mut session = TelegramSession::new(Box::new(FakeClient::new()), &dummy_config());
+        let base = std::sync::Arc::new(PrivacyPrefs::default());
+        session.set_privacy(base.clone());
+        let initial = session.alert_rebuilds;
+        // A different Arc but identical keyword_alerts Vec (both empty) must not rebuild.
+        let same = std::sync::Arc::new(PrivacyPrefs::default());
+        session.set_privacy(same.clone());
+        assert_eq!(session.alert_rebuilds, initial);
+        // A real content change to the keyword_alerts Vec rebuilds exactly once.
+        let mut changed = PrivacyPrefs::default();
+        changed.keyword_alerts.push(KeywordAlert {
+            id: 1,
+            scope: FilterScope::Global,
+            pattern: "hello".to_string(),
+            is_regex: false,
+            case_sensitive: false,
+            enabled: true,
+        });
+        session.set_privacy(std::sync::Arc::new(changed));
+        assert_eq!(session.alert_rebuilds, initial + 1);
+    }
+    #[test]
+    fn incoming_keyword_alert_sets_flag_and_outgoing_does_not() {
+        use crate::telegram::privacy_prefs::{FilterScope, KeywordAlert};
+        let mut session = TelegramSession::new(Box::new(FakeClient::new()), &dummy_config());
+        let mut prefs = PrivacyPrefs::default();
+        prefs.keyword_alerts.push(KeywordAlert {
+            id: 1,
+            scope: FilterScope::Global,
+            pattern: "deploy".to_string(),
+            is_regex: false,
+            case_sensitive: false,
+            enabled: true,
+        });
+        session.set_privacy(std::sync::Arc::new(prefs));
+        // An incoming matching message sets the keyword_alert flag.
+        session.push_incoming_notice(&text_message(1, 10, false, "the deploy is ready"));
+        let notice = session.take_incoming_notices().pop().expect("notice");
+        assert!(notice.keyword_alert);
+        // An outgoing matching message does not alert.
+        session.push_incoming_notice(&text_message(2, 10, true, "the deploy is ready"));
+        let notice = session.take_incoming_notices().pop().expect("notice");
+        assert!(!notice.keyword_alert);
+        // A non-text message never alerts, even when it matches on its stale label.
+        let mut media = text_message(3, 10, false, "deploy");
+        media.content_kind = ContentKind::NonText;
+        session.push_incoming_notice(&media);
+        let notice = session.take_incoming_notices().pop().expect("notice");
+        assert!(!notice.keyword_alert);
     }
     #[test]
     fn folder_load_error_404_marks_loaded_other_codes_backoff() {

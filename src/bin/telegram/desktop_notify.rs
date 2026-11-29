@@ -73,6 +73,9 @@ pub struct ToastInput {
     pub text: String,
     /// Whether the chat is locally hidden (suppressed in streamer mode).
     pub chat_hidden_locally: bool,
+    /// Whether this message matched a keyword alert. When set, the summary is
+    /// labelled as a keyword alert (see [`compose_toast`]).
+    pub keyword_alert: bool,
 }
 
 /// A fully-composed toast ready to hand to a [`ToastSink`].
@@ -129,6 +132,24 @@ pub fn compose_toast(input: &ToastInput, prefs: &PrivacyPrefs) -> Option<ToastRe
         NotificationRedaction::HideText | NotificationRedaction::HideBoth
     );
 
+    // A keyword-alert toast is labelled as such. When the sender is hidden by the
+    // effective redaction the summary is the app name plus the label; otherwise the
+    // normal summary is prefixed with the label.
+    if input.keyword_alert && hide_sender {
+        let summary = format!("{APP_NAME}: keyword alert");
+        let body = if hide_text {
+            "New message".to_string()
+        } else {
+            let masked = mask_phones_in_text(&input.text);
+            let line = collapse_whitespace(&masked);
+            if line.is_empty() {
+                "New message".to_string()
+            } else {
+                truncate_body(&line)
+            }
+        };
+        return Some(ToastRequest { key, summary, body });
+    }
     let summary = if hide_sender {
         APP_NAME.to_string()
     } else if let Some(sender) = &input.sender_name {
@@ -147,6 +168,11 @@ pub fn compose_toast(input: &ToastInput, prefs: &PrivacyPrefs) -> Option<ToastRe
         sfw_title(&input.chat_title)
     } else {
         input.chat_title.clone()
+    };
+    let summary = if input.keyword_alert {
+        format!("Keyword alert: {summary}")
+    } else {
+        summary
     };
 
     let body = if hide_text {
@@ -485,7 +511,14 @@ mod tests {
             sender_name: None,
             text: "hello world".to_string(),
             chat_hidden_locally: false,
+            keyword_alert: false,
         }
+    }
+
+    fn input_with_keyword_alert() -> ToastInput {
+        let mut input = input();
+        input.keyword_alert = true;
+        input
     }
 
     #[test]
@@ -706,5 +739,42 @@ mod tests {
     fn coalesce_map_unknown_key_returns_zero() {
         let map = CoalesceMap::new();
         assert_eq!(map.get("missing"), 0);
+    }
+
+    #[test]
+    fn keyword_alert_prefixed_when_sender_visible() {
+        // When the sender is not hidden by redaction, the summary is the normal one
+        // prefixed with "Keyword alert: ".
+        let prefs = prefs_with(true, false, false, NotificationRedaction::Off);
+        let req = compose_toast(&input_with_keyword_alert(), &prefs).expect("toast");
+        assert_eq!(req.summary, "Keyword alert: Rust Lovers Club");
+        assert_eq!(req.body, "hello world");
+
+        let prefs = prefs_with(true, false, false, NotificationRedaction::HideText);
+        let req = compose_toast(&input_with_keyword_alert(), &prefs).expect("toast");
+        assert_eq!(req.summary, "Keyword alert: Rust Lovers Club");
+        assert_eq!(req.body, "New message");
+    }
+
+    #[test]
+    fn keyword_alert_hidden_sender_uses_app_label() {
+        // When the sender is hidden, the summary is the app name plus the label and
+        // never discloses the chat or sender.
+        let prefs = prefs_with(true, false, false, NotificationRedaction::HideSender);
+        let req = compose_toast(&input_with_keyword_alert(), &prefs).expect("toast");
+        assert_eq!(req.summary, "Fuzzygram: keyword alert");
+        assert_eq!(req.body, "hello world");
+
+        let prefs = prefs_with(true, false, false, NotificationRedaction::HideBoth);
+        let req = compose_toast(&input_with_keyword_alert(), &prefs).expect("toast");
+        assert_eq!(req.summary, "Fuzzygram: keyword alert");
+        assert_eq!(req.body, "New message");
+    }
+
+    #[test]
+    fn keyword_alert_sfw_still_shortens_visible_summary() {
+        let prefs = prefs_with(true, true, false, NotificationRedaction::Off);
+        let req = compose_toast(&input_with_keyword_alert(), &prefs).expect("toast");
+        assert_eq!(req.summary, "Keyword alert: RLC");
     }
 }

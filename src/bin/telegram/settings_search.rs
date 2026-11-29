@@ -159,12 +159,14 @@ const KW_PRIVACY_FILTERS: &[&str] = &[
     "block words",
     "conceal",
 ];
+const KW_PRIVACY_KEYWORD_ALERTS: &[&str] =
+    &["alert", "keyword", "mention", "highlight", "notify", "ping"];
 
 /// The static catalog of every known setting, in canonical section order.
 ///
 /// The host renders each row by `id`; nothing here depends on how the row is
 /// actually implemented.
-pub static ENTRIES: [SettingEntry; 40] = [
+pub static ENTRIES: [SettingEntry; 41] = [
     // ------------------------------------------------------------- Appearance
     SettingEntry {
         id: "theme",
@@ -318,6 +320,12 @@ pub static ENTRIES: [SettingEntry; 40] = [
         section: SettingsSection::PrivacyAndSecurity,
         title: "Message filters",
         keywords: KW_PRIVACY_FILTERS,
+    },
+    SettingEntry {
+        id: "privacy_keyword_alerts",
+        section: SettingsSection::PrivacyAndSecurity,
+        title: "Keyword alerts",
+        keywords: KW_PRIVACY_KEYWORD_ALERTS,
     },
     // ------------------------------------------------------- Proxy & network
     SettingEntry {
