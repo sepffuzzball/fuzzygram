@@ -4639,9 +4639,15 @@ impl TelegramApp {
     /// Compact account selector for the left rail. Reuses the same registry-backed
     /// switch path as [`Self::account_switcher_ui`] (colour dot, switch, theme).
     fn rail_account_switcher_ui(&mut self, ui: &mut egui::Ui) {
+        // A single account is already covered by the status-bar switcher.
+        if self.registry.slots().len() < 2 {
+            return;
+        }
         let active = self.registry.active();
         let mut chosen = active;
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
+            ui.spacing_mut().button_padding = egui::vec2(3.0, 1.0);
             for slot in self.registry.slots().to_vec() {
                 let selected = slot.id == active;
                 let text = format!("● {}", self.account_label(slot.id));
@@ -4701,7 +4707,7 @@ impl eframe::App for TelegramApp {
         let palette = self.effective_theme().resolve(ctx.theme());
         let toolbar = egui::Frame::side_top_panel(&ctx.style())
             .fill(palette.panel)
-            .inner_margin(egui::Margin::symmetric(12, 8));
+            .inner_margin(egui::Margin::symmetric(10, 4));
         let active = self.registry.active();
 
         // Ctrl/Cmd+1..3 account switching. Skipped while a text field is focused (or
@@ -4808,8 +4814,10 @@ impl eframe::App for TelegramApp {
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            self.rail_account_switcher_ui(ui);
-                            ui.separator();
+                            if self.registry.slots().len() >= 2 {
+                                self.rail_account_switcher_ui(ui);
+                                ui.separator();
+                            }
                             // Re-resolve the active slot in case the rail switcher just
                             // changed it, so the folder rail never draws a stale account.
                             let now = self.registry.active();

@@ -55,6 +55,60 @@ pub fn icon_button(
     response.on_hover_text(label)
 }
 
+/// Glyphs used by the compact header icon buttons. Every glyph must exist in the
+/// bundled fonts (egui defaults plus the Noto emoji fallback); see the test below.
+pub mod glyph {
+    pub const SAVED: &str = "🔖";
+    pub const ARCHIVE: &str = "📦";
+    pub const DISCOVER: &str = "🌐";
+    pub const SEARCH: &str = "🔍";
+    pub const MEMBERS: &str = "👥";
+    pub const MEDIA: &str = "🖼";
+    pub const MORE: &str = "…";
+    #[cfg(test)]
+    pub const ALL: [&str; 7] = [SAVED, ARCHIVE, DISCOVER, SEARCH, MEMBERS, MEDIA, MORE];
+}
+
+/// The one size every compact glyph button (and glyph menu button) uses.
+pub const GLYPH_BUTTON_SIZE: egui::Vec2 = vec2(28.0, 26.0);
+
+fn glyph_widget(glyph: &str, selected: bool) -> egui::Button<'_> {
+    egui::Button::new(glyph)
+        .min_size(GLYPH_BUTTON_SIZE)
+        .corner_radius(super::appearance::control_radius())
+        .frame_when_inactive(selected)
+        .selected(selected)
+}
+
+/// A compact, frameless-until-hovered glyph button with hover text and an
+/// accessible label. `selected` shows the toggled-on state.
+pub fn glyph_button(
+    ui: &mut egui::Ui,
+    glyph: &str,
+    label: &str,
+    enabled: bool,
+    selected: bool,
+) -> egui::Response {
+    let response = ui.add_enabled(enabled, glyph_widget(glyph, selected));
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, selected, label)
+    });
+    response.on_hover_text(label).on_disabled_hover_text(label)
+}
+
+/// A glyph button (same size as [`glyph_button`]) that opens a dropdown menu.
+pub fn glyph_menu_button<R>(
+    ui: &mut egui::Ui,
+    glyph: &str,
+    label: &str,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::Response {
+    let (response, _) = egui::containers::menu::MenuButton::from_button(glyph_widget(glyph, false))
+        .ui(ui, add_contents);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    response.on_hover_text(label)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -76,5 +130,41 @@ mod tests {
         assert!(settings.left() > media.right());
         assert!(settings.width() >= 34.0 && media.width() >= 34.0);
         assert_eq!(settings.center().y, media.center().y);
+    }
+
+    #[test]
+    fn header_glyphs_exist_in_bundled_fonts() {
+        let ctx = egui::Context::default();
+        crate::ui::emoji::install(&ctx);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            ctx.fonts_mut(|fonts| {
+                let id = egui::FontId::proportional(14.0);
+                for g in glyph::ALL {
+                    assert!(fonts.has_glyphs(&id, g), "missing glyph {g:?}");
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn glyph_buttons_share_one_size() {
+        let ctx = egui::Context::default();
+        crate::ui::emoji::install(&ctx);
+        let mut rects = Vec::new();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    for g in glyph::ALL {
+                        rects.push(glyph_button(ui, g, "x", true, false).rect);
+                    }
+                    rects.push(glyph_menu_button(ui, glyph::MORE, "More", |_| ()).rect);
+                });
+            });
+        });
+        let first = rects[0].size();
+        assert!(first.x >= GLYPH_BUTTON_SIZE.x && first.y >= GLYPH_BUTTON_SIZE.y);
+        for r in &rects {
+            assert_eq!(r.size(), first);
+        }
     }
 }

@@ -2073,6 +2073,13 @@ pub struct TelegramSession {
     /// Draft text of the in-chat search input (only sent on explicit submit).
     pub search_query: String,
     search_filter: MessageFilter,
+    /// Whether the in-chat search bar is toggled open from the chat header. An active
+    /// search (non-empty query/filter or showing results) keeps the bar visible anyway.
+    /// Reset whenever the selected chat changes.
+    chat_search_open: bool,
+    /// Whether the "Join by invite link" window (opened from the sidebar overflow menu)
+    /// is showing.
+    join_link_open: bool,
     /// Sidebar chat-list filter (title substring); submitted to `searchChats` on Enter.
     pub sidebar_query: String,
     /// Whether the sidebar search field searches all chats (global search) instead of filtering
@@ -2672,6 +2679,8 @@ impl TelegramSession {
             search: SearchCoordinator::new(),
             search_query: String::new(),
             search_filter: MessageFilter::default(),
+            chat_search_open: false,
+            join_link_open: false,
             sidebar_query: String::new(),
             global_search_mode: false,
             actions: ActionsCoordinator::new(),
@@ -11452,6 +11461,8 @@ impl TelegramSession {
         let previous = self.selected_chat.replace(chat_id);
         let switching = previous != Some(chat_id);
         if switching {
+            // The in-chat search bar toggle belongs to the chat being left.
+            self.chat_search_open = false;
             // Remember the previous chat's scroll position before leaving it (a
             // run-scoped, non-persistent recall for reopening), and arm a one-time
             // restore for the chat we are about to open.
@@ -11814,6 +11825,7 @@ impl TelegramSession {
         self.chat_mute.cancel();
         self.chat_mute.reset_status();
         self.cancel_poll_compose();
+        self.chat_search_open = false;
         if let Some(chat_id) = self.selected_chat.take() {
             // Remember the chat's scroll position before leaving it, and clear any
             // pending one-time restore so it never leaks into the next chat.
@@ -13936,60 +13948,21 @@ impl TelegramSession {
         // actually within the panel clip, so the bounded avatar cache never evicts an
         // on-screen sidebar row.
         self.visible_sidebar_avatars.clear();
-        if self.favorites_ready() {
+        let ready = self.favorites_ready();
+        if ready {
             self.sync_invite_scope();
-            // Surface the account's own identity label (display name or @username) at the
-            // top of the sidebar, if one is available. Never a secret, never a path.
-            if let Some(label) = self.self_label() {
-                ui.label(egui::RichText::new(label).weak());
-            }
-            ui.collapsing("Join by invite link", |ui| {
-                let mut view = super::chat_invites_ui::invites_view(&self.invites, None);
-                view.can_manage = false;
-                let action = super::chat_invites_ui::invites_panel_ui(
-                    ui,
-                    &view,
-                    &mut self.invite_ui,
-                    &|_| String::new(),
-                )
-                .intent;
-                self.route_invite_intent(action);
-            });
-            if ui
-                .add_enabled(
-                    self.saved_messages_pending.is_none(),
-                    egui::Button::new("Saved Messages"),
-                )
-                .clicked()
-            {
-                self.open_saved_messages();
-            }
+        }
+        // One compact header row: own avatar, the search box, and glyph actions. Rarer
+        // actions (join by invite link, "Search all chats") live in the overflow menu.
+        self.sidebar_header_row_ui(ui, ready);
+        if ready {
+            self.join_link_window_ui(ui.ctx());
             if self.saved_messages_error {
                 ui.weak("Saved Messages couldn’t open. Try again.");
-            }
-            if ui
-                .selectable_label(self.show_discovery, "Search Telegram")
-                .clicked()
-            {
-                if self.show_discovery {
-                    self.close_discovery();
-                } else {
-                    self.current_list = ChatListId::Main;
-                    self.show_discovery = true;
-                }
             }
             if self.show_discovery {
                 self.discovery_ui(ui);
                 return;
-            }
-            let on_archive = self.current_list == ChatListId::Archive;
-            if ui.selectable_label(on_archive, "Archived chats").clicked() {
-                let target = if on_archive {
-                    ChatListId::Main
-                } else {
-                    ChatListId::Archive
-                };
-                self.switch_to_list(target);
             }
             if let Some(error) = self.archive.last_action_error() {
                 ui.weak(error);
@@ -14003,34 +13976,6 @@ impl TelegramSession {
         // without rendering any ad content while it is still gating.
         if self.state.auth.is_ready() {
             self.sponsored_prepare_ui(ui);
-        }
-        ui.horizontal(|ui| {
-            let mode = self.global_search_mode;
-            ui.add(
-                egui::TextEdit::singleline(&mut self.sidebar_query)
-                    .desired_width(ui.available_width())
-                    .hint_text(if mode {
-                        "Search all chats…"
-                    } else {
-                        "Search chats…"
-                    }),
-            );
-        });
-        // "Search all chats" mode: the sidebar search field drives a global (cross-chat) search
-        // instead of filtering the visible chat list. The debounced query is emitted by
-        // `GlobalSearch::tick` (already wired); leaving the mode (or switching account) resets it.
-        if ui
-            .checkbox(&mut self.global_search_mode, "All chats")
-            .changed()
-        {
-            if self.global_search_mode {
-                // Entering: re-issue the current text as a global query.
-                self.global_search
-                    .set_query(&self.sidebar_query, Instant::now());
-            } else {
-                // Leaving: idle the coordinator (drops results) and clear the spawned query.
-                self.global_search.set_query("", Instant::now());
-            }
         }
         if self.global_search_mode {
             self.global_search_ui(ui);
@@ -14092,6 +14037,133 @@ impl TelegramSession {
         if let Some(chat_id) = open {
             self.open_chat(chat_id);
         }
+    }
+    /// The single sidebar header row: a small own avatar (when the self id is known),
+    /// the chat search box taking the remaining width, then glyph buttons for Saved
+    /// Messages, Archived chats, Search Telegram and an overflow menu. Before the
+    /// account is ready only the search box and the overflow menu are shown.
+    fn sidebar_header_row_ui(&mut self, ui: &mut egui::Ui, ready: bool) {
+        use crate::ui::toolbar::{GLYPH_BUTTON_SIZE, glyph, glyph_button, glyph_menu_button};
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if ready && let Some(uid) = self.self_user_id() {
+                let (rect, resp) =
+                    ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
+                self.paint_avatar(ui, AvatarTarget::User(uid), rect.center(), 12.0);
+                if let Some(label) = self.self_label() {
+                    resp.on_hover_text(label);
+                }
+                if !self.privacy().sfw_mode {
+                    let file_id = self
+                        .state
+                        .users
+                        .get(&uid)
+                        .and_then(|u| u.avatar.as_ref())
+                        .map(|a| a.file_id);
+                    self.ensure_avatar(AvatarTarget::User(uid), file_id, raster::AUTO_PRIORITY);
+                }
+                self.visible_sidebar_avatars.insert(AvatarTarget::User(uid));
+            }
+            let buttons = if ready { 4.0 } else { 1.0 };
+            let reserved = buttons * (GLYPH_BUTTON_SIZE.x + ui.spacing().item_spacing.x);
+            let mode = self.global_search_mode;
+            ui.add(
+                egui::TextEdit::singleline(&mut self.sidebar_query)
+                    .desired_width((ui.available_width() - reserved).max(60.0))
+                    .hint_text(if mode {
+                        "Search all chats…"
+                    } else {
+                        "Search chats…"
+                    }),
+            );
+            if ready {
+                if glyph_button(
+                    ui,
+                    glyph::SAVED,
+                    "Saved Messages",
+                    self.saved_messages_pending.is_none(),
+                    false,
+                )
+                .clicked()
+                {
+                    self.open_saved_messages();
+                }
+                let on_archive = self.current_list == ChatListId::Archive;
+                if glyph_button(ui, glyph::ARCHIVE, "Archived chats", true, on_archive).clicked() {
+                    let target = if on_archive {
+                        ChatListId::Main
+                    } else {
+                        ChatListId::Archive
+                    };
+                    self.switch_to_list(target);
+                }
+                if glyph_button(
+                    ui,
+                    glyph::DISCOVER,
+                    "Search Telegram",
+                    true,
+                    self.show_discovery,
+                )
+                .clicked()
+                {
+                    if self.show_discovery {
+                        self.close_discovery();
+                    } else {
+                        self.current_list = ChatListId::Main;
+                        self.show_discovery = true;
+                    }
+                }
+            }
+            glyph_menu_button(ui, glyph::MORE, "More", |ui| {
+                if ready && ui.button("Join by invite link…").clicked() {
+                    self.join_link_open = true;
+                    ui.close();
+                }
+                // "Search all chats" mode: the sidebar search field drives a global
+                // (cross-chat) search instead of filtering the visible chat list. The
+                // debounced query is emitted by `GlobalSearch::tick` (already wired);
+                // leaving the mode (or switching account) resets it.
+                if ui
+                    .checkbox(&mut self.global_search_mode, "Search all chats")
+                    .changed()
+                {
+                    if self.global_search_mode {
+                        // Entering: re-issue the current text as a global query.
+                        self.global_search
+                            .set_query(&self.sidebar_query, Instant::now());
+                    } else {
+                        // Leaving: idle the coordinator (drops results) and clear the
+                        // spawned query.
+                        self.global_search.set_query("", Instant::now());
+                    }
+                }
+            });
+        });
+    }
+    /// The "Join by invite link" window, opened from the sidebar overflow menu. Same
+    /// non-managing invites panel and intent routing as the former inline section.
+    fn join_link_window_ui(&mut self, ctx: &egui::Context) {
+        if !self.join_link_open {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Join by invite link")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                let mut view = super::chat_invites_ui::invites_view(&self.invites, None);
+                view.can_manage = false;
+                let action = super::chat_invites_ui::invites_panel_ui(
+                    ui,
+                    &view,
+                    &mut self.invite_ui,
+                    &|_| String::new(),
+                )
+                .intent;
+                self.route_invite_intent(action);
+            });
+        self.join_link_open = open;
     }
     /// Renders the "Search all chats" global results in place of the chat list. Results are grouped
     /// by chat, and a click opens the chat and jumps to the message (reusing the existing
@@ -15358,8 +15430,13 @@ impl TelegramSession {
         // is visible even while searching; the timeline itself swaps correctly.
         self.pinned_banner_ui(ui, chat_id);
         ui.separator();
-        self.search_bar_ui(ui);
-        ui.separator();
+        // The in-chat search bar is opened from the header's Search icon. An active
+        // search (typed query, chosen filter, or results showing) keeps it visible so
+        // a running search can never disappear behind the toggle.
+        if self.chat_search_bar_visible() {
+            self.search_bar_ui(ui);
+            ui.separator();
+        }
         self.pin_confirm_ui(ui.ctx());
         self.mini_app_consent_ui(ui.ctx());
         self.capture_mini_app_theme(ui.ctx());
@@ -15414,114 +15491,109 @@ impl TelegramSession {
         // The per-chat "Message filters" window (opened from the chat header menu).
         self.chat_filters_window_ui(ui.ctx());
     }
-    /// A focused chat header: avatar, title and a muted per-chat status line.
+    /// Whether the in-chat search bar is shown: toggled open from the header, or kept
+    /// visible by an active search (typed query, non-default filter, or results).
+    fn chat_search_bar_visible(&self) -> bool {
+        self.chat_search_open
+            || !self.search_query.is_empty()
+            || self.search_filter != MessageFilter::default()
+            || self.search.is_active()
+    }
+    /// A focused, single-row chat header: avatar, a title/status block (the title
+    /// truncates instead of wrapping), then right-aligned glyph buttons for Search,
+    /// Members, Shared media and an overflow menu holding every rarer action.
     fn chat_header_ui(&mut self, ui: &mut egui::Ui, chat_id: i64, title: &str) {
+        use crate::ui::toolbar::{glyph, glyph_button, glyph_menu_button};
         let palette = self.palette;
-        ui.horizontal_wrapped(|ui| {
-            let (circle, _) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
-            let center = circle.center();
-            self.paint_avatar(ui, AvatarTarget::Chat(chat_id), center, 20.0);
-            ui.add_space(6.0);
-            let status = if self.chat_is_secret(chat_id) {
-                "🔒 Secret chat"
-            } else if self.group_chat(chat_id) {
-                "group"
-            } else {
-                "private chat"
-            };
-            let user_id = self.state.chats.get(&chat_id).and_then(|c| c.user_id);
-            let resolved = self.display_name_for(title, user_id).to_string();
-            let display_title = if self.privacy().sfw_mode {
-                super::sfw::sfw_title(&resolved)
-            } else {
-                resolved
-            };
-            ui.vertical(|ui| {
-                ui.label(
-                    egui::RichText::new(display_title)
-                        .size(17.0)
-                        .strong()
-                        .color(palette.text),
-                );
-                ui.label(egui::RichText::new(status).size(12.0).color(palette.muted));
-            });
-            // Secret-chat affordances: a key/fingerprint dialog, a self-destruct timer
-            // picker, and an armed close/delete. Also a "Start secret chat" entry point
-            // on ordinary private user chats.
-            self.secret_chat_header_ui(ui, chat_id);
-            if let Some(user) = self.profile_user(chat_id)
-                && ui.button("Profile").clicked()
-            {
-                self.open_contact_profile(chat_id, user);
-            }
-            // The members roster opens only for a chat the current account is a
-            // verified member of (a channel additionally requires the sponsorship
-            // gate to have permitted the roster). Clicking toggles the roster panel.
-            if self.members_scope().is_some()
-                && ui
-                    .selectable_label(self.members_visible, "Members")
-                    .clicked()
-            {
-                self.members_visible = !self.members_visible;
-                self.sync_members_scope();
-            }
-            if self.text_send_options_allowed() && ui.button("Scheduled").clicked() {
-                self.open_scheduled_queue(chat_id);
-            }
-            // Shared-media panel, toggled from the chat toolbar. It is scoped to the chat (and to the
-            // currently open forum topic, if any) and never auto-fetches — opening it sends the count
-            // request and, if needed, a first page for the active tab.
-            if self.favorites_ready()
-                && ui
-                    .selectable_label(self.shared_media_open, "Shared media")
-                    .clicked()
-            {
-                if self.shared_media_open {
-                    self.shared_media_open = false;
-                } else {
-                    self.open_shared_media(chat_id, self.forum_selected_topic);
-                }
-            }
-            // Download manager panel, toggled from the chat toolbar. On open we kick a fresh
-            // search so the panel has rows (the filter carries the current tab + query).
-            if self.favorites_ready() {
-                let toggle = ui
-                    .selectable_label(self.downloads_open, "Downloads")
-                    .on_hover_text("Manage active and completed downloads")
-                    .clicked();
-                if toggle {
-                    self.downloads_open = !self.downloads_open;
-                    if self.downloads_open {
-                        let filter = super::downloads::Filter {
-                            tab: self.downloads_ui.tab,
-                            query: self.downloads_ui.search_query.trim().to_string(),
-                        };
-                        let cmds = self.downloads.search(filter);
-                        self.route_download_commands(cmds);
-                    }
-                }
-            }
-            if self.favorites_ready() {
-                ui.menu_button("Notifications", |ui| {
-                    use super::chat_mute::{Cmd, MuteChange, MuteUiAction};
-                    let outcome = super::chat_mute::chat_mute_ui(ui, self.chat_mute.status());
-                    let change = match outcome.action {
-                        MuteUiAction::None => return,
-                        MuteUiAction::Mute(duration) => MuteChange::Mute(duration),
-                        MuteUiAction::Unmute => MuteChange::Unmute,
-                        MuteUiAction::RestoreDefault => MuteChange::RestoreDefault,
-                    };
-                    if let Some(Cmd::Send(request)) =
-                        self.chat_mute
-                            .begin(chat_id, change, self.epoch, Instant::now())
-                    {
-                        self.client.send(request);
-                    }
+        let status = if self.chat_is_secret(chat_id) {
+            "🔒 Secret chat"
+        } else if self.group_chat(chat_id) {
+            "group"
+        } else {
+            "private chat"
+        };
+        let user_id = self.state.chats.get(&chat_id).and_then(|c| c.user_id);
+        let resolved = self.display_name_for(title, user_id).to_string();
+        let display_title = if self.privacy().sfw_mode {
+            super::sfw::sfw_title(&resolved)
+        } else {
+            resolved
+        };
+        ui.horizontal(|ui| {
+            let (circle, _) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::hover());
+            self.paint_avatar(ui, AvatarTarget::Chat(chat_id), circle.center(), 16.0);
+            ui.add_space(4.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                // Right-to-left: the overflow menu sits at the far right.
+                glyph_menu_button(ui, glyph::MORE, "More chat actions", |ui| {
+                    self.chat_header_overflow_menu_ui(ui, chat_id);
                 });
-            }
-            self.chat_wallpaper_menu_ui(ui, chat_id);
-            self.chat_filters_menu_ui(ui, chat_id);
+                // Shared-media panel. It is scoped to the chat (and to the currently
+                // open forum topic, if any) and never auto-fetches; opening it sends the
+                // count request and, if needed, a first page for the active tab.
+                if self.favorites_ready()
+                    && glyph_button(
+                        ui,
+                        glyph::MEDIA,
+                        "Shared media",
+                        true,
+                        self.shared_media_open,
+                    )
+                    .clicked()
+                {
+                    if self.shared_media_open {
+                        self.shared_media_open = false;
+                    } else {
+                        self.open_shared_media(chat_id, self.forum_selected_topic);
+                    }
+                }
+                // The members roster opens only for a chat the current account is a
+                // verified member of (a channel additionally requires the sponsorship
+                // gate to have permitted the roster). Clicking toggles the roster panel.
+                if self.members_scope().is_some()
+                    && glyph_button(ui, glyph::MEMBERS, "Members", true, self.members_visible)
+                        .clicked()
+                {
+                    self.members_visible = !self.members_visible;
+                    self.sync_members_scope();
+                }
+                if glyph_button(
+                    ui,
+                    glyph::SEARCH,
+                    "Search in this chat",
+                    true,
+                    self.chat_search_bar_visible(),
+                )
+                .clicked()
+                {
+                    self.chat_search_open = !self.chat_search_open;
+                }
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(display_title)
+                                .size(15.5)
+                                .strong()
+                                .color(palette.text),
+                        )
+                        .truncate(),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(status).size(12.0).color(palette.muted),
+                        )
+                        .truncate(),
+                    );
+                });
+            });
         });
+        // A pending secret-chat close/delete confirmation (and any secret-chat error)
+        // stays visible under the header rather than hiding inside the menu.
+        if let Some(sid) = self.secret_chat_id_of(chat_id) {
+            self.secret_chat_armed_ui(ui, sid);
+        }
         self.contact_profile_ui(ui.ctx(), chat_id, title);
         self.scheduled_queue_ui(ui.ctx());
         // Auto-fetch this chat's small photo for the header (scoped to Ready/account).
@@ -15540,6 +15612,64 @@ impl TelegramSession {
                 raster::AUTO_PRIORITY,
             );
         }
+    }
+    /// The chat header's overflow menu: every chat action that is not a header icon,
+    /// with the same conditions and handlers as the former inline toolbar. Kept as one
+    /// function so it can move wholesale into a "Chat settings" modal later.
+    fn chat_header_overflow_menu_ui(&mut self, ui: &mut egui::Ui, chat_id: i64) {
+        if let Some(user) = self.profile_user(chat_id)
+            && ui.button("Profile").clicked()
+        {
+            self.open_contact_profile(chat_id, user);
+            ui.close();
+        }
+        if self.text_send_options_allowed() && ui.button("Scheduled").clicked() {
+            self.open_scheduled_queue(chat_id);
+            ui.close();
+        }
+        // Download manager panel. On open we kick a fresh search so the panel has rows
+        // (the filter carries the current tab + query).
+        if self.favorites_ready() {
+            let toggle = ui
+                .selectable_label(self.downloads_open, "Downloads")
+                .on_hover_text("Manage active and completed downloads")
+                .clicked();
+            if toggle {
+                self.downloads_open = !self.downloads_open;
+                if self.downloads_open {
+                    let filter = super::downloads::Filter {
+                        tab: self.downloads_ui.tab,
+                        query: self.downloads_ui.search_query.trim().to_string(),
+                    };
+                    let cmds = self.downloads.search(filter);
+                    self.route_download_commands(cmds);
+                }
+                ui.close();
+            }
+        }
+        if self.favorites_ready() {
+            ui.menu_button("Notifications", |ui| {
+                use super::chat_mute::{Cmd, MuteChange, MuteUiAction};
+                let outcome = super::chat_mute::chat_mute_ui(ui, self.chat_mute.status());
+                let change = match outcome.action {
+                    MuteUiAction::None => return,
+                    MuteUiAction::Mute(duration) => MuteChange::Mute(duration),
+                    MuteUiAction::Unmute => MuteChange::Unmute,
+                    MuteUiAction::RestoreDefault => MuteChange::RestoreDefault,
+                };
+                if let Some(Cmd::Send(request)) =
+                    self.chat_mute
+                        .begin(chat_id, change, self.epoch, Instant::now())
+                {
+                    self.client.send(request);
+                }
+            });
+        }
+        self.chat_wallpaper_menu_ui(ui, chat_id);
+        self.chat_filters_menu_ui(ui, chat_id);
+        // Secret-chat affordances (key dialog, timer, close/delete) in a submenu, or a
+        // "Start secret chat" entry point on ordinary private user chats.
+        self.secret_chat_header_ui(ui, chat_id);
     }
     /// The "Chat wallpaper…" header menu: a picker of preset swatches (theme, solid,
     /// gradient, pattern) plus a "Reset to default" action. The selection is purely
@@ -16189,23 +16319,33 @@ impl TelegramSession {
             self.push_alert_edit(edit);
         }
     }
-    /// Secret-chat/private-chat affordances for the chat header. For a secret chat: a
-    /// key/fingerprint dialog trigger, a self-destruct timer picker, and an armed
-    /// close/delete. For an ordinary private user chat: a "Start secret chat" entry point.
-    fn secret_chat_header_ui(&mut self, ui: &mut egui::Ui, chat_id: i64) {
-        let secret_id = self.state.chats.get(&chat_id).and_then(|c| match c.kind {
+    /// The secret chat id of `chat_id`, if it is a secret chat.
+    fn secret_chat_id_of(&self, chat_id: i64) -> Option<i32> {
+        self.state.chats.get(&chat_id).and_then(|c| match c.kind {
             ChatKind::Secret { secret_chat_id, .. } => Some(secret_chat_id),
             _ => None,
-        });
-        match secret_id {
-            Some(sid) => self.secret_chat_controls(ui, chat_id, sid),
+        })
+    }
+    /// Secret-chat/private-chat affordances for the chat header overflow menu. For a
+    /// secret chat: a "Secret chat" submenu with the key/fingerprint dialog trigger, a
+    /// self-destruct timer picker, and an armed close/delete. For an ordinary private
+    /// user chat: a "Start secret chat" entry point.
+    fn secret_chat_header_ui(&mut self, ui: &mut egui::Ui, chat_id: i64) {
+        match self.secret_chat_id_of(chat_id) {
+            Some(sid) => {
+                ui.menu_button("Secret chat", |ui| {
+                    self.secret_chat_controls(ui, chat_id, sid);
+                });
+            }
             None => self.start_secret_chat_button(ui, chat_id),
         }
     }
-    /// The secret-chat header controls (key dialog, timer picker, armed close/delete).
+    /// The secret-chat menu controls (key dialog, timer picker, close/delete). The armed
+    /// confirmation is rendered under the header by [`Self::secret_chat_armed_ui`].
     fn secret_chat_controls(&mut self, ui: &mut egui::Ui, chat_id: i64, sid: i32) {
         if ui.button("🔑 Key").clicked() {
             self.secret_key_dialog = Some(sid);
+            ui.close();
         }
         // Self-destruct timer picker. The current value is the authoritative one TDLib
         // reported (chat.message_auto_delete_time / updateChatMessageAutoDeleteTime); until
@@ -16224,20 +16364,41 @@ impl TelegramSession {
             ),
             None => "Timer: Unknown".to_string(),
         };
-        egui::ComboBox::from_id_salt(("secret-timer", sid))
-            .selected_text(selected_text)
-            .show_ui(ui, |ui| {
-                for &(label, secs) in options {
-                    let text = format!("{label} ({secs}s)");
-                    let is_current = authoritative == Some(secs as i64);
-                    if ui.selectable_label(is_current, text).clicked() {
-                        let cmds = self.secret_chats.set_self_destruct_timer(chat_id, secs);
-                        self.dispatch_secret_chat_commands(cmds);
-                    }
+        ui.menu_button(selected_text, |ui| {
+            for &(label, secs) in options {
+                let text = format!("{label} ({secs}s)");
+                let is_current = authoritative == Some(secs as i64);
+                if ui.selectable_label(is_current, text).clicked() {
+                    let cmds = self.secret_chats.set_self_destruct_timer(chat_id, secs);
+                    self.dispatch_secret_chat_commands(cmds);
+                    ui.close();
+                }
+            }
+        });
+        // Close/delete arms on first click (the confirmation shows under the header).
+        let armed = self
+            .secret_chats
+            .destructive_pending()
+            .is_some_and(|d| d.secret_chat_id == sid);
+        if !armed {
+            ui.menu_button("Close/Delete", |ui| {
+                if ui.button("Close").clicked() {
+                    let cmds = self.secret_chats.close(sid);
+                    self.dispatch_secret_chat_commands(cmds);
+                    ui.close();
+                }
+                if ui.button("Delete").clicked() {
+                    let cmds = self.secret_chats.delete(sid);
+                    self.dispatch_secret_chat_commands(cmds);
+                    ui.close();
                 }
             });
-        // Armed close/delete: the controller arms on first click and only fires on a
-        // confirming second click for the SAME chat.
+        }
+    }
+    /// The armed secret-chat close/delete confirmation and the last secret-chat error,
+    /// shown under the header so a pending destructive action is never hidden. The
+    /// controller only fires on a confirming second click for the SAME chat.
+    fn secret_chat_armed_ui(&mut self, ui: &mut egui::Ui, sid: i32) {
         let armed = self
             .secret_chats
             .destructive_pending()
@@ -16260,22 +16421,9 @@ impl TelegramSession {
                     self.dispatch_secret_chat_commands(cmds);
                 }
             });
-        } else {
-            ui.menu_button("Close/Delete", |ui| {
-                if ui.button("Close").clicked() {
-                    let cmds = self.secret_chats.close(sid);
-                    self.dispatch_secret_chat_commands(cmds);
-                    ui.close();
-                }
-                if ui.button("Delete").clicked() {
-                    let cmds = self.secret_chats.delete(sid);
-                    self.dispatch_secret_chat_commands(cmds);
-                    ui.close();
-                }
-            });
         }
         if let Some(err) = self.secret_chats.last_error() {
-            ui.colored_label(egui::Color32::from_rgb(220, 90, 90), err);
+            ui.colored_label(self.palette.error, err);
         }
     }
     /// The "Start secret chat" entry point on an ordinary private user chat.
@@ -16288,6 +16436,7 @@ impl TelegramSession {
         {
             let cmds = self.secret_chats.start_secret_chat(user_id);
             self.dispatch_secret_chat_commands(cmds);
+            ui.close();
         }
     }
     /// The incoming secret-chat request banner: lists pending inbound requests and offers
@@ -32568,6 +32717,62 @@ mod tests {
             }
         }
         out
+    }
+    /// The sidebar header is one row: the search box is painted, while "Join by invite
+    /// link" now lives in the overflow menu and is not painted by default.
+    #[test]
+    fn chat_list_header_shows_search_box_and_hides_join_link() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        establish_identity(&mut session, &handle);
+        session.apply(private_chat_position(5, 5, 100));
+        session.apply(regular_user(5));
+        let text = render_collected_text(&mut session, |s, ui| s.chat_list_ui(ui));
+        assert!(text.contains("Search chats…"), "search box hint: {text}");
+        assert!(
+            !text.contains("Join by invite link"),
+            "join-by-link must live in the overflow menu: {text}"
+        );
+        assert!(!session.join_link_open);
+    }
+    /// The in-chat search bar is hidden by default, shown once toggled open, and kept
+    /// visible by a non-empty query even when the toggle is off.
+    #[test]
+    fn chat_search_bar_is_toggled_and_kept_by_active_query() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        let text = render_collected_text(&mut session, |s, ui| s.chat_view_ui(ui));
+        assert!(!text.contains("Search:"), "bar hidden by default: {text}");
+        session.chat_search_open = true;
+        let text = render_collected_text(&mut session, |s, ui| s.chat_view_ui(ui));
+        assert!(text.contains("Search:"), "bar shown when open: {text}");
+        session.chat_search_open = false;
+        session.search_query = "hel".to_string();
+        let text = render_collected_text(&mut session, |s, ui| s.chat_view_ui(ui));
+        assert!(
+            text.contains("Search:"),
+            "active query keeps the bar: {text}"
+        );
+    }
+    /// The search-bar toggle is per chat: switching chats (or closing) resets it.
+    #[test]
+    fn chat_search_open_resets_on_chat_change() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        session.chat_search_open = true;
+        session.open_chat(5);
+        assert!(session.chat_search_open, "reopening the same chat keeps it");
+        session.open_chat(6);
+        assert!(!session.chat_search_open, "a different chat resets it");
+        session.chat_search_open = true;
+        session.close_selected_chat();
+        assert!(!session.chat_search_open, "closing the chat resets it");
     }
     /// A local display alias replaces the real name everywhere the client shows it: the
     /// private-chat title is resolved through the alias, and a group incoming message
