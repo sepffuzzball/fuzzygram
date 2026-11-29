@@ -35,6 +35,7 @@ use crate::telegram::favorites::{
 use crate::telegram::favorites_ui;
 use crate::telegram::favorites_write::{self, FavoritesWriteCoordinator};
 use crate::telegram::filing::{FilingCoordinator, FilingResult};
+use crate::telegram::filters::{CompiledFilters, FilterVerdict};
 use crate::telegram::forward::{self, ForwardFlow, ForwardOutcome};
 use crate::telegram::inline_bots::InlineBotCoordinator;
 use crate::telegram::inline_bots_ui::{InlineBotPanel, Intent as InlineBotIntent};
@@ -60,7 +61,9 @@ use crate::telegram::playback_source::{self, InlineSource};
 use crate::telegram::poll_compose::{self, PollCompose, PollComposeAction};
 use crate::telegram::polls;
 use crate::telegram::preview;
-use crate::telegram::privacy_prefs::PrivacyPrefs;
+use crate::telegram::privacy_prefs::{
+    FilterAction, FilterEdit, FilterRule, FilterScope, MAX_FILTERS, MAX_PATTERN_CHARS, PrivacyPrefs,
+};
 use crate::telegram::proxy::{self, ProxySettings, ProxyUiState};
 use crate::telegram::raster;
 use crate::telegram::reactions;
@@ -154,6 +157,9 @@ pub struct IncomingNotice {
     /// The friendly message text (text body, or a content-kind label for media),
     /// with any spoiler entity's span masked so a hidden spoiler never leaks.
     pub text: String,
+    /// The filter verdict for this message (Hide/Conceal/Show). The host uses it to
+    /// suppress or replace the desktop toast body.
+    pub filter: FilterVerdict,
     /// Whether the chat is locally hidden.
     pub chat_hidden_locally: bool,
 }
@@ -161,6 +167,20 @@ pub struct IncomingNotice {
 /// notices beyond the cap push out the oldest, so the queue can never grow
 /// unboundedly.
 const MAX_INCOMING_NOTICES: usize = 64;
+/// A sentinel key used to store the "Add a filter" draft's live compile error in
+/// [`Self::filter_compile_errors`]. Never collides with a real rule id (ids start at 1).
+const FILTER_DRAFT_ERR_KEY: u64 = u64::MAX;
+/// A not-yet-staged filter draft for the per-chat filters window. The session has no
+/// write access, so a draft is held (and its pattern edited) until the user commits
+/// a non-empty pattern, at which point a [`FilterEdit::Add`] is staged for the host.
+#[derive(Debug, Clone)]
+struct FilterDraft {
+    scope: FilterScope,
+    pattern: String,
+    is_regex: bool,
+    case_sensitive: bool,
+    action: FilterAction,
+}
 /// A transient folder-editor outcome notice shown to the user (success or error).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum FolderEditorNotice {
@@ -1908,6 +1928,39 @@ pub struct TelegramSession {
     /// this after each frame and applies it to the shared [`PrivacyPrefs`] so the alias
     /// takes effect everywhere without the session mutating its own (read-only) `Arc`.
     pending_alias_edits: Vec<(i64, Option<String>)>,
+    /// The compiled filter rules, rebuilt only when the actual filters Vec changes
+    /// (never per frame). Used by the timeline, previews, and the filter windows.
+    compiled_filters: CompiledFilters,
+    /// The last filter-rules Vec the compiled set was built from, so `set_privacy`
+    /// can detect a real content change (the Arc ptr alone is not enough).
+    last_filters: Vec<FilterRule>,
+    /// (chat_id, message_id) keys the user clicked to reveal on a filter-concealed
+    /// placeholder. While a key is present a concealed message renders normally.
+    filter_revealed: HashSet<(i64, i64)>,
+    /// Filter edits staged by the chat-filters window during rendering. The host
+    /// drains these each frame and applies them to the shared [`PrivacyPrefs`].
+    pending_filter_edits: Vec<FilterEdit>,
+    /// Per-rule pattern edit buffers for the chat-filters window, keyed by rule id.
+    /// Buffers are never reset while the user is typing; committed edits stage a
+    /// [`FilterEdit`] for the host to apply.
+    filter_edit_buffers: BTreeMap<u64, String>,
+    /// Live compile errors for the chat-filters window, keyed by rule id. Recomputed
+    /// only when a row's pattern/flags change, never per frame, so a broken pattern
+    /// shows an inline red error without rebuilding on every paint.
+    filter_compile_errors: BTreeMap<u64, String>,
+    /// A draft (not-yet-staged) filter for "Add filter for this chat/topic" in the
+    /// chat-filters window, held until the user commits a non-empty pattern.
+    filter_draft: Option<FilterDraft>,
+    /// Whether the per-chat "Message filters…" window is open.
+    chat_filters_open: bool,
+    /// How many times the compiled filters were rebuilt (test-only, to prove that
+    /// `set_privacy` does not rebuild when the filters Vec is unchanged).
+    #[cfg(test)]
+    filter_rebuilds: usize,
+    /// The rect of the filter-concealed placeholder row actually drawn this frame, recorded
+    /// in test builds so a test can simulate a click on it.
+    #[cfg(test)]
+    filter_reveal_rect: Option<egui::Rect>,
     /// The in-flight correlated `loadChats` (`extra`, `list`) for the currently
     /// requested folder list, if any. A matching reply is consumed; a mismatched
     /// (stale) one is ignored.
@@ -2511,6 +2564,18 @@ impl TelegramSession {
             slot: String::new(),
             privacy: std::sync::Arc::new(PrivacyPrefs::default()),
             pending_alias_edits: Vec::new(),
+            compiled_filters: CompiledFilters::from_prefs(&PrivacyPrefs::default()),
+            last_filters: Vec::new(),
+            filter_revealed: HashSet::new(),
+            pending_filter_edits: Vec::new(),
+            filter_edit_buffers: BTreeMap::new(),
+            filter_compile_errors: BTreeMap::new(),
+            filter_draft: None,
+            chat_filters_open: false,
+            #[cfg(test)]
+            filter_rebuilds: 0,
+            #[cfg(test)]
+            filter_reveal_rect: None,
             pending_folder_load: None,
             next_folder_load: 0,
             folders_received: false,
@@ -2728,6 +2793,21 @@ impl TelegramSession {
         }
         let was_sfw = self.privacy.sfw_mode;
         let was_streamer = self.privacy.streamer_mode;
+        // Rebuild the compiled filter rules only when the filters Vec actually
+        // changed (the Arc ptr alone is not enough — the host rebuilds the same
+        // document with `Arc::make_mut`, which allocates a new Arc even when the
+        // rules are identical). Never rebuild per frame.
+        if prefs.filters != self.last_filters {
+            self.compiled_filters = CompiledFilters::from_prefs(&prefs);
+            self.last_filters = prefs.filters.clone();
+            // A filter change re-conceals everything the user had revealed, so a
+            // stale reveal can never un-conceal a newly-hidden message.
+            self.filter_revealed.clear();
+            #[cfg(test)]
+            {
+                self.filter_rebuilds += 1;
+            }
+        }
         self.privacy = prefs;
         // Re-enabling SFW must not carry over reveals from a previous SFW session:
         // start fully concealed again.
@@ -2757,6 +2837,79 @@ impl TelegramSession {
     /// alias for `user_id`, `None` clears it. Applied by the host in the next drain.
     fn push_alias_edit(&mut self, user_id: i64, alias: Option<String>) {
         self.pending_alias_edits.push((user_id, alias));
+    }
+    /// Drain any filter edits staged by the per-chat filters window. The host consumes
+    /// these each frame and applies them to the shared [`PrivacyPrefs`] (the session
+    /// never mutates its own read-only `Arc`).
+    pub fn take_filter_edits(&mut self) -> Vec<FilterEdit> {
+        std::mem::take(&mut self.pending_filter_edits)
+    }
+    /// Stage a filter edit for the host to apply in the next drain.
+    fn push_filter_edit(&mut self, edit: FilterEdit) {
+        self.pending_filter_edits.push(edit);
+    }
+    /// The [`FilterVerdict`] for a message, applying the compiled rules against this
+    /// session's slot and the message's own chat/topic. Media-only messages with no
+    /// text (no caption) always yield [`FilterVerdict::Show`].
+    ///
+    /// Filters are for incoming content, so a message the local user sent is never
+    /// filtered: `is_outgoing` always yields [`FilterVerdict::Show`]. This keeps a
+    /// user's own send from vanishing when it happens to contain a filtered keyword.
+    #[must_use]
+    fn filter_verdict_for(&self, m: &Message) -> FilterVerdict {
+        if m.is_outgoing {
+            return FilterVerdict::Show;
+        }
+        let text = if m.content_kind == ContentKind::Text {
+            m.text.as_str()
+        } else {
+            ""
+        };
+        let topic = m.topic_id.map(i64::from);
+        self.compiled_filters
+            .verdict(&self.slot, m.chat_id, topic, text)
+    }
+    /// Whether a message is currently filter-concealed (a matching Conceal rule and no
+    /// user reveal for this key this session).
+    #[must_use]
+    fn filter_msg_concealed(&self, m: &Message) -> bool {
+        self.filter_verdict_for(m) == FilterVerdict::Conceal
+            && !self.filter_revealed.contains(&(m.chat_id, m.id))
+    }
+    /// Whether a (chat, message) surface that only holds a snippet should show the real
+    /// text or a "Filtered message" placeholder. Returns `true` (show the placeholder)
+    /// when the content is filter-hidden, or filter-concealed and not yet revealed.
+    ///
+    /// The real message is looked up first so a conceal-reveal through
+    /// [`Self::filter_revealed`] is honored; if it is not in the local store the
+    /// provided `snippet` is matched directly against the compiled rules (with the
+    /// chat's slot and chat_id and the `topic` when known).
+    #[must_use]
+    fn snippet_hidden_or_concealed(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        topic: Option<i32>,
+        snippet: &str,
+    ) -> bool {
+        if let Some(m) = self
+            .state
+            .messages
+            .get(&chat_id)
+            .and_then(|bucket| bucket.get(&message_id))
+        {
+            return self.filter_verdict_for(m) == FilterVerdict::Hide
+                || self.filter_msg_concealed(m);
+        }
+        let key = (chat_id, message_id);
+        match self
+            .compiled_filters
+            .verdict(&self.slot, chat_id, topic.map(i64::from), snippet)
+        {
+            FilterVerdict::Hide => true,
+            FilterVerdict::Conceal => !self.filter_revealed.contains(&key),
+            FilterVerdict::Show => false,
+        }
     }
     /// The local display alias for a user (`user_id`) in this account slot, if one is set.
     #[must_use]
@@ -7791,6 +7944,18 @@ impl TelegramSession {
                         .strong(),
                 );
                 let snippet: String = info.snippet.chars().take(96).collect();
+                // A pinned message that a filter hides or conceals (and has not been
+                // revealed) shows a generic placeholder, never the keyword it hides.
+                let snippet = if self.snippet_hidden_or_concealed(
+                    info.chat_id,
+                    info.message_id,
+                    self.forum_selected_topic,
+                    &info.snippet,
+                ) {
+                    "Filtered message".to_string()
+                } else {
+                    snippet
+                };
                 if snippet.is_empty() {
                     ui.weak("(media)");
                 } else {
@@ -9662,8 +9827,18 @@ impl TelegramSession {
         ui: &mut egui::Ui,
         m: &Message,
     ) -> Option<SharedMediaAction> {
+        // A filter rule that hides the message drops the row entirely (no download);
+        // a conceal rule shows the generic snippet instead of the real text.
+        let verdict = self.filter_verdict_for(m);
+        if verdict == FilterVerdict::Hide {
+            return None;
+        }
         self.ensure_media_download(m);
-        let label = self.masked_snippet(m);
+        let label = if verdict == FilterVerdict::Conceal {
+            "Filtered message".to_string()
+        } else {
+            self.masked_snippet(m)
+        };
         let url = first_link_url(m);
         let mut out = None;
         ui.horizontal(|ui| {
@@ -10987,6 +11162,7 @@ impl TelegramSession {
             friendly_label(&message.text)
         };
         let chat_hidden_locally = self.local_chats.is_hidden(chat_id);
+        let filter = self.filter_verdict_for(message);
         let notice = IncomingNotice {
             chat_id,
             chat_muted,
@@ -10994,6 +11170,7 @@ impl TelegramSession {
             chat_title,
             sender_name,
             text,
+            filter,
             chat_hidden_locally,
         };
         if self.incoming_notices.len() >= MAX_INCOMING_NOTICES {
@@ -13848,8 +14025,20 @@ impl TelegramSession {
                     ui.label(egui::RichText::new(title).strong());
                     for m in msgs {
                         if let Some(m) = crate::telegram::parse::message_from(m) {
+                            // Filter rules apply to global search too: Hide drops the
+                            // result row entirely, Conceal shows the generic snippet.
+                            // The result is still clickable (jumping to the message is
+                            // never blocked by concealment).
+                            let verdict = self.filter_verdict_for(&m);
+                            if verdict == FilterVerdict::Hide {
+                                continue;
+                            }
+                            let text = if verdict == FilterVerdict::Conceal {
+                                "Filtered message".to_string()
+                            } else {
+                                self.masked_snippet(&m)
+                            };
                             ui.push_id((m.chat_id, m.id), |ui| {
-                                let text = self.masked_snippet(&m);
                                 if ui.selectable_label(false, text).clicked() {
                                     jump = Some((m.chat_id, m.id, m.topic_id));
                                 }
@@ -14164,6 +14353,18 @@ impl TelegramSession {
                 }
             }
             None => "No messages yet".to_string(),
+        };
+        // A last-message preview that a filter rule hides or conceals for this chat
+        // (topic None: the sidebar only knows the chat) collapses to the generic
+        // label. The preview text is unfiltered here only because it is the exact
+        // string a filter rule would match; the underlying message text never leaks.
+        let verdict = self
+            .compiled_filters
+            .verdict(&self.slot, chat.id, None, &preview);
+        let preview = if matches!(verdict, FilterVerdict::Hide | FilterVerdict::Conceal) {
+            "Filtered message".to_string()
+        } else {
+            preview
         };
         // Streamer mode masks phone numbers in the preview line too.
         if self.privacy().streamer_mode {
@@ -14796,7 +14997,7 @@ impl TelegramSession {
     /// filter, so live topic updates surface exactly like normal chat messages.
     fn timeline_messages(&self, chat_id: i64, topic_id: Option<i32>) -> Vec<DisplayMsg> {
         let Some(topic) = topic_id else {
-            return self.display_messages(chat_id);
+            return self.filter_timeline_hidden(self.display_messages(chat_id));
         };
         let mut out = Vec::new();
         let window = self.paging.get(&chat_id).filter(|p| p.jumped);
@@ -14820,7 +15021,20 @@ impl TelegramSession {
         {
             out.push(DisplayMsg::Pending(entry.clone()));
         }
-        out
+        self.filter_timeline_hidden(out)
+    }
+    /// Apply the [`FilterVerdict::Hide`] verdict to a display list, dropping every message
+    /// the user's rules hide. Concealed messages are kept (they render as a placeholder);
+    /// hidden ones are removed entirely so their bubble never renders and no preview
+    /// is scheduled for them. Pending outbox entries are never dropped: they are the
+    /// user's own messages, and filters are for incoming content only.
+    fn filter_timeline_hidden(&self, msgs: Vec<DisplayMsg>) -> Vec<DisplayMsg> {
+        msgs.into_iter()
+            .filter(|m| match m {
+                DisplayMsg::Pending(_) => true,
+                DisplayMsg::Remote(m) => self.filter_verdict_for(m) != FilterVerdict::Hide,
+            })
+            .collect()
     }
 
     /// The pagination snapshot for a timeline scope. `None` is the ordinary chat paging state;
@@ -15037,6 +15251,8 @@ impl TelegramSession {
         self.folder_delete_confirm_ui(ui.ctx());
         // The full-size AV media viewer (video/audio/voice/video-note).
         self.av_viewer_ui(ui.ctx());
+        // The per-chat "Message filters" window (opened from the chat header menu).
+        self.chat_filters_window_ui(ui.ctx());
     }
     /// A focused chat header: avatar, title and a muted per-chat status line.
     fn chat_header_ui(&mut self, ui: &mut egui::Ui, chat_id: i64, title: &str) {
@@ -15144,6 +15360,7 @@ impl TelegramSession {
                 });
             }
             self.chat_wallpaper_menu_ui(ui, chat_id);
+            self.chat_filters_menu_ui(ui, chat_id);
         });
         self.contact_profile_ui(ui.ctx(), chat_id, title);
         self.scheduled_queue_ui(ui.ctx());
@@ -15219,6 +15436,363 @@ impl TelegramSession {
                 ui.close();
             }
         });
+    }
+    /// The "Message filters…" header menu, opened next to Notifications and Chat
+    /// wallpaper. It lists the filter rules scoped to the current chat (and topic, if
+    /// one is selected in a forum) and stages every edit through [`Self::take_filter_edits`]
+    /// so the session never mutates its read-only [`PrivacyPrefs`] `Arc`.
+    fn chat_filters_menu_ui(&mut self, ui: &mut egui::Ui, chat_id: i64) {
+        ui.menu_button("Message filters…", |ui| {
+            // A convenience entry that opens the editable per-chat window.
+            if ui.button("Edit filters for this chat…").clicked() {
+                self.open_chat_filters_window(chat_id);
+                ui.close();
+            }
+        });
+    }
+    /// Open (and seed) the per-chat filters window for `chat_id`. The draft scope is
+    /// derived from the current chat/topic, so "Add a filter" always lands in the
+    /// scope the user is looking at.
+    fn open_chat_filters_window(&mut self, chat_id: i64) {
+        let scope = self.current_filter_scope_for_chat(chat_id);
+        self.filter_draft = Some(FilterDraft {
+            scope,
+            pattern: String::new(),
+            is_regex: false,
+            case_sensitive: false,
+            action: FilterAction::Hide,
+        });
+        // Seed the live compile-error map from any rules that failed to compile in the
+        // committed prefs, so the user immediately sees why an existing rule is inert.
+        self.filter_compile_errors.clear();
+        for (id, err) in self.compiled_filters.errors() {
+            self.filter_compile_errors.insert(*id, err.clone());
+        }
+        self.chat_filters_open = true;
+    }
+    /// The filter scope for the current chat context: a topic scope if a forum topic is
+    /// selected, otherwise the chat scope (which, per the model, covers all topics).
+    fn current_filter_scope_for_chat(&self, chat_id: i64) -> FilterScope {
+        if let Some(topic) = self.forum_selected_topic {
+            FilterScope::Topic {
+                slot: self.slot.clone(),
+                chat_id,
+                topic_id: i64::from(topic),
+            }
+        } else {
+            FilterScope::Chat {
+                slot: self.slot.clone(),
+                chat_id,
+            }
+        }
+    }
+    /// A short, human-readable scope label for the filter windows.
+    fn filter_scope_label(&self, scope: &FilterScope) -> String {
+        match scope {
+            FilterScope::Global => "All chats".to_string(),
+            FilterScope::Chat { .. } => "This chat".to_string(),
+            FilterScope::Topic { .. } => "This topic".to_string(),
+        }
+    }
+    /// Render one editable filter rule row in the chat-filters window. Typing updates only
+    /// the per-rule pattern buffer and the live compile-error preview; the pattern is
+    /// staged for commit only when the field loses focus (or Enter is pressed, which a
+    /// single-line [`egui::TextEdit`] reports as lost focus) and differs from the rule's
+    /// stored pattern. The enable/Regex/Aa toggles and the action combo stage an Update
+    /// immediately, using the *committed* pattern (never the uncommitted buffer). On a
+    /// commit or delete the per-rule buffer is dropped so it re-seeds from the stored
+    /// value. Returns a staged [`FilterEdit`] (Update, or Remove on Delete) if the user
+    /// changed the row.
+    fn filter_rule_row_ui(&mut self, ui: &mut egui::Ui, rule: &FilterRule) -> Option<FilterEdit> {
+        let rule_id = rule.id;
+        let mut edit = None;
+        ui.push_id(rule_id, |ui| {
+            let mut buffer = self
+                .filter_edit_buffers
+                .get(&rule_id)
+                .cloned()
+                .unwrap_or_else(|| rule.pattern.clone());
+            let mut enabled = rule.enabled;
+            let mut is_regex = rule.is_regex;
+            let mut case_sensitive = rule.case_sensitive;
+            let mut action = rule.action;
+            // `changed` (any field edit this frame) only drives the live compile-error
+            // recompute; by itself it never stages an Update.
+            let mut changed = false;
+            // A pattern field commit: only when the field loses focus and the buffer
+            // differs from the stored pattern. Typing alone never stages an Update.
+            let mut pattern_commit = false;
+            // A flag/action change stages an Update immediately, using the committed
+            // pattern rather than the uncommitted buffer.
+            let mut flag_changed = false;
+            // Row 1: enable toggle + pattern.
+            ui.horizontal(|ui| {
+                if ui.checkbox(&mut enabled, "").changed() {
+                    changed = true;
+                    flag_changed = true;
+                }
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut buffer)
+                        .char_limit(MAX_PATTERN_CHARS)
+                        .desired_width(220.0)
+                        .hint_text("pattern"),
+                );
+                if resp.changed() {
+                    changed = true;
+                }
+                // A single-line TextEdit surrenders focus on Enter, so lost_focus covers
+                // both Enter and a click-away commit.
+                if resp.lost_focus() && buffer != rule.pattern {
+                    pattern_commit = true;
+                }
+            });
+            // Row 2: regex / case / action / scope.
+            ui.horizontal(|ui| {
+                if ui
+                    .checkbox(&mut is_regex, "Regex")
+                    .on_hover_text("Treat the pattern as a regular expression")
+                    .changed()
+                {
+                    changed = true;
+                    flag_changed = true;
+                }
+                if ui
+                    .checkbox(&mut case_sensitive, "Aa")
+                    .on_hover_text("Match letter case")
+                    .changed()
+                {
+                    changed = true;
+                    flag_changed = true;
+                }
+                egui::ComboBox::from_id_salt(("filter-action", rule_id))
+                    .selected_text(action.label())
+                    .show_ui(ui, |ui| {
+                        for a in FilterAction::ALL {
+                            if ui.selectable_value(&mut action, a, a.label()).changed() {
+                                changed = true;
+                                flag_changed = true;
+                            }
+                        }
+                    });
+                let scope_label = self.filter_scope_label(&rule.scope);
+                ui.label(egui::RichText::new(scope_label).weak().small());
+            });
+            // Row 3: delete + live compile error (recomputed only on a field change).
+            ui.horizontal(|ui| {
+                if ui.button("Delete").clicked() {
+                    edit = Some(FilterEdit::Remove(rule_id));
+                    self.filter_edit_buffers.remove(&rule_id);
+                }
+                if changed {
+                    match crate::telegram::filters::Matcher::compile(
+                        &buffer,
+                        is_regex,
+                        case_sensitive,
+                    )
+                    .err()
+                    {
+                        Some(err) => {
+                            self.filter_compile_errors.insert(rule_id, err);
+                        }
+                        None => {
+                            self.filter_compile_errors.remove(&rule_id);
+                        }
+                    }
+                }
+                if let Some(err) = self
+                    .filter_compile_errors
+                    .get(&rule_id)
+                    .filter(|s| !s.is_empty())
+                {
+                    ui.label(egui::RichText::new(err).color(egui::Color32::from_rgb(220, 90, 90)));
+                }
+            });
+            // Stage an Update only on an actual commit: a pattern commit (uses the buffer)
+            // or a flag/action change (which always uses the committed pattern). A
+            // delete already set edit to Remove; never overwrite it.
+            if edit.is_none() && (pattern_commit || flag_changed) {
+                let commit_pattern = if pattern_commit {
+                    buffer.clone()
+                } else {
+                    rule.pattern.clone()
+                };
+                edit = Some(FilterEdit::Update(FilterRule {
+                    id: rule_id,
+                    scope: rule.scope.clone(),
+                    pattern: commit_pattern,
+                    is_regex,
+                    case_sensitive,
+                    action,
+                    enabled,
+                }));
+            }
+            // Keep the buffer only while it differs from the stored pattern and is not
+            // being committed, so afterwards it re-seeds from the stored value.
+            if buffer != rule.pattern && !pattern_commit {
+                self.filter_edit_buffers.insert(rule_id, buffer.clone());
+            } else {
+                self.filter_edit_buffers.remove(&rule_id);
+            }
+        });
+        edit
+    }
+    /// Render the "Add a filter for this chat" draft row. The draft's scope is kept in
+    /// sync with the current chat each frame; the Add button stages a [`FilterEdit::Add`]
+    /// and clears the pattern (but keeps the flags/action for repeated adds).
+    fn filter_draft_row_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        current_scope: &FilterScope,
+        staged: &mut Vec<FilterEdit>,
+    ) {
+        let scope_label = self.filter_scope_label(current_scope);
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new(format!("Add a filter for {scope_label}")).small());
+        let mut draft = self.filter_draft.clone().unwrap_or_else(|| FilterDraft {
+            scope: current_scope.clone(),
+            pattern: String::new(),
+            is_regex: false,
+            case_sensitive: false,
+            action: FilterAction::Hide,
+        });
+        // Keep the draft scope in sync with the chat the user is looking at.
+        draft.scope = current_scope.clone();
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut draft.pattern)
+                        .char_limit(MAX_PATTERN_CHARS)
+                        .desired_width(220.0)
+                        .hint_text("pattern"),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            if ui.checkbox(&mut draft.is_regex, "Regex").changed() {
+                changed = true;
+            }
+            if ui.checkbox(&mut draft.case_sensitive, "Aa").changed() {
+                changed = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("filter-draft-action")
+                .selected_text(draft.action.label())
+                .show_ui(ui, |ui| {
+                    for a in FilterAction::ALL {
+                        if ui
+                            .selectable_value(&mut draft.action, a, a.label())
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    }
+                });
+            let can_add =
+                !draft.pattern.trim().is_empty() && self.privacy().filters.len() < MAX_FILTERS;
+            if ui.add_enabled(can_add, egui::Button::new("Add")).clicked() {
+                staged.push(FilterEdit::Add {
+                    scope: draft.scope.clone(),
+                    pattern: draft.pattern.clone(),
+                    is_regex: draft.is_regex,
+                    case_sensitive: draft.case_sensitive,
+                    action: draft.action,
+                });
+                draft.pattern.clear();
+                // Mark as changed so the (now-empty) draft pattern is re-validated and a
+                // stale error from the previous pattern is cleared.
+                changed = true;
+            }
+        });
+        if changed {
+            match crate::telegram::filters::Matcher::compile(
+                &draft.pattern,
+                draft.is_regex,
+                draft.case_sensitive,
+            )
+            .err()
+            {
+                Some(err) => {
+                    self.filter_compile_errors.insert(FILTER_DRAFT_ERR_KEY, err);
+                }
+                None => {
+                    self.filter_compile_errors.remove(&FILTER_DRAFT_ERR_KEY);
+                }
+            }
+        }
+        if let Some(err) = self
+            .filter_compile_errors
+            .get(&FILTER_DRAFT_ERR_KEY)
+            .filter(|s| !s.is_empty())
+        {
+            ui.label(egui::RichText::new(err).color(egui::Color32::from_rgb(220, 90, 90)));
+        }
+        self.filter_draft = Some(draft);
+    }
+    /// The per-chat "Message filters" window. Lists rules scoped to *exactly* this chat
+    /// or topic (never a global rule), stages edits via the outbox, and offers an
+    /// "Add a filter for this chat/topic" draft. Closed with the window's own close
+    /// button; every staged edit is drained by the host after the frame.
+    fn chat_filters_window_ui(&mut self, ctx: &egui::Context) {
+        if !self.chat_filters_open {
+            return;
+        }
+        let Some(chat_id) = self.selected_chat else {
+            self.chat_filters_open = false;
+            return;
+        };
+        let current_scope = self.current_filter_scope_for_chat(chat_id);
+        let mut staged: Vec<FilterEdit> = Vec::new();
+        // Mirror the open flag into a local so the `.show` closure can hold `&mut self`
+        // without conflicting with the `&mut bool` the Window's `.open` keeps alive.
+        let mut open = self.chat_filters_open;
+        egui::Window::new("Message filters")
+            .open(&mut open)
+            .resizable(true)
+            .default_width(360.0)
+            .show(ctx, |ui| {
+                let scope_label = self.filter_scope_label(&current_scope);
+                ui.label(
+                    egui::RichText::new(format!("Rules scoped to {scope_label}"))
+                        .weak()
+                        .small(),
+                );
+                ui.add_space(4.0);
+                let current_topic = self.forum_selected_topic.map(i64::from);
+                let scoped: Vec<FilterRule> = self
+                    .privacy()
+                    .filters
+                    .iter()
+                    .filter(|r| {
+                        matches!(
+                            r.scope,
+                            FilterScope::Chat { .. } | FilterScope::Topic { .. }
+                        ) && r.scope.applies_to(&self.slot, chat_id, current_topic)
+                    })
+                    .cloned()
+                    .collect();
+                if scoped.is_empty() {
+                    ui.weak("No filter rules for this chat yet.");
+                } else {
+                    egui::ScrollArea::vertical()
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            for rule in &scoped {
+                                if let Some(edit) = self.filter_rule_row_ui(ui, rule) {
+                                    staged.push(edit);
+                                }
+                            }
+                        });
+                }
+                ui.separator();
+                self.filter_draft_row_ui(ui, &current_scope, &mut staged);
+            });
+        self.chat_filters_open = open;
+        for edit in staged {
+            self.push_filter_edit(edit);
+        }
     }
     /// Secret-chat/private-chat affordances for the chat header. For a secret chat: a
     /// key/fingerprint dialog trigger, a self-destruct timer picker, and an armed
@@ -15566,10 +16140,21 @@ impl TelegramSession {
                 .corner_radius(control_radius())
                 .inner_margin(egui::Margin::same(6));
             frame.show(ui, |ui| {
-                let reply_hint = self
-                    .reply
-                    .as_ref()
-                    .map(|r| format!("Replying to: {}", r.text));
+                let reply_hint = self.reply.as_ref().map(|r| {
+                    // A reply to a filter-hidden or filter-concealed (unrevealed) message
+                    // shows a generic placeholder, never the keyword it hides.
+                    let shown = if self.snippet_hidden_or_concealed(
+                        r.chat_id,
+                        r.message_id,
+                        self.forum_selected_topic,
+                        &r.text,
+                    ) {
+                        "Filtered message".to_string()
+                    } else {
+                        r.text.clone()
+                    };
+                    format!("Replying to: {shown}")
+                });
                 let hint = reply_hint.as_deref().unwrap_or("Message…");
                 let output = egui::TextEdit::multiline(&mut self.composer)
                     .id(egui::Id::new(("chat-message-composer", self.selected_chat)))
@@ -16096,6 +16681,14 @@ impl TelegramSession {
         let regular_private = self
             .selected_chat
             .is_some_and(|c| self.is_regular_private(c));
+        // A filter-concealed message (not yet revealed) renders as a compact
+        // placeholder row; its media is never downloaded and it never opens the
+        // viewer, until the user clicks it to reveal the real bubble.
+        if let DisplayMsg::Remote(m) = msg
+            && self.filter_msg_concealed(m)
+        {
+            return self.render_filter_concealed_row(ui, m);
+        }
         let response = match msg {
             DisplayMsg::Remote(m) if m.service_notice.is_some() => {
                 // A centered service notice (e.g. "took a screenshot!", "set the
@@ -16221,6 +16814,41 @@ impl TelegramSession {
         RowRender {
             ack,
             save,
+            screen_top: response.rect.min.y,
+            visible,
+        }
+    }
+    /// Render a compact, click-to-reveal placeholder row for a filter-concealed
+    /// message. The row is read-only and never schedules media downloads; a click
+    /// inserts the `(chat_id, message_id)` key into [`Self::filter_revealed`], after
+    /// which the message renders normally.
+    fn render_filter_concealed_row(&mut self, ui: &mut egui::Ui, m: &Message) -> RowRender {
+        let key = (m.chat_id, m.id);
+        // A clickable, frame-less muted label: compact, and the `render_collected_text`
+        // test helper collects its text exactly.
+        let response = ui
+            .add(
+                egui::Label::new(
+                    egui::RichText::new("Filtered message - click to show")
+                        .weak()
+                        .size(12.0),
+                )
+                .sense(egui::Sense::click())
+                .selectable(false),
+            )
+            .on_hover_text("Message matches a Conceal filter rule");
+        if response.clicked() {
+            self.filter_revealed.insert(key);
+        }
+        #[cfg(test)]
+        {
+            self.filter_reveal_rect = Some(response.rect);
+        }
+        let visible = response.rect.intersects(ui.clip_rect());
+        let ack = (!m.is_outgoing && visible).then_some(m.id);
+        RowRender {
+            ack,
+            save: None,
             screen_top: response.rect.min.y,
             visible,
         }
@@ -16351,7 +16979,9 @@ impl TelegramSession {
         // only). Once revealed, the key leaves the concealed set and this schedule path
         // runs normally. The unified concealment rule drives this so a video/video-note
         // with no inline visual is gated too, not just photo/anim/link with a raster.
-        if self.sfw_msg_concealed(m) {
+        // A filter-concealed message (unrevealed) is gated identically: while it is
+        // hidden behind a "Filtered message" placeholder, its media is never fetched.
+        if self.sfw_msg_concealed(m) || self.filter_msg_concealed(m) {
             return;
         }
         let source = m.media.as_ref().and_then(|media| media.autoplay_source());
@@ -17427,7 +18057,18 @@ impl TelegramSession {
             })
             .flatten()
             .filter(|target| target.chat_id == message.chat_id && target.id != message.id)
-            .map(|target| truncate_snippet(&friendly_content(target), 60));
+            .map(|target| {
+                // A reply to a filter-hidden or filter-concealed (unrevealed) message
+                // shows a generic placeholder instead of leaking the keyword the user
+                // asked to hide.
+                if self.filter_verdict_for(target) == FilterVerdict::Hide
+                    || self.filter_msg_concealed(target)
+                {
+                    "Filtered message".to_string()
+                } else {
+                    truncate_snippet(&friendly_content(target), 60)
+                }
+            });
         Some(match text.filter(|text| !text.is_empty()) {
             Some(text) => format!("Reply to: {text}"),
             None => "Reply to a message".to_owned(),
@@ -20346,6 +20987,32 @@ mod tests {
         assert!(session.folder_loaded.contains(&ChatListId::Folder(5)));
     }
     #[test]
+    fn set_privacy_rebuilds_filters_only_when_rules_change() {
+        use crate::telegram::privacy_prefs::{FilterAction, FilterRule, FilterScope};
+        let mut session = TelegramSession::new(Box::new(FakeClient::new()), &dummy_config());
+        let base = std::sync::Arc::new(PrivacyPrefs::default());
+        session.set_privacy(base.clone());
+        let initial = session.filter_rebuilds;
+        // A different Arc but identical filters Vec (both empty) must not rebuild: the
+        // comparison is on content, not on the Arc pointer.
+        let same = std::sync::Arc::new(PrivacyPrefs::default());
+        session.set_privacy(same.clone());
+        assert_eq!(session.filter_rebuilds, initial);
+        // A real content change to the filters Vec rebuilds exactly once.
+        let mut changed = PrivacyPrefs::default();
+        changed.filters.push(FilterRule {
+            id: 1,
+            scope: FilterScope::Global,
+            pattern: "hello".to_string(),
+            is_regex: false,
+            case_sensitive: false,
+            action: FilterAction::Hide,
+            enabled: true,
+        });
+        session.set_privacy(std::sync::Arc::new(changed));
+        assert_eq!(session.filter_rebuilds, initial + 1);
+    }
+    #[test]
     fn folder_load_error_404_marks_loaded_other_codes_backoff() {
         let (mut session, _handle) = folder_session();
         // A 404 means the list is fully loaded: no more requests.
@@ -21215,6 +21882,276 @@ mod tests {
         assert!(
             session.viewer.is_none(),
             "a reveal click must not also open the image viewer"
+        );
+    }
+    // ---------------------------------------------------------------- filters
+    /// A Global Hide rule must drop the matching incoming message text from the
+    /// rendered chat timeline, while leaving an outgoing message (which is never
+    /// filtered) and unrelated text intact.
+    #[test]
+    fn global_hide_removes_incoming_text_from_timeline() {
+        use crate::telegram::privacy_prefs::{FilterAction, FilterRule, FilterScope};
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        let mut prefs = crate::telegram::privacy_prefs::PrivacyPrefs::default();
+        prefs.filters.push(FilterRule {
+            id: 1,
+            scope: FilterScope::Global,
+            pattern: "world".to_string(),
+            is_regex: false,
+            case_sensitive: false,
+            action: FilterAction::Hide,
+            enabled: true,
+        });
+        session.set_privacy(std::sync::Arc::new(prefs));
+        let text = render_collected_text(&mut session, |s, ui| s.chat_view_ui(ui));
+        assert!(
+            text.contains("hello"),
+            "an outgoing message must still render: {text}"
+        );
+        assert!(
+            !text.contains("world"),
+            "a Global Hide rule must drop the matching incoming text: {text}"
+        );
+    }
+    /// A photo whose caption matches a Conceal rule must not auto-download any of
+    /// its file ids while it is hidden behind the filter placeholder.
+    #[test]
+    fn concealed_photo_with_caption_sends_no_download() {
+        use crate::telegram::privacy_prefs::{FilterAction, FilterRule, FilterScope};
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        let mut photo = serde_json::json!({"@type": "updateNewMessage"});
+        photo["message"] = serde_json::json!({
+            "@type": "message",
+            "id": 12,
+            "chat_id": 5,
+            "date": 1_752_000_000,
+            "is_outgoing": false,
+            "self_destruct_in": 0.0,
+            "auto_delete_in": 0.0,
+            "ephemeral_message_id": 0,
+            "can_be_saved": true,
+            "has_protected_content": false,
+            "content": {
+                "@type": "messagePhoto",
+                "has_spoiler": false,
+                "is_secret": false,
+                "caption": {"@type": "formattedText", "text": "A caption"},
+                "photo": {"@type": "photo", "sizes": [
+                    {"@type": "photoSize", "type": "t", "width": 32, "height": 32,
+                     "photo": {"@type": "file", "id": 98}},
+                    {"@type": "photoSize", "type": "m", "width": 256, "height": 256,
+                     "photo": {"@type": "file", "id": 99}},
+                ]},
+            },
+        });
+        session.apply(crate::telegram::parse::parse_update(&photo.to_string()).unwrap());
+        let m = session.state.messages[&5][&12].clone();
+        assert_eq!(m.content_kind, crate::telegram::model::ContentKind::Text);
+        let mut prefs = crate::telegram::privacy_prefs::PrivacyPrefs::default();
+        prefs.filters.push(FilterRule {
+            id: 1,
+            scope: FilterScope::Global,
+            pattern: "A caption".to_string(),
+            is_regex: false,
+            case_sensitive: false,
+            action: FilterAction::Conceal,
+            enabled: true,
+        });
+        session.set_privacy(std::sync::Arc::new(prefs));
+        assert!(
+            session.filter_msg_concealed(&m),
+            "the photo must be conceal-hidden behind the filter placeholder"
+        );
+        // Even an explicit media-schedule request must not fetch the file ids while
+        // the row is concealed.
+        session.schedule_previews_for_message(&m);
+        let dls = handle.sent_bodies_of_type("downloadFile");
+        assert!(
+            dls.iter()
+                .all(|d| !matches!(d["file_id"].as_i64(), Some(98) | Some(99))),
+            "a concealed photo must not request any thumbnail"
+        );
+    }
+    /// A Conceal rule renders a click-to-reveal placeholder (never the raw text),
+    /// and a click on that placeholder reveals the message (the key enters
+    /// `filter_revealed`) so its real text renders afterwards.
+    #[test]
+    fn filter_conceal_renders_placeholder_and_click_reveals() {
+        use crate::telegram::privacy_prefs::{FilterAction, FilterRule, FilterScope};
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        let mut prefs = crate::telegram::privacy_prefs::PrivacyPrefs::default();
+        prefs.filters.push(FilterRule {
+            id: 1,
+            scope: FilterScope::Global,
+            pattern: "world".to_string(),
+            is_regex: false,
+            case_sensitive: false,
+            action: FilterAction::Conceal,
+            enabled: true,
+        });
+        session.set_privacy(std::sync::Arc::new(prefs));
+        let rendered = render_collected_text(&mut session, |s, ui| s.chat_view_ui(ui));
+        assert!(
+            rendered.contains("Filtered message - click to show"),
+            "a concealed message must render as a filtered placeholder: {rendered}"
+        );
+        assert!(
+            !rendered.contains("world"),
+            "the concealed text must not leak into the placeholder row: {rendered}"
+        );
+        let rect = session
+            .filter_reveal_rect
+            .expect("a concealed row must be drawn and captured in test builds");
+        let ctx = egui::Context::default();
+        let render = |session: &mut TelegramSession, events: Vec<egui::Event>| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1000.0, 800.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| session.chat_view_ui(ui));
+                },
+            );
+        };
+        let pos = rect.center();
+        render(&mut session, vec![egui::Event::PointerMoved(pos)]);
+        render(
+            &mut session,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        render(
+            &mut session,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(
+            session.filter_revealed.contains(&(5, 11)),
+            "a click on the concealed row must reveal the message"
+        );
+        let revealed = render_collected_text(&mut session, |s, ui| s.chat_view_ui(ui));
+        assert!(
+            revealed.contains("world"),
+            "the revealed message text must render after the click: {revealed}"
+        );
+    }
+    /// A chat-scoped Reveal rule overrides a Global Hide rule for that chat, so a
+    /// message that would otherwise be hidden is shown.
+    #[test]
+    fn chat_scoped_reveal_overrides_global_hide() {
+        use crate::telegram::privacy_prefs::{FilterAction, FilterRule, FilterScope};
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        let mut prefs = crate::telegram::privacy_prefs::PrivacyPrefs::default();
+        prefs.filters.push(FilterRule {
+            id: 1,
+            scope: FilterScope::Global,
+            pattern: "world".to_string(),
+            is_regex: false,
+            case_sensitive: false,
+            action: FilterAction::Hide,
+            enabled: true,
+        });
+        prefs.filters.push(FilterRule {
+            id: 2,
+            scope: FilterScope::Chat {
+                slot: String::new(),
+                chat_id: 5,
+            },
+            pattern: "world".to_string(),
+            is_regex: false,
+            case_sensitive: false,
+            action: FilterAction::Reveal,
+            enabled: true,
+        });
+        session.set_privacy(std::sync::Arc::new(prefs));
+        let text = render_collected_text(&mut session, |s, ui| s.chat_view_ui(ui));
+        assert!(
+            text.contains("world"),
+            "a chat-scoped Reveal rule must override a Global Hide rule: {text}"
+        );
+    }
+    /// An outgoing message matching a Hide rule is never filtered (filtering only
+    /// hides incoming content), so it must still render.
+    #[test]
+    fn outgoing_matching_hide_still_renders() {
+        use crate::telegram::privacy_prefs::{FilterAction, FilterRule, FilterScope};
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        let mut prefs = crate::telegram::privacy_prefs::PrivacyPrefs::default();
+        prefs.filters.push(FilterRule {
+            id: 1,
+            scope: FilterScope::Global,
+            pattern: "hello".to_string(),
+            is_regex: false,
+            case_sensitive: false,
+            action: FilterAction::Hide,
+            enabled: true,
+        });
+        session.set_privacy(std::sync::Arc::new(prefs));
+        let text = render_collected_text(&mut session, |s, ui| s.chat_view_ui(ui));
+        assert!(
+            text.contains("hello"),
+            "an outgoing message matching a Hide rule must still render: {text}"
+        );
+    }
+    /// A reply-quote whose target message is filter-hidden must display a generic
+    /// "Filtered message" label instead of leaking the hidden keyword.
+    #[test]
+    fn reply_context_to_hidden_message_shows_placeholder() {
+        use crate::telegram::privacy_prefs::{FilterAction, FilterRule, FilterScope};
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        let mut prefs = crate::telegram::privacy_prefs::PrivacyPrefs::default();
+        prefs.filters.push(FilterRule {
+            id: 1,
+            scope: FilterScope::Global,
+            pattern: "world".to_string(),
+            is_regex: false,
+            case_sensitive: false,
+            action: FilterAction::Hide,
+            enabled: true,
+        });
+        session.set_privacy(std::sync::Arc::new(prefs));
+        let mut reply = text_message(13, 5, false, "hi");
+        reply.reply_to = Some(super::super::model::ReplyRef {
+            chat_id: 5,
+            message_id: 11,
+        });
+        assert_eq!(
+            session.reply_context(&reply).as_deref(),
+            Some("Reply to: Filtered message"),
+            "a reply to a hidden message must not leak the hidden text"
         );
     }
     /// A concealed `messageVideo` must yield exactly one SFW concealment path (one spoiler

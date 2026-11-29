@@ -26,10 +26,14 @@ use telegram::accounts::{self, AccountRegistry};
 use telegram::chat_folders::ChatListId;
 use telegram::client::TdConfig;
 use telegram::desktop_notify::{DbusToasts, ToastInput, ToastSink, compose_toast};
+use telegram::filters::{FilterVerdict, Matcher};
 use telegram::local_chats::{LocalChats, LocalChatsStore};
 use telegram::model::AuthState;
 use telegram::notifications::{AudioSoundPlayer, NotificationPolicy, Notifier, SoundPlayer};
-use telegram::privacy_prefs::{NotificationRedaction, PrivacyPrefs};
+use telegram::privacy_prefs::{
+    FilterAction, FilterRule, FilterScope, MAX_FILTERS, MAX_PATTERN_CHARS, NotificationRedaction,
+    PrivacyPrefs,
+};
 use telegram::session::TelegramSession;
 use telegram::settings_presets::{self, PresetsUi, SettingsSnapshot};
 use telegram::settings_search::{SettingsNav, SettingsSection};
@@ -1478,6 +1482,48 @@ struct AppearanceUiState {
 /// up to [`accounts::MAX_ACCOUNTS`] live [`TelegramSession`]s — one per registered
 /// account slot. Only the active account renders; all accounts are polled each
 /// frame so background accounts keep receiving events and stay correlated.
+/// A sentinel key used to store the "Add filter for all chats" draft's live compile
+/// error in [`FilterEditorUi::compile_errors`]. Never collides with a real rule id.
+const FILTER_EDITOR_DRAFT_KEY: u64 = u64::MAX;
+
+/// Transient UI state for the Settings > Privacy "Message filters" editor. This lives
+/// on the host (which owns the shared `Arc<PrivacyPrefs>`), so every edit is applied
+/// immediately via `Arc::make_mut`; nothing is staged through the session outbox. The
+/// pattern buffers persist across frames while the user types, and compile errors are
+/// recomputed only when a field changes (never per frame).
+struct FilterEditorUi {
+    /// Per-rule pattern edit buffers, keyed by rule id. Never reset while typing.
+    pattern_buffers: BTreeMap<u64, String>,
+    /// Live compile errors keyed by rule id (plus [`FILTER_EDITOR_DRAFT_KEY`] for the
+    /// draft row). Recomputed on change only.
+    compile_errors: BTreeMap<u64, String>,
+    /// Whether the initial per-rule error pass has run once (so a broken rule loaded
+    /// from disk shows an error on first render without recompiling every frame).
+    seeded: bool,
+    /// Draft pattern for "Add filter for all chats" (Global scope).
+    draft_pattern: String,
+    /// Draft "treat as regex" flag.
+    draft_is_regex: bool,
+    /// Draft "match case" flag.
+    draft_case_sensitive: bool,
+    /// Draft action (Hide/Conceal/Reveal). `FilterAction` has no `Default`, so this is
+    /// set explicitly in the manual `Default` impl below.
+    draft_action: FilterAction,
+}
+impl Default for FilterEditorUi {
+    fn default() -> Self {
+        FilterEditorUi {
+            pattern_buffers: BTreeMap::new(),
+            compile_errors: BTreeMap::new(),
+            seeded: false,
+            draft_pattern: String::new(),
+            draft_is_regex: false,
+            draft_case_sensitive: false,
+            draft_action: FilterAction::Hide,
+        }
+    }
+}
+
 struct TelegramApp {
     /// The shared multi-client transport. `None` only in the fatal startup error
     /// state (where no session can exist) or in hermetic tests.
@@ -1551,6 +1597,9 @@ struct TelegramApp {
     /// aliases, filters, keyword alerts). Kept in an `Arc` so the active session can
     /// be handed a cheap clone every frame.
     privacy: Arc<PrivacyPrefs>,
+    /// Transient UI state for the Settings > Privacy "Message filters" editor: per-rule
+    /// pattern buffers, live compile errors, and the "Add filter for all chats" draft.
+    filter_editor: FilterEditorUi,
     /// Tray preferences (show/minimize/close/start-minimized).
     tray_prefs: TrayPrefs,
     /// The running system tray, when it started successfully.
@@ -1684,6 +1733,7 @@ impl TelegramApp {
                 appearance: Arc::new(AppearancePrefs::default()),
                 appearance_ui: AppearanceUiState::default(),
                 privacy: Arc::new(PrivacyPrefs::default()),
+                filter_editor: FilterEditorUi::default(),
                 tray_prefs: TrayPrefs::default(),
                 tray: None,
                 window_visible: true,
@@ -1778,6 +1828,7 @@ impl TelegramApp {
             appearance: Arc::new(AppearancePrefs::default()),
             appearance_ui: AppearanceUiState::default(),
             privacy: Arc::new(PrivacyPrefs::default()),
+            filter_editor: FilterEditorUi::default(),
             tray_prefs: TrayPrefs::default(),
             tray: None,
             window_visible: true,
@@ -2516,6 +2567,7 @@ impl TelegramApp {
             appearance: Arc::new(AppearancePrefs::default()),
             appearance_ui: AppearanceUiState::default(),
             privacy: Arc::new(PrivacyPrefs::default()),
+            filter_editor: FilterEditorUi::default(),
             tray_prefs: TrayPrefs::default(),
             tray: None,
             window_visible: true,
@@ -2848,17 +2900,33 @@ impl TelegramApp {
                     // streamer-mode override) and returns None when desktop
                     // notifications are off or streamer mode hides a locally hidden
                     // chat. The text is redacted/escaped before it leaves this thread.
-                    let toast = compose_toast(
-                        &ToastInput {
-                            slot: slot.to_string(),
-                            chat_id: notice.chat_id,
-                            chat_title: notice.chat_title.clone(),
-                            sender_name: notice.sender_name.clone(),
-                            text: notice.text.clone(),
-                            chat_hidden_locally: notice.chat_hidden_locally,
-                        },
-                        &self.privacy,
-                    );
+                    //
+                    // Filter rules apply here too: a Hide verdict suppresses the toast
+                    // entirely (the badge/sound above still fire), and a Conceal verdict
+                    // replaces the toast body with the generic "Filtered message" label
+                    // so the matched text never leaks into the notification. Show leaves
+                    // the toast untouched.
+                    let toast = if notice.filter == FilterVerdict::Hide {
+                        None
+                    } else {
+                        compose_toast(
+                            &ToastInput {
+                                slot: slot.to_string(),
+                                chat_id: notice.chat_id,
+                                chat_title: notice.chat_title.clone(),
+                                sender_name: notice.sender_name.clone(),
+                                text: notice.text.clone(),
+                                chat_hidden_locally: notice.chat_hidden_locally,
+                            },
+                            &self.privacy,
+                        )
+                        .map(|mut req| {
+                            if notice.filter == FilterVerdict::Conceal {
+                                req.body = "Filtered message".to_string();
+                            }
+                            req
+                        })
+                    };
                     if let Some(req) = toast {
                         self.ensure_toast_sink();
                         if let Some(sink) = self.toast_sink.as_mut() {
@@ -3522,6 +3590,10 @@ impl TelegramApp {
             }
             ui.add_space(6.0);
         }
+        if self.settings_nav.entry_visible("privacy_filters") {
+            self.privacy_filters_ui(ui);
+            ui.add_space(6.0);
+        }
         let show_logout = self.settings_nav.entry_visible("log_out");
         let show_sessions = self.settings_nav.entry_visible("active_sessions");
         if let Some(session) = self.sessions.get_mut(&active) {
@@ -3566,6 +3638,291 @@ impl TelegramApp {
         } else if show_logout || show_sessions {
             ui.weak("No live session for this account.");
         }
+    }
+    /// A short, human-readable label for a filter rule's scope (used by the Settings
+    /// editor so the user can tell a global rule from a chat/topic-scoped one).
+    fn filter_scope_label(&self, scope: &FilterScope) -> String {
+        match scope {
+            FilterScope::Global => "All chats".to_string(),
+            FilterScope::Chat { .. } => "This chat".to_string(),
+            FilterScope::Topic { .. } => "This topic".to_string(),
+        }
+    }
+    /// The Settings > Privacy "Message filters" editor. Lists every filter rule (global,
+    /// chat and topic-scoped) and applies each edit immediately to the shared prefs via
+    /// `Arc::make_mut`. The host owns the prefs, so nothing is staged through the session
+    /// outbox here. Compile errors are recomputed only on a field change, never per frame.
+    fn privacy_filters_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("Message filters").strong());
+        ui.weak("Hides, conceals or reveals messages whose text matches a keyword or regular expression. Applies to the timeline, chat previews, search results and desktop notifications. Server-side spoiler entities are untouched.");
+        ui.weak(format!(
+            "{} of {} rules",
+            self.privacy.filters.len(),
+            MAX_FILTERS
+        ));
+        ui.add_space(4.0);
+        // Seed the per-rule compile errors once: any rule already broken in the persisted
+        // prefs shows its error on first render, without recompiling every frame.
+        if !self.filter_editor.seeded {
+            self.filter_editor.compile_errors.clear();
+            for rule in &self.privacy.filters {
+                if !rule.enabled {
+                    continue;
+                }
+                if let Err(err) =
+                    Matcher::compile(&rule.pattern, rule.is_regex, rule.case_sensitive)
+                {
+                    self.filter_editor.compile_errors.insert(rule.id, err);
+                }
+            }
+            self.filter_editor.seeded = true;
+        }
+        let rules: Vec<FilterRule> = self.privacy.filters.clone();
+        if rules.is_empty() {
+            ui.weak("No filter rules yet.");
+        } else {
+            egui::ScrollArea::vertical()
+                .max_height(300.0)
+                .show(ui, |ui| {
+                    for rule in &rules {
+                        self.filter_settings_rule_row(ui, rule);
+                    }
+                });
+        }
+        ui.separator();
+        self.filter_settings_draft_row(ui);
+    }
+    /// Render one filter rule row in the Settings editor and apply any change to the
+    /// shared prefs immediately. The per-rule pattern text edit persists across frames;
+    /// the live compile error is recomputed only when a field in this row changes.
+    fn filter_settings_rule_row(&mut self, ui: &mut egui::Ui, rule: &FilterRule) {
+        let rule_id = rule.id;
+        ui.push_id(rule_id, |ui| {
+            let mut buffer = self
+                .filter_editor
+                .pattern_buffers
+                .get(&rule_id)
+                .cloned()
+                .unwrap_or_else(|| rule.pattern.clone());
+            let mut enabled = rule.enabled;
+            let mut is_regex = rule.is_regex;
+            let mut case_sensitive = rule.case_sensitive;
+            let mut action = rule.action;
+            // `changed` (any field edit this frame) only drives the live compile-error
+            // recompute; by itself it never applies an edit.
+            let mut changed = false;
+            // A pattern field commit: only when the field loses focus and the buffer differs
+            // from the stored pattern. Typing alone never applies an edit.
+            let mut pattern_commit = false;
+            // A flag/action change applies an edit immediately, using the committed pattern
+            // rather than the uncommitted buffer.
+            let mut flag_changed = false;
+            // Whether the pattern field currently holds keyboard focus, so an uncommitted
+            // in-progress edit is never clobbered by an external pattern change re-sync.
+            let mut pattern_focused = false;
+            ui.horizontal(|ui| {
+                if ui.checkbox(&mut enabled, "").changed() {
+                    changed = true;
+                    flag_changed = true;
+                }
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut buffer)
+                        .char_limit(MAX_PATTERN_CHARS)
+                        .desired_width(220.0)
+                        .hint_text("pattern"),
+                );
+                if resp.changed() {
+                    changed = true;
+                }
+                pattern_focused = resp.has_focus();
+                // A single-line TextEdit surrenders focus on Enter, so lost_focus covers
+                // both Enter and a click-away commit.
+                if resp.lost_focus() && buffer != rule.pattern {
+                    pattern_commit = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui
+                    .checkbox(&mut is_regex, "Regex")
+                    .on_hover_text("Treat the pattern as a regular expression")
+                    .changed()
+                {
+                    changed = true;
+                    flag_changed = true;
+                }
+                if ui
+                    .checkbox(&mut case_sensitive, "Aa")
+                    .on_hover_text("Match letter case")
+                    .changed()
+                {
+                    changed = true;
+                    flag_changed = true;
+                }
+                egui::ComboBox::from_id_salt(("settings-filter-action", rule_id))
+                    .selected_text(action.label())
+                    .show_ui(ui, |ui| {
+                        for a in FilterAction::ALL {
+                            if ui.selectable_value(&mut action, a, a.label()).changed() {
+                                changed = true;
+                                flag_changed = true;
+                            }
+                        }
+                    });
+                let scope_label = self.filter_scope_label(&rule.scope);
+                ui.label(egui::RichText::new(scope_label).weak().small());
+            });
+            // Delete + live compile error (recomputed only on a field change).
+            let mut delete = false;
+            ui.horizontal(|ui| {
+                if ui.button("Delete").clicked() {
+                    delete = true;
+                }
+                if changed {
+                    match Matcher::compile(&buffer, is_regex, case_sensitive).err() {
+                        Some(err) => {
+                            self.filter_editor.compile_errors.insert(rule_id, err);
+                        }
+                        None => {
+                            self.filter_editor.compile_errors.remove(&rule_id);
+                        }
+                    }
+                }
+                if let Some(err) = self
+                    .filter_editor
+                    .compile_errors
+                    .get(&rule_id)
+                    .filter(|s| !s.is_empty())
+                {
+                    ui.label(egui::RichText::new(err).color(egui::Color32::from_rgb(220, 90, 90)));
+                }
+            });
+            if delete {
+                let prefs = Arc::make_mut(&mut self.privacy);
+                prefs.filters.retain(|r| r.id != rule_id);
+                self.filter_editor.pattern_buffers.remove(&rule_id);
+            } else if pattern_commit || flag_changed {
+                // Commit the pattern only on Enter / lost-focus; commit flag/action changes
+                // immediately, always using the committed pattern (never the uncommitted
+                // buffer).
+                let commit_pattern = if pattern_commit {
+                    buffer.clone()
+                } else {
+                    rule.pattern.clone()
+                };
+                let prefs = Arc::make_mut(&mut self.privacy);
+                if let Some(existing) = prefs.filters.iter_mut().find(|r| r.id == rule_id) {
+                    existing.pattern = commit_pattern;
+                    existing.is_regex = is_regex;
+                    existing.case_sensitive = case_sensitive;
+                    existing.action = action;
+                    existing.enabled = enabled;
+                }
+            }
+            // Keep the buffer only while it differs from the stored pattern and was not just
+            // committed or deleted, so afterwards it re-seeds from the stored value. When the
+            // pattern changed elsewhere (e.g. the per-chat filters window) while the field has
+            // no focus and was not edited this frame, re-sync the buffer to the committed
+            // pattern instead of leaving stale text on screen.
+            if pattern_commit || delete {
+                self.filter_editor.pattern_buffers.remove(&rule_id);
+            } else if !pattern_focused && !changed && buffer != rule.pattern {
+                self.filter_editor
+                    .pattern_buffers
+                    .insert(rule_id, rule.pattern.clone());
+            } else if buffer != rule.pattern {
+                self.filter_editor
+                    .pattern_buffers
+                    .insert(rule_id, buffer.clone());
+            } else {
+                self.filter_editor.pattern_buffers.remove(&rule_id);
+            }
+        });
+    }
+    /// The "Add filter for all chats" draft row (scope is always
+    /// [`FilterScope::Global`]). On add, a new rule is pushed with a fresh id, respecting
+    /// [`MAX_FILTERS`]; the pattern is trimmed and an empty pattern is ignored.
+    fn filter_settings_draft_row(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("Add filter for all chats").small());
+        let mut pattern = self.filter_editor.draft_pattern.clone();
+        let mut is_regex = self.filter_editor.draft_is_regex;
+        let mut case_sensitive = self.filter_editor.draft_case_sensitive;
+        let mut action = self.filter_editor.draft_action;
+        let mut changed = false;
+        if ui
+            .add(
+                egui::TextEdit::singleline(&mut pattern)
+                    .char_limit(MAX_PATTERN_CHARS)
+                    .desired_width(220.0)
+                    .hint_text("pattern"),
+            )
+            .changed()
+        {
+            changed = true;
+        }
+        ui.horizontal(|ui| {
+            if ui.checkbox(&mut is_regex, "Regex").changed() {
+                changed = true;
+            }
+            if ui.checkbox(&mut case_sensitive, "Aa").changed() {
+                changed = true;
+            }
+            egui::ComboBox::from_id_salt("settings-filter-draft-action")
+                .selected_text(action.label())
+                .show_ui(ui, |ui| {
+                    for a in FilterAction::ALL {
+                        if ui.selectable_value(&mut action, a, a.label()).changed() {
+                            changed = true;
+                        }
+                    }
+                });
+            let can_add = !pattern.trim().is_empty() && self.privacy.filters.len() < MAX_FILTERS;
+            if ui
+                .add_enabled(can_add, egui::Button::new("Add for all chats"))
+                .clicked()
+            {
+                let prefs = Arc::make_mut(&mut self.privacy);
+                prefs.filters.push(FilterRule {
+                    id: prefs.next_rule_id(),
+                    scope: FilterScope::Global,
+                    pattern: pattern.trim().to_string(),
+                    is_regex,
+                    case_sensitive,
+                    action,
+                    enabled: true,
+                });
+                pattern.clear();
+                // Mark as changed so the (now-empty) draft pattern is re-validated and a
+                // stale error from the previous pattern is cleared.
+                changed = true;
+            }
+            if changed {
+                match Matcher::compile(&pattern, is_regex, case_sensitive).err() {
+                    Some(err) => {
+                        self.filter_editor
+                            .compile_errors
+                            .insert(FILTER_EDITOR_DRAFT_KEY, err);
+                    }
+                    None => {
+                        self.filter_editor
+                            .compile_errors
+                            .remove(&FILTER_EDITOR_DRAFT_KEY);
+                    }
+                }
+            }
+            if let Some(err) = self
+                .filter_editor
+                .compile_errors
+                .get(&FILTER_EDITOR_DRAFT_KEY)
+                .filter(|s| !s.is_empty())
+            {
+                ui.label(egui::RichText::new(err).color(egui::Color32::from_rgb(220, 90, 90)));
+            }
+        });
+        // Persist the draft fields (the pattern may have been cleared by an Add).
+        self.filter_editor.draft_pattern = pattern;
+        self.filter_editor.draft_is_regex = is_regex;
+        self.filter_editor.draft_case_sensitive = case_sensitive;
+        self.filter_editor.draft_action = action;
     }
 
     /// Proxy & network: the proxy panel (list/ping/auto-switch/import) and network stats.
@@ -3837,6 +4194,25 @@ impl TelegramApp {
             let slot_str = slot.to_string();
             for (uid, alias) in edits {
                 Arc::make_mut(&mut self.privacy).set_alias(&slot_str, uid, alias.as_deref());
+            }
+        }
+    }
+
+    /// Apply any filter edits staged by the per-chat "Message filters" window this frame
+    /// to the shared privacy prefs. Called after render (per the host/outbox pattern) so
+    /// the session's read-only `Arc` is never mutated directly; the session's
+    /// `set_privacy` (called every frame) then rebuilds the compiled rules and the
+    /// timeline reflects the change. The prefs are only re-allocated once per frame, and
+    /// only when at least one session actually staged an edit.
+    fn sync_filter_edits(&mut self) {
+        for session in self.sessions.values_mut() {
+            let edits = session.take_filter_edits();
+            if edits.is_empty() {
+                continue;
+            }
+            let prefs = Arc::make_mut(&mut self.privacy);
+            for edit in edits {
+                prefs.apply_filter_edit(&edit);
             }
         }
     }
@@ -4224,6 +4600,9 @@ impl eframe::App for TelegramApp {
         // Drain any alias edits staged by a contact-profile window this frame and apply
         // them to the shared privacy prefs (after render, per the host/outbox pattern).
         self.sync_alias_edits();
+        // Likewise drain any filter edits staged by the per-chat "Message filters"
+        // window, applying them to the shared prefs so they take effect everywhere.
+        self.sync_filter_edits();
     }
 }
 
@@ -4831,6 +5210,93 @@ mod tests {
             .expect("recording sink");
         assert_eq!(rec.len(), 2, "each message yields one request");
         assert_eq!(rec.0[1].key, "1:20");
+    }
+
+    #[test]
+    fn filter_hide_suppresses_desktop_toast() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, handles) = test_app_with_slots(&temp, 1); // slot 0
+        // A Global Hide matching the incoming text must suppress the toast entirely.
+        let prefs = crate::telegram::privacy_prefs::PrivacyPrefs {
+            desktop_notifications: true,
+            filters: vec![FilterRule {
+                id: 1,
+                scope: FilterScope::Global,
+                pattern: "hi".to_string(),
+                is_regex: false,
+                case_sensitive: false,
+                action: FilterAction::Hide,
+                enabled: true,
+            }],
+            ..Default::default()
+        };
+        app.privacy = Arc::new(prefs);
+        app.toast_sink = Some(Box::new(RecordingToasts::default()));
+        // Propagate the filter rules to the session so the Hide verdict is computed
+        // when the notice is queued.
+        app.sessions
+            .get_mut(&0)
+            .unwrap()
+            .set_privacy(app.privacy.clone());
+        let ctx = egui::Context::default();
+        deliver_notice(&mut app, &handles, 0, 10, false, &ctx);
+        let rec = app
+            .toast_sink
+            .as_ref()
+            .unwrap()
+            .as_any()
+            .downcast_ref::<RecordingToasts>()
+            .expect("recording sink");
+        assert_eq!(
+            rec.len(),
+            0,
+            "a Hide verdict must suppress the desktop toast"
+        );
+    }
+
+    #[test]
+    fn filter_conceal_raises_placeholder_toast() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, handles) = test_app_with_slots(&temp, 1); // slot 0
+        // A Global Conceal matching the incoming text must still raise a toast, but the
+        // body is replaced with the generic "Filtered message" label.
+        let prefs = crate::telegram::privacy_prefs::PrivacyPrefs {
+            desktop_notifications: true,
+            filters: vec![FilterRule {
+                id: 1,
+                scope: FilterScope::Global,
+                pattern: "hi".to_string(),
+                is_regex: false,
+                case_sensitive: false,
+                action: FilterAction::Conceal,
+                enabled: true,
+            }],
+            ..Default::default()
+        };
+        app.privacy = Arc::new(prefs);
+        app.toast_sink = Some(Box::new(RecordingToasts::default()));
+        app.sessions
+            .get_mut(&0)
+            .unwrap()
+            .set_privacy(app.privacy.clone());
+        let ctx = egui::Context::default();
+        deliver_notice(&mut app, &handles, 0, 10, false, &ctx);
+        let rec = app
+            .toast_sink
+            .as_ref()
+            .unwrap()
+            .as_any()
+            .downcast_ref::<RecordingToasts>()
+            .expect("recording sink");
+        assert_eq!(
+            rec.len(),
+            1,
+            "a Conceal verdict must raise exactly one toast"
+        );
+        assert_eq!(
+            rec.0[0].body, "Filtered message",
+            "a Conceal verdict must not leak the matched text into the toast"
+        );
     }
 
     #[test]

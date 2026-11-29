@@ -91,6 +91,9 @@ pub mod favorites_ui;
 /// module does, refreshed by the server push). Self-contained; the lead owns the gate.
 pub mod favorites_write;
 pub mod filing;
+/// Pure matching and verdict logic for privacy filter rules (plain keywords and
+/// regexes). Side-effect free; the session and host apply the verdict.
+pub mod filters;
 /// Edits Telegram chat folders on the server: getChatFolder / createChatFolder /
 /// editChatFolder / deleteChatFolder with a `fzfe`-prefixed, single-in-flight, confirmed-delete
 /// coordinator plus a pure egui editor form. Never holds the authoritative folder list.

@@ -150,12 +150,21 @@ const KW_PRIVACY_NOTIFICATION_REDACTION: &[&str] = &[
 ];
 const KW_PRIVACY_LINK_CLEANUP: &[&str] =
     &["link", "tracking", "utm", "params", "cleanup", "privacy"];
+const KW_PRIVACY_FILTERS: &[&str] = &[
+    "filter",
+    "keyword",
+    "regex",
+    "hide",
+    "mute words",
+    "block words",
+    "conceal",
+];
 
 /// The static catalog of every known setting, in canonical section order.
 ///
 /// The host renders each row by `id`; nothing here depends on how the row is
 /// actually implemented.
-pub static ENTRIES: [SettingEntry; 39] = [
+pub static ENTRIES: [SettingEntry; 40] = [
     // ------------------------------------------------------------- Appearance
     SettingEntry {
         id: "theme",
@@ -303,6 +312,12 @@ pub static ENTRIES: [SettingEntry; 39] = [
         section: SettingsSection::PrivacyAndSecurity,
         title: "Link cleanup",
         keywords: KW_PRIVACY_LINK_CLEANUP,
+    },
+    SettingEntry {
+        id: "privacy_filters",
+        section: SettingsSection::PrivacyAndSecurity,
+        title: "Message filters",
+        keywords: KW_PRIVACY_FILTERS,
     },
     // ------------------------------------------------------- Proxy & network
     SettingEntry {

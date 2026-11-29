@@ -41,6 +41,15 @@ required-features = ["desktop"]
 # Bundled SQLite is used so the catalog has no external system library dependency.
 rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }
 
+# Pure keyword/regex matching for privacy filter rules. Plain keywords are
+# escaped at compile time so a single code path serves both. Unicode-aware
+# `\w`/`\b`/`\d` and case folding are enabled (`unicode-perl`, `unicode-case`);
+# `perf` and the remaining Unicode tables are off, so the compiled automata stay
+# small and the size limits in filters.rs remain effective. A non-optional
+# dependency so the filters module can be unit-tested without gating on the
+# desktop feature.
+regex = { version = "1.12", default-features = false, features = ["std", "unicode-case", "unicode-perl"] }
+
 # Optional GUI backend for the desktop prototype. Explicit features only: the
 # egui/glow renderer with X11 and Wayland windowing and built-in fonts, and
 # deliberately no wgpu so the catalog library build stays independent.

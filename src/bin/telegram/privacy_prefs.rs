@@ -140,6 +140,23 @@ pub enum FilterAction {
     /// Always show the message (overrides other hiding rules).
     Reveal,
 }
+impl FilterAction {
+    /// All actions in a stable order.
+    pub const ALL: [FilterAction; 3] = [
+        FilterAction::Hide,
+        FilterAction::Conceal,
+        FilterAction::Reveal,
+    ];
+    /// Human-readable label for menus.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            FilterAction::Hide => "Hide",
+            FilterAction::Conceal => "Conceal",
+            FilterAction::Reveal => "Reveal",
+        }
+    }
+}
 
 /// A single filter rule: match a pattern in a message and apply an action.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -164,6 +181,28 @@ pub struct KeywordAlert {
     pub is_regex: bool,
     pub case_sensitive: bool,
     pub enabled: bool,
+}
+
+/// A staged mutation to the filter-rule list, produced by surfaces that cannot write
+/// the shared [`PrivacyPrefs`] (e.g. the per-chat filters window in the session).
+/// The host drains these and applies them via [`PrivacyPrefs::apply_filter_edit`];
+/// the host's own settings editor mutates the prefs directly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilterEdit {
+    /// Add a brand-new rule with the given scope and options. The id is assigned by
+    /// [`PrivacyPrefs::apply_filter_edit`] on application.
+    Add {
+        scope: FilterScope,
+        pattern: String,
+        is_regex: bool,
+        case_sensitive: bool,
+        action: FilterAction,
+    },
+    /// Replace the rule with the given id wholesale (the caller supplies the full
+    /// [`FilterRule`], including the unchanged fields).
+    Update(FilterRule),
+    /// Remove the rule with the given id, if present.
+    Remove(u64),
 }
 
 /// User-facing privacy preferences, persisted as JSON.
@@ -299,6 +338,63 @@ impl PrivacyPrefs {
             .find(|id| !used.contains(id))
             .expect("u64 always has a gap among a bounded set of ids")
     }
+    /// Apply a staged [`FilterEdit`] to the filter-rule list.
+    ///
+    /// * [`FilterEdit::Add`] appends a new rule with a fresh id, respecting the
+    ///   [`MAX_FILTERS`] cap (an Add at the cap is ignored). The pattern is
+    ///   sanitized (trim, truncate to [`MAX_PATTERN_CHARS`]); an empty pattern is
+    ///   dropped (the Add is ignored).
+    /// * [`FilterEdit::Update`] replaces the rule with the matching id. The pattern
+    ///   is sanitized; an empty resulting pattern drops the rule.
+    /// * [`FilterEdit::Remove`] deletes the matching rule, if present.
+    ///
+    /// Never panics; unknown ids are ignored.
+    pub fn apply_filter_edit(&mut self, edit: &FilterEdit) {
+        match edit {
+            FilterEdit::Add {
+                scope,
+                pattern,
+                is_regex,
+                case_sensitive,
+                action,
+            } => {
+                if self.filters.len() >= MAX_FILTERS {
+                    return;
+                }
+                let pattern = sanitize_filter_pattern(pattern);
+                if pattern.is_empty() {
+                    return;
+                }
+                self.filters.push(FilterRule {
+                    id: self.next_rule_id(),
+                    scope: scope.clone(),
+                    pattern,
+                    is_regex: *is_regex,
+                    case_sensitive: *case_sensitive,
+                    action: *action,
+                    enabled: true,
+                });
+            }
+            FilterEdit::Update(rule) => {
+                let pattern = sanitize_filter_pattern(&rule.pattern);
+                if pattern.is_empty() {
+                    self.filters.retain(|r| r.id != rule.id);
+                    return;
+                }
+                if let Some(existing) = self.filters.iter_mut().find(|r| r.id == rule.id) {
+                    existing.scope = rule.scope.clone();
+                    existing.pattern = pattern;
+                    existing.is_regex = rule.is_regex;
+                    existing.case_sensitive = rule.case_sensitive;
+                    existing.action = rule.action;
+                    existing.enabled = rule.enabled;
+                }
+            }
+            FilterEdit::Remove(id) => {
+                self.filters.retain(|r| r.id != *id);
+            }
+        }
+    }
     /// Apply every load-time cap/cleanup so a hand-edited file stays bounded.
     fn sanitize(&mut self) {
         // Aliases: cap count, then drop empty/whitespace-only values and truncate the
@@ -431,6 +527,16 @@ fn truncate_chars(s: &str, max: usize) -> &str {
         Some((idx, _)) => &s[..idx],
         None => s,
     }
+}
+
+/// Sanitize a filter pattern the way loading sanitizes a persisted one: trim, then
+/// truncate to [`MAX_PATTERN_CHARS`] characters, then trim again so a single pass
+/// is idempotent. Returns an owned string (so an incoming `&str` is never aliased by
+/// an edit buffer).
+fn sanitize_filter_pattern(pattern: &str) -> String {
+    truncate_chars(pattern.trim(), MAX_PATTERN_CHARS)
+        .trim()
+        .to_string()
 }
 
 /// A valid account slot is 1 to 10 ASCII digits.
@@ -955,5 +1061,126 @@ mod tests {
         let (twice, err) = PrivacyPrefs::from_json(&once.to_json());
         assert!(err.is_none(), "unexpected error: {err:?}");
         assert_eq!(twice.filters[0].pattern, once_pattern, "idempotent");
+    }
+
+    #[test]
+    fn apply_edit_add_assigns_fresh_id_and_sanitizes_pattern() {
+        let mut prefs = PrivacyPrefs::default();
+        prefs.filters.push(sample_rule(3, "a"));
+        let edit = FilterEdit::Add {
+            scope: FilterScope::Global,
+            pattern: "  keyword  ".to_string(),
+            is_regex: false,
+            case_sensitive: false,
+            action: FilterAction::Conceal,
+        };
+        prefs.apply_filter_edit(&edit);
+        assert_eq!(prefs.filters.len(), 2);
+        let added = &prefs.filters[1];
+        assert_eq!(added.id, 4, "the next rule id must be assigned");
+        assert_eq!(added.pattern, "keyword", "the pattern must be trimmed");
+        assert_eq!(added.action, FilterAction::Conceal);
+        assert!(added.enabled);
+        assert_eq!(added.scope, FilterScope::Global);
+    }
+
+    #[test]
+    fn apply_edit_add_drops_empty_pattern() {
+        let mut prefs = PrivacyPrefs::default();
+        let edit = FilterEdit::Add {
+            scope: FilterScope::Global,
+            pattern: "   ".to_string(),
+            is_regex: false,
+            case_sensitive: false,
+            action: FilterAction::Hide,
+        };
+        prefs.apply_filter_edit(&edit);
+        assert!(prefs.filters.is_empty(), "an empty pattern must be dropped");
+    }
+
+    #[test]
+    fn apply_edit_add_respects_cap() {
+        let mut prefs = PrivacyPrefs::default();
+        for i in 0..MAX_FILTERS {
+            prefs
+                .filters
+                .push(sample_rule(i as u64, &format!("pat {i}")));
+        }
+        let edit = FilterEdit::Add {
+            scope: FilterScope::Global,
+            pattern: "over".to_string(),
+            is_regex: false,
+            case_sensitive: false,
+            action: FilterAction::Hide,
+        };
+        prefs.apply_filter_edit(&edit);
+        assert_eq!(
+            prefs.filters.len(),
+            MAX_FILTERS,
+            "at the cap, Add is ignored"
+        );
+    }
+
+    #[test]
+    fn apply_edit_update_replaces_and_sanitizes() {
+        let mut prefs = PrivacyPrefs::default();
+        prefs.filters.push(sample_rule(5, "old"));
+        let mut updated = sample_rule(5, "new");
+        updated.is_regex = true;
+        updated.case_sensitive = true;
+        updated.action = FilterAction::Reveal;
+        updated.enabled = false;
+        prefs.apply_filter_edit(&FilterEdit::Update(updated));
+        assert_eq!(prefs.filters.len(), 1);
+        let rule = &prefs.filters[0];
+        assert_eq!(rule.pattern, "new");
+        assert!(rule.is_regex);
+        assert!(rule.case_sensitive);
+        assert_eq!(rule.action, FilterAction::Reveal);
+        assert!(!rule.enabled);
+    }
+
+    #[test]
+    fn apply_edit_update_sanitizes_pattern() {
+        let mut prefs = PrivacyPrefs::default();
+        prefs.filters.push(sample_rule(5, "old"));
+        let updated = sample_rule(5, "  padded  ");
+        prefs.apply_filter_edit(&FilterEdit::Update(updated));
+        assert_eq!(prefs.filters[0].pattern, "padded");
+    }
+
+    #[test]
+    fn apply_edit_update_drops_rule_on_empty_pattern() {
+        let mut prefs = PrivacyPrefs::default();
+        prefs.filters.push(sample_rule(5, "old"));
+        let updated = sample_rule(5, "   ");
+        prefs.apply_filter_edit(&FilterEdit::Update(updated));
+        assert!(
+            prefs.filters.is_empty(),
+            "an empty pattern must drop the rule"
+        );
+    }
+
+    #[test]
+    fn apply_edit_update_unknown_id_is_ignored() {
+        let mut prefs = PrivacyPrefs::default();
+        prefs.filters.push(sample_rule(5, "old"));
+        let updated = sample_rule(99, "new");
+        prefs.apply_filter_edit(&FilterEdit::Update(updated));
+        assert_eq!(prefs.filters.len(), 1);
+        assert_eq!(prefs.filters[0].pattern, "old");
+    }
+
+    #[test]
+    fn apply_edit_remove_deletes_matching_rule() {
+        let mut prefs = PrivacyPrefs::default();
+        prefs.filters.push(sample_rule(5, "a"));
+        prefs.filters.push(sample_rule(6, "b"));
+        prefs.apply_filter_edit(&FilterEdit::Remove(5));
+        assert_eq!(prefs.filters.len(), 1);
+        assert_eq!(prefs.filters[0].id, 6);
+        // Removing an unknown id is a no-op.
+        prefs.apply_filter_edit(&FilterEdit::Remove(1234));
+        assert_eq!(prefs.filters.len(), 1);
     }
 }
