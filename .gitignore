@@ -8,3 +8,4 @@
 
 # Stray local build output (not source)
 /archive
+graphify-out/
