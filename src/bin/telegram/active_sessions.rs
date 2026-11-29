@@ -771,6 +771,7 @@ pub fn show(
     ui: &mut egui::Ui,
     ctl: &mut ActiveSessions,
     state: &mut ActiveSessionsUiState,
+    streamer: bool,
 ) -> Vec<Command> {
     let mut cmds: Vec<Command> = Vec::new();
 
@@ -846,25 +847,34 @@ pub fn show(
 
     // Session rows.
     let sessions = ctl.sessions().to_vec();
-    for session in &sessions {
+    for (idx, session) in sessions.iter().enumerate() {
         let current = session.is_current;
         ui.group(|ui| {
             ui.horizontal(|ui| {
-                let mut title = session.device_model.clone();
-                if title.is_empty() {
-                    title = session.device_label().to_string();
-                }
+                // In streamer mode, device/IP/location details are blurred and each
+                // session is labeled generically (Session 1, Session 2, ...).
+                let title = if streamer {
+                    format!("Session {}", idx + 1)
+                } else {
+                    let mut title = session.device_model.clone();
+                    if title.is_empty() {
+                        title = session.device_label().to_string();
+                    }
+                    title
+                };
                 let text = if current {
                     egui::RichText::new(format!("{title}  (this device)")).strong()
                 } else {
                     egui::RichText::new(title)
                 };
                 ui.label(text);
-                let mut app = session.application_name.clone();
-                if !app.is_empty() {
-                    app.push(' ');
-                    app.push_str(&session.application_version);
-                    ui.label(egui::RichText::new(app).weak());
+                if !streamer {
+                    let mut app = session.application_name.clone();
+                    if !app.is_empty() {
+                        app.push(' ');
+                        app.push_str(&session.application_version);
+                        ui.label(egui::RichText::new(app).weak());
+                    }
                 }
                 if session.is_password_pending {
                     ui.label(egui::RichText::new("password pending").weak());
@@ -873,15 +883,19 @@ pub fn show(
                     ui.label(egui::RichText::new("unconfirmed").weak());
                 }
             });
-            ui.label(
-                egui::RichText::new(format!(
-                    "{} · {} · {}",
-                    session.device_label(),
-                    session.platform,
-                    session.system_version
-                ))
-                .weak(),
-            );
+            if streamer {
+                ui.label(egui::RichText::new(crate::telegram::streamer::mask_secret("")).weak());
+            } else {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} · {} · {}",
+                        session.device_label(),
+                        session.platform,
+                        session.system_version
+                    ))
+                    .weak(),
+                );
+            }
             let mut loc = String::new();
             if !session.ip_address.is_empty() {
                 loc.push_str(&session.ip_address);
@@ -893,6 +907,11 @@ pub fn show(
                 loc.push_str(&session.location);
             }
             if !loc.is_empty() {
+                let loc = if streamer {
+                    crate::telegram::streamer::mask_secret(&loc)
+                } else {
+                    loc
+                };
                 ui.label(egui::RichText::new(loc).weak());
             }
             if session.last_active_date > 0 {
@@ -1359,7 +1378,7 @@ mod tests {
         let mut state = ActiveSessionsUiState::new();
         let mut cmds = Vec::new();
         let f = |ui: &mut egui::Ui| {
-            cmds = show(ui, &mut c, &mut state);
+            cmds = show(ui, &mut c, &mut state, false);
         };
         run(&ctx, f);
         assert!(

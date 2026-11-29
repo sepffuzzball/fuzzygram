@@ -205,6 +205,9 @@ pub mod sponsored_placement;
 pub mod sponsored_ui;
 /// Startup folder choice and last open folder/chat memory.
 pub mod startup;
+/// Pure streamer-mode display helpers: phone masking and constant secret masks.
+/// Side-effect free; the session applies them at display time only.
+pub mod streamer;
 /// Bounded, off-UI-thread decoding of Telegram animated stickers (gzip-compressed
 /// Lottie / TGS) into CPU RGBA frames, via velato + tiny-skia (no vello/GPU).
 /// Only ever reached via the `desktop` feature, which enables these deps.

@@ -1649,7 +1649,12 @@ fn clear_form_undo(ui: &egui::Ui) {
 ///
 /// * `ctl`   — the live controller (mutated by UI input and emits requests).
 /// * `state` — host-owned ephemeral UI state.
-pub fn show(ui: &mut egui::Ui, ctl: &mut ProxySettings, state: &mut ProxyUiState) -> Vec<Command> {
+pub fn show(
+    ui: &mut egui::Ui,
+    ctl: &mut ProxySettings,
+    state: &mut ProxyUiState,
+    streamer: bool,
+) -> Vec<Command> {
     let mut cmds: Vec<Command> = Vec::new();
 
     ui.heading("Proxy");
@@ -1678,10 +1683,12 @@ pub fn show(ui: &mut egui::Ui, ctl: &mut ProxySettings, state: &mut ProxyUiState
     // Import a proxy link (paste field; validated by the controller before routing).
     ui.horizontal(|ui| {
         ui.label("Paste link:");
-        ui.add(
-            egui::TextEdit::singleline(&mut state.import_link)
-                .hint_text("tg://proxy?… / https://t.me/proxy?…"),
-        );
+        let mut import_link = egui::TextEdit::singleline(&mut state.import_link)
+            .hint_text("tg://proxy?… / https://t.me/proxy?…");
+        if streamer {
+            import_link = import_link.password(true);
+        }
+        ui.add(import_link);
         if ui.button("Import").clicked() && !state.import_link.trim().is_empty() {
             cmds.extend(ctl.import_pasted(state.import_link.trim()));
         }
@@ -1691,10 +1698,16 @@ pub fn show(ui: &mut egui::Ui, ctl: &mut ProxySettings, state: &mut ProxyUiState
     let staged = ctl.staged_import().cloned();
     if let Some(proxy) = staged {
         ui.horizontal(|ui| {
+            // In streamer mode the imported proxy address is blurred, like every proxy row.
+            let addr = if streamer {
+                crate::telegram::streamer::mask_secret(&proxy.address())
+            } else {
+                proxy.address()
+            };
             ui.label(format!(
                 "Add imported {} proxy {}?",
                 proxy.proxy_type.kind().label(),
-                proxy.address()
+                addr
             ));
             if ui.button("Add proxy").clicked() {
                 cmds.extend(ctl.confirm_import(true, ""));
@@ -1710,13 +1723,19 @@ pub fn show(ui: &mut egui::Ui, ctl: &mut ProxySettings, state: &mut ProxyUiState
     // Add / edit form.
     ui.horizontal(|ui| {
         ui.label("Server:");
-        ui.add(
-            egui::TextEdit::singleline(&mut state.server)
-                .hint_text("proxy.example.com")
-                .desired_width(180.0),
-        );
+        let mut server = egui::TextEdit::singleline(&mut state.server)
+            .hint_text("proxy.example.com")
+            .desired_width(180.0);
+        if streamer {
+            server = server.password(true);
+        }
+        ui.add(server);
         ui.label("Port:");
-        ui.add(egui::TextEdit::singleline(&mut state.port).desired_width(60.0));
+        let mut port = egui::TextEdit::singleline(&mut state.port).desired_width(60.0);
+        if streamer {
+            port = port.password(true);
+        }
+        ui.add(port);
     });
     ui.horizontal(|ui| {
         ui.label("Type:");
@@ -1732,14 +1751,21 @@ pub fn show(ui: &mut egui::Ui, ctl: &mut ProxySettings, state: &mut ProxyUiState
         ProxyKind::Socks5 | ProxyKind::Http => {
             ui.horizontal(|ui| {
                 ui.label("Username:");
-                ui.add(egui::TextEdit::singleline(&mut state.username).desired_width(160.0));
+                let mut username =
+                    egui::TextEdit::singleline(&mut state.username).desired_width(160.0);
+                if streamer {
+                    username = username.password(true);
+                }
+                ui.add(username);
                 ui.label("Password:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.password)
-                        .id(egui::Id::new("fzpx-password"))
-                        .password(true)
-                        .desired_width(160.0),
-                );
+                let mut password = egui::TextEdit::singleline(&mut state.password)
+                    .id(egui::Id::new("fzpx-password"))
+                    .password(true)
+                    .desired_width(160.0);
+                if streamer {
+                    password = password.password(true);
+                }
+                ui.add(password);
             });
             if state.kind == ProxyKind::Http {
                 ui.checkbox(&mut state.http_only, "HTTP only (no CONNECT tunnel)");
@@ -1748,13 +1774,15 @@ pub fn show(ui: &mut egui::Ui, ctl: &mut ProxySettings, state: &mut ProxyUiState
         ProxyKind::Mtproto => {
             ui.horizontal(|ui| {
                 ui.label("Secret:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.secret)
-                        .id(egui::Id::new("fzpx-secret"))
-                        .password(true)
-                        .hint_text("hex or base64url")
-                        .desired_width(300.0),
-                );
+                let mut secret = egui::TextEdit::singleline(&mut state.secret)
+                    .id(egui::Id::new("fzpx-secret"))
+                    .password(true)
+                    .hint_text("hex or base64url")
+                    .desired_width(300.0);
+                if streamer {
+                    secret = secret.password(true);
+                }
+                ui.add(secret);
             });
         }
     }
@@ -1825,10 +1853,16 @@ pub fn show(ui: &mut egui::Ui, ctl: &mut ProxySettings, state: &mut ProxyUiState
     for row in &rows {
         let enabled = row.is_enabled;
         ui.horizontal(|ui| {
-            let spec = if enabled {
-                egui::RichText::new(row.proxy.address())
+            // In streamer mode the read-only server:port row is blurred entirely.
+            let addr = if streamer {
+                crate::telegram::streamer::mask_secret(&row.proxy.address())
             } else {
-                egui::RichText::new(row.proxy.address()).weak()
+                row.proxy.address()
+            };
+            let spec = if enabled {
+                egui::RichText::new(addr)
+            } else {
+                egui::RichText::new(addr).weak()
             };
             ui.label(spec);
             ui.label(row.proxy.proxy_type.kind().label().to_string());
@@ -2541,7 +2575,7 @@ mod tests {
         let mut state = ProxyUiState::new();
         let mut cmds = Vec::new();
         let f = |ui: &mut egui::Ui| {
-            cmds = show(ui, &mut c, &mut state);
+            cmds = show(ui, &mut c, &mut state, false);
         };
         run(&ctx, f);
         assert!(cmds.is_empty(), "not-ready render must not emit commands");
@@ -2556,7 +2590,7 @@ mod tests {
         let mut state = ProxyUiState::new();
         let mut cmds = Vec::new();
         let f = |ui: &mut egui::Ui| {
-            cmds = show(ui, &mut c, &mut state);
+            cmds = show(ui, &mut c, &mut state, false);
         };
         run(&ctx, f);
         assert!(

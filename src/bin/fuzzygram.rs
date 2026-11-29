@@ -1871,6 +1871,18 @@ impl TelegramApp {
         self.registry.display_label(id)
     }
 
+    /// Mask phone numbers in a display string when streamer mode is on. Because the
+    /// transform only touches real phone-number runs, names, usernames and "Account N"
+    /// labels are left unchanged; this is safe to apply to any account-label surface
+    /// (switcher, settings) where a phone number may appear.
+    fn mask_for_streamer(&self, s: &str) -> String {
+        if self.privacy.streamer_mode {
+            crate::telegram::streamer::mask_phones_in_text(s)
+        } else {
+            s.to_string()
+        }
+    }
+
     /// The total unread count for the session in slot `id`. Because each account
     /// owns a distinct session, this is inherently isolated to that account.
     fn total_unread(&self, id: u32) -> i64 {
@@ -1897,7 +1909,7 @@ impl TelegramApp {
         if badge > 0 {
             text = format!("{text} ({badge})");
         }
-        text
+        self.mask_for_streamer(&text)
     }
 
     /// Switch the active account. Mutates only the registry's active slot; every
@@ -3196,7 +3208,10 @@ impl TelegramApp {
         let label = self.account_label(active);
         if self.settings_nav.entry_visible("account_name") {
             ui.label(egui::RichText::new("Account name").strong());
-            ui.weak(format!("For {label} (slot {active})"));
+            ui.weak(format!(
+                "For {} (slot {active})",
+                self.mask_for_streamer(&label)
+            ));
             if self.account_edit_slot != Some(active) {
                 self.account_name_edit = slot.display_name.clone().unwrap_or_default();
                 self.account_edit_slot = Some(active);
@@ -3388,6 +3403,7 @@ impl TelegramApp {
         let active = self.registry.active();
         let op_pending = self.removing.is_some() || self.logout.is_some();
         let label = self.account_label(active);
+        let masked_label = self.mask_for_streamer(&label);
         if self.settings_nav.entry_visible("privacy_sfw") {
             ui.label(egui::RichText::new("Safe-for-work mode").strong());
             ui.weak("Hides profile pictures and group photos, shortens chat names to initials, and covers photos, GIFs and videos.");
@@ -3402,8 +3418,9 @@ impl TelegramApp {
         }
         if self.settings_nav.entry_visible("privacy_streamer") {
             ui.label(egui::RichText::new("Streamer mode").strong());
-            ui.weak("Redacts your name and private details on screen.");
-            ui.weak("Not active yet.");
+            ui.weak(
+                "Masks phone numbers, hides locally hidden chats, and blurs session and proxy details. Notification redaction arrives with desktop notifications.",
+            );
             let mut value = self.privacy.streamer_mode;
             if ui.checkbox(&mut value, "Enable streamer mode").changed() {
                 Arc::make_mut(&mut self.privacy).streamer_mode = value;
@@ -3490,7 +3507,7 @@ impl TelegramApp {
                 } else {
                     ui.weak("Sign-in in progress; log out is available once ready.");
                 }
-                ui.weak(format!("{label} (slot {active})"));
+                ui.weak(format!("{} (slot {active})", masked_label));
                 ui.add_space(6.0);
             }
             if show_sessions {
@@ -3756,6 +3773,24 @@ impl TelegramApp {
                         glyph.as_deref(),
                     );
                 }
+            }
+        }
+    }
+
+    /// Drain any local alias edits staged by a session's contact-profile window and apply
+    /// them to the shared [`PrivacyPrefs`]. The host owns the mutation of the shared prefs
+    /// (via `Arc::make_mut`) so the session never has to mutate its own read-only `Arc`;
+    /// the edit is applied with the same slot string the host passed to `set_appearance`,
+    /// which is the key prefix `alias_for`/`set_alias` use.
+    fn sync_alias_edits(&mut self) {
+        for (slot, session) in self.sessions.iter_mut() {
+            let edits = session.take_alias_edits();
+            if edits.is_empty() {
+                continue;
+            }
+            let slot_str = slot.to_string();
+            for (uid, alias) in edits {
+                Arc::make_mut(&mut self.privacy).set_alias(&slot_str, uid, alias.as_deref());
             }
         }
     }
@@ -4140,6 +4175,9 @@ impl eframe::App for TelegramApp {
         }
         self.settings_ui(ctx);
         self.remove_confirm_ui(ctx);
+        // Drain any alias edits staged by a contact-profile window this frame and apply
+        // them to the shared privacy prefs (after render, per the host/outbox pattern).
+        self.sync_alias_edits();
     }
 }
 

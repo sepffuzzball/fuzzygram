@@ -1270,8 +1270,13 @@ pub fn build_qr(link: &str, quiet_zone: usize) -> Option<QrGrid> {
 ///   countdown arming).
 /// * `state` — host-owned ephemeral form state (may be mutated by user input and
 ///   is cleared after a secret is sent).
-pub fn show(ui: &mut egui::Ui, flow: &mut AuthFlow, state: &mut AuthUiState) -> Vec<Command> {
-    show_inner(ui, flow, state, &mut Vec::new())
+pub fn show(
+    ui: &mut egui::Ui,
+    flow: &mut AuthFlow,
+    state: &mut AuthUiState,
+    streamer: bool,
+) -> Vec<Command> {
+    show_inner(ui, flow, state, &mut Vec::new(), streamer)
 }
 
 fn show_inner(
@@ -1279,6 +1284,7 @@ fn show_inner(
     flow: &mut AuthFlow,
     state: &mut AuthUiState,
     rects: &mut Vec<egui::Rect>,
+    streamer: bool,
 ) -> Vec<Command> {
     let now = Instant::now();
     let mut commands: Vec<Command> = Vec::new();
@@ -1293,7 +1299,7 @@ fn show_inner(
             ui.label("Connecting…");
         }
         AuthStep::Phone => phone_ui(ui, flow, state, &mut commands, rects),
-        AuthStep::Code(step) => code_ui(ui, flow, state, &mut commands, rects, now, step),
+        AuthStep::Code(step) => code_ui(ui, flow, state, &mut commands, rects, now, step, streamer),
         AuthStep::Email(step) => email_ui(ui, flow, state, &mut commands, rects, step),
         AuthStep::EmailCode(step) => email_code_ui(ui, flow, state, &mut commands, rects, step),
         AuthStep::Password(step) => password_ui(ui, flow, state, &mut commands, rects, step),
@@ -1378,10 +1384,17 @@ fn code_ui(
     rects: &mut Vec<egui::Rect>,
     now: Instant,
     step: CodeStep,
+    streamer: bool,
 ) {
     flow.start_code_countdown(now);
     ui.heading("Enter the code");
-    ui.label(egui::RichText::new(format!("Sent to {}.", step.phone_number)).weak());
+    // In streamer mode the phone the code was sent to is masked.
+    let sent_to = if streamer {
+        crate::telegram::streamer::mask_phone(&step.phone_number)
+    } else {
+        step.phone_number.clone()
+    };
+    ui.label(egui::RichText::new(format!("Sent to {sent_to}.")).weak());
     ui.label(format!("Delivery: {}", step.delivery.label()));
     if let Some(next) = &step.next_type {
         ui.label(egui::RichText::new(format!("Or try: {}.", next.label())).weak());
@@ -2539,7 +2552,7 @@ mod tests {
         let mut out = Vec::new();
         let mut rects = Vec::new();
         let f = |ui: &mut egui::Ui| {
-            out = show_inner(ui, flow, state, &mut rects);
+            out = show_inner(ui, flow, state, &mut rects, false);
         };
         run(ctx, events, f);
         (out, rects)
@@ -2709,7 +2722,7 @@ mod tests {
         let mut state = AuthUiState::new();
         let mut cmds = Vec::new();
         let f = |ui: &mut egui::Ui| {
-            cmds = show(ui, &mut flow, &mut state);
+            cmds = show(ui, &mut flow, &mut state, false);
         };
         run(&ctx, vec![], f);
         assert!(cmds.is_empty());

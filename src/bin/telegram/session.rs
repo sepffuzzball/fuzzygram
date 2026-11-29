@@ -1839,6 +1839,13 @@ pub struct TelegramSession {
     /// auth/account/scope change; never touches `composer` (no text draft loss).
     poll_compose: Option<PollCompose>,
     contact_profile: Option<super::contact_profile::Profile>,
+    /// The in-progress "Local alias" text for the contact-profile window. Kept as a
+    /// session field (not the profile state) so it never resets while the user types;
+    /// it is re-seeded only when the profiled contact changes.
+    contact_alias_edit: String,
+    /// The user the [`Self::contact_alias_edit`] buffer belongs to, so switching to a
+    /// different contact re-seeds it.
+    contact_alias_edit_user: Option<i64>,
     archive: super::archive::ArchiveCoordinator,
     /// The chat list currently shown (Main, Archive, or a user folder). Replaces the
     /// old boolean "show archive" toggle; the list identity drives the rail, the
@@ -1883,6 +1890,11 @@ pub struct TelegramSession {
     /// cleanup, aliases, filters, keyword alerts). `Arc` shared with the host;
     /// replaced via `set_privacy` (cheap ptr-eq skip).
     privacy: std::sync::Arc<PrivacyPrefs>,
+    /// Local alias edits staged by the contact-profile window during rendering
+    /// (`(user_id, Some(alias))` to set, `(user_id, None)` to clear). The host drains
+    /// this after each frame and applies it to the shared [`PrivacyPrefs`] so the alias
+    /// takes effect everywhere without the session mutating its own (read-only) `Arc`.
+    pending_alias_edits: Vec<(i64, Option<String>)>,
     /// The in-flight correlated `loadChats` (`extra`, `list`) for the currently
     /// requested folder list, if any. A matching reply is consumed; a mismatched
     /// (stale) one is ignored.
@@ -2463,6 +2475,8 @@ impl TelegramSession {
             drawer_packs: drawer_packs::DrawerPacksState::new(FolderId::from_raw(0)),
             poll_compose: None,
             contact_profile: None,
+            contact_alias_edit: String::new(),
+            contact_alias_edit_user: None,
             archive: super::archive::ArchiveCoordinator::new(),
             current_list: ChatListId::Main,
             folders: FolderSet {
@@ -2483,6 +2497,7 @@ impl TelegramSession {
             appearance: std::sync::Arc::new(AppearancePrefs::default()),
             slot: String::new(),
             privacy: std::sync::Arc::new(PrivacyPrefs::default()),
+            pending_alias_edits: Vec::new(),
             pending_folder_load: None,
             next_folder_load: 0,
             folders_received: false,
@@ -2699,17 +2714,75 @@ impl TelegramSession {
             return;
         }
         let was_sfw = self.privacy.sfw_mode;
+        let was_streamer = self.privacy.streamer_mode;
         self.privacy = prefs;
         // Re-enabling SFW must not carry over reveals from a previous SFW session:
         // start fully concealed again.
         if self.privacy.sfw_mode && !was_sfw {
             self.sfw_revealed_media.clear();
         }
+        // Switching on streamer mode hides locally hidden chats, so close the Hidden
+        // surface if it is open (its entry is no longer shown and the rail would
+        // otherwise point at a list that is suppressed).
+        if self.privacy.streamer_mode && !was_streamer {
+            self.show_hidden_chats = false;
+        }
     }
     /// The current privacy preferences, for the session's render code.
     #[must_use]
     pub fn privacy(&self) -> &PrivacyPrefs {
         &self.privacy
+    }
+    /// Drain any local alias edits staged by the contact-profile window during rendering.
+    /// The host consumes these after each frame and applies them to the shared
+    /// [`PrivacyPrefs`] (so the session never mutates its own read-only `Arc`).
+    /// Returns `(user_id, Some(alias))` to set and `(user_id, None)` to clear.
+    pub fn take_alias_edits(&mut self) -> Vec<(i64, Option<String>)> {
+        std::mem::take(&mut self.pending_alias_edits)
+    }
+    /// Stage a local alias edit for this session's account slot: `Some(alias)` sets the
+    /// alias for `user_id`, `None` clears it. Applied by the host in the next drain.
+    fn push_alias_edit(&mut self, user_id: i64, alias: Option<String>) {
+        self.pending_alias_edits.push((user_id, alias));
+    }
+    /// The local display alias for a user (`user_id`) in this account slot, if one is set.
+    #[must_use]
+    fn alias_for(&self, user_id: i64) -> Option<&str> {
+        self.privacy().alias_for(&self.slot, user_id)
+    }
+    /// Resolve the name to display for a user by id: the local alias (if any) replaces the
+    /// real name. Falls back to the recorded user name, or "User" when unknown.
+    #[must_use]
+    fn user_display_name(&self, user_id: i64) -> String {
+        let real = self
+            .state
+            .users
+            .get(&user_id)
+            .map(|u| u.name.as_str())
+            .unwrap_or("User");
+        self.display_name_for(real, Some(user_id)).to_string()
+    }
+    /// Resolve a real display name against a possibly-aliased private-chat peer: for a
+    /// private user the alias (if any) replaces the name; for a non-user (group/channel
+    /// or chat with no peer) the real name is returned unchanged. Display-time only.
+    #[must_use]
+    fn display_name_for<'a>(&'a self, real: &'a str, user_id: Option<i64>) -> &'a str {
+        match user_id {
+            Some(uid) => crate::telegram::streamer::display_name(real, self.alias_for(uid)),
+            None => real,
+        }
+    }
+    /// The title to display for a chat at any surface: the private-chat peer alias (if
+    /// any) resolved on top of the real title, then -- when safe-for-work mode is on --
+    /// shortened to initials. Never mutates the stored model.
+    #[must_use]
+    fn chat_display_title(&self, chat: &ChatInfo) -> String {
+        let resolved = self.display_name_for(&chat.title, chat.user_id).to_string();
+        if self.privacy().sfw_mode {
+            super::sfw::sfw_title(&resolved)
+        } else {
+            resolved
+        }
     }
     /// The glyph shown for a rail entry: the user override (if any) takes precedence over
     /// the server-supplied/fallback glyph. Never a secret, never a path.
@@ -2883,67 +2956,71 @@ impl TelegramSession {
             self.pending_folder_icon_change = Some((format!("{slot}:{list_key}"), glyph));
         }
         // The Hidden-chats pseudo entry: selected while the hidden surface is open.
-        let hidden_count = self.local_chats.hidden_len();
-        let hidden_unread = self.hidden_unread();
-        let (rect, resp) = ui.allocate_exact_size(
-            egui::vec2(FOLDER_RAIL_TILE_W, FOLDER_RAIL_TILE_H),
-            egui::Sense::click(),
-        );
-        let painter = ui.painter();
-        if shown_hidden {
-            painter.rect_filled(rect, egui::CornerRadius::same(6), self.palette.selection);
-        }
-        painter.text(
-            egui::pos2(rect.center().x, rect.top() + 20.0),
-            egui::Align2::CENTER_CENTER,
-            "🙈",
-            egui::FontId::proportional(FOLDER_RAIL_ICON_SIZE),
-            self.palette.text,
-        );
-        let mut job = egui::text::LayoutJob::simple(
-            "Hidden".to_string(),
-            egui::FontId::proportional(FOLDER_RAIL_LABEL_SIZE),
-            self.palette.text,
-            FOLDER_RAIL_TILE_W - 8.0,
-        );
-        job.wrap.max_rows = 1;
-        job.wrap.max_width = FOLDER_RAIL_TILE_W - 8.0;
-        let galley = painter.layout_job(job);
-        painter.galley(
-            egui::pos2(
-                rect.center().x - galley.size().x * 0.5,
-                rect.bottom() - galley.size().y - 1.0,
-            ),
-            galley,
-            self.palette.text,
-        );
-        if hidden_unread > 0 {
-            let pill_text = if hidden_unread > 99 {
-                "99+".to_string()
-            } else {
-                hidden_unread.to_string()
-            };
-            let font = egui::FontId::proportional(9.0);
-            let pill_pos = egui::pos2(rect.right() - 3.0, rect.top() + 3.0);
-            let me = painter.layout_no_wrap(pill_text.clone(), font.clone(), self.palette.text);
-            painter.rect_filled(
-                egui::Rect::from_center_size(pill_pos, egui::vec2(me.size().x + 8.0, 15.0)),
-                egui::CornerRadius::same(8),
-                self.palette.accent,
+        // In streamer mode locally hidden chats are suppressed entirely, so the entry
+        // (and the toggle) is not shown.
+        if !self.privacy().streamer_mode {
+            let hidden_count = self.local_chats.hidden_len();
+            let hidden_unread = self.hidden_unread();
+            let (rect, resp) = ui.allocate_exact_size(
+                egui::vec2(FOLDER_RAIL_TILE_W, FOLDER_RAIL_TILE_H),
+                egui::Sense::click(),
             );
+            let painter = ui.painter();
+            if shown_hidden {
+                painter.rect_filled(rect, egui::CornerRadius::same(6), self.palette.selection);
+            }
             painter.text(
-                pill_pos,
+                egui::pos2(rect.center().x, rect.top() + 20.0),
                 egui::Align2::CENTER_CENTER,
-                pill_text,
-                font,
-                self.palette.on_accent,
+                "🙈",
+                egui::FontId::proportional(FOLDER_RAIL_ICON_SIZE),
+                self.palette.text,
             );
-        }
-        let resp = resp.on_hover_text(format!("Hidden chats: {hidden_count}"));
-        if resp.clicked() {
-            self.show_hidden_chats = !shown_hidden;
-            if self.show_hidden_chats {
-                self.current_list = ChatListId::Main;
+            let mut job = egui::text::LayoutJob::simple(
+                "Hidden".to_string(),
+                egui::FontId::proportional(FOLDER_RAIL_LABEL_SIZE),
+                self.palette.text,
+                FOLDER_RAIL_TILE_W - 8.0,
+            );
+            job.wrap.max_rows = 1;
+            job.wrap.max_width = FOLDER_RAIL_TILE_W - 8.0;
+            let galley = painter.layout_job(job);
+            painter.galley(
+                egui::pos2(
+                    rect.center().x - galley.size().x * 0.5,
+                    rect.bottom() - galley.size().y - 1.0,
+                ),
+                galley,
+                self.palette.text,
+            );
+            if hidden_unread > 0 {
+                let pill_text = if hidden_unread > 99 {
+                    "99+".to_string()
+                } else {
+                    hidden_unread.to_string()
+                };
+                let font = egui::FontId::proportional(9.0);
+                let pill_pos = egui::pos2(rect.right() - 3.0, rect.top() + 3.0);
+                let me = painter.layout_no_wrap(pill_text.clone(), font.clone(), self.palette.text);
+                painter.rect_filled(
+                    egui::Rect::from_center_size(pill_pos, egui::vec2(me.size().x + 8.0, 15.0)),
+                    egui::CornerRadius::same(8),
+                    self.palette.accent,
+                );
+                painter.text(
+                    pill_pos,
+                    egui::Align2::CENTER_CENTER,
+                    pill_text,
+                    font,
+                    self.palette.on_accent,
+                );
+            }
+            let resp = resp.on_hover_text(format!("Hidden chats: {hidden_count}"));
+            if resp.clicked() {
+                self.show_hidden_chats = !shown_hidden;
+                if self.show_hidden_chats {
+                    self.current_list = ChatListId::Main;
+                }
             }
         }
         // A rail entry to create a new user folder. It opens the editor form in create mode; the
@@ -3002,7 +3079,8 @@ impl TelegramSession {
             icon: "📦",
         });
         let shown_hidden = self.show_hidden_chats;
-        let current_text = if shown_hidden {
+        let streamer = self.privacy().streamer_mode;
+        let current_text = if shown_hidden && !streamer {
             "🙈 Hidden chats".to_string()
         } else {
             entries
@@ -3021,11 +3099,13 @@ impl TelegramSession {
                     ui.close();
                 }
             }
-            let hidden_selected = shown_hidden;
-            let hidden_label = format!("🙈 Hidden chats ({})", self.local_chats.hidden_len());
-            if ui.selectable_label(hidden_selected, hidden_label).clicked() {
-                choice = Some(Err(()));
-                ui.close();
+            if !streamer {
+                let hidden_selected = shown_hidden;
+                let hidden_label = format!("🙈 Hidden chats ({})", self.local_chats.hidden_len());
+                if ui.selectable_label(hidden_selected, hidden_label).clicked() {
+                    choice = Some(Err(()));
+                    ui.close();
+                }
             }
         });
         match choice {
@@ -3290,7 +3370,8 @@ impl TelegramSession {
     /// Render the proxy settings panel for the active account and send any returned
     /// TDLib requests through the client.
     pub fn proxy_ui(&mut self, ui: &mut egui::Ui) {
-        let cmds = proxy::show(ui, &mut self.proxy, &mut self.proxy_state);
+        let streamer = self.privacy().streamer_mode;
+        let cmds = proxy::show(ui, &mut self.proxy, &mut self.proxy_state, streamer);
         for command in cmds {
             self.dispatch_proxy_command(command);
         }
@@ -3298,10 +3379,12 @@ impl TelegramSession {
     /// Render the active-sessions panel for the active account and send any returned
     /// TDLib requests through the client.
     pub fn active_sessions_ui(&mut self, ui: &mut egui::Ui) {
+        let streamer = self.privacy().streamer_mode;
         let cmds = active_sessions::show(
             ui,
             &mut self.active_sessions,
             &mut self.active_sessions_state,
+            streamer,
         );
         for command in cmds {
             self.dispatch_active_sessions_command(command);
@@ -9475,7 +9558,7 @@ impl TelegramSession {
             if resp.clicked() {
                 self.sfw_revealed_media.insert(key);
             }
-            resp.on_hover_text(friendly_content(m));
+            resp.on_hover_text(self.masked_content(m));
             return None;
         }
         let rref = m.media.as_ref().and_then(|media| media.auto_raster());
@@ -9487,15 +9570,20 @@ impl TelegramSession {
         if !painted {
             ui.painter()
                 .rect_filled(rect, 6.0, ui.visuals().extreme_bg_color);
+            let fallback_label = if self.privacy().streamer_mode {
+                crate::telegram::streamer::mask_phones_in_text(&m.text)
+            } else {
+                m.text.clone()
+            };
             ui.painter().text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                friendly_label(&m.text),
+                friendly_label(&fallback_label),
                 egui::FontId::proportional(11.0),
                 ui.visuals().text_color(),
             );
         }
-        resp.on_hover_text(friendly_content(m))
+        resp.on_hover_text(self.masked_content(m))
             .clicked()
             .then_some((m.chat_id, m.id, m.topic_id))
     }
@@ -9562,7 +9650,7 @@ impl TelegramSession {
         m: &Message,
     ) -> Option<SharedMediaAction> {
         self.ensure_media_download(m);
-        let label = friendly_snippet(m);
+        let label = self.masked_snippet(m);
         let url = first_link_url(m);
         let mut out = None;
         ui.horizontal(|ui| {
@@ -12913,13 +13001,8 @@ impl TelegramSession {
                     .state
                     .chats
                     .get(&src)
-                    .map(|c| c.title.as_str())
-                    .unwrap_or("selected chat");
-                let title = if self.privacy().sfw_mode {
-                    super::sfw::sfw_title(title)
-                } else {
-                    title.to_owned()
-                };
+                    .map(|c| self.chat_display_title(c))
+                    .unwrap_or_else(|| "selected chat".to_string());
                 ui.weak(format!("From {title}"));
             }
             ui.add_space(6.0);
@@ -12936,11 +13019,7 @@ impl TelegramSession {
                         .show(ui, |ui| {
                             for c in &candidates {
                                 let selected = dest == Some(c.id);
-                                let display = if self.privacy().sfw_mode {
-                                    super::sfw::sfw_title(&c.title)
-                                } else {
-                                    c.title.clone()
-                                };
+                                let display = self.chat_display_title(c);
                                 if ui.selectable_label(selected, &display).clicked() {
                                     dest = Some(c.id);
                                 }
@@ -13265,7 +13344,8 @@ impl TelegramSession {
     /// commands (phone/code/password/email/registration/log-out requests) are sent
     /// verbatim through the client.
     pub fn auth_ui(&mut self, ui: &mut egui::Ui) {
-        let commands = auth_flow::show(ui, &mut self.auth_flow, &mut self.auth_ui_state);
+        let streamer = self.privacy().streamer_mode;
+        let commands = auth_flow::show(ui, &mut self.auth_flow, &mut self.auth_ui_state, streamer);
         for command in commands {
             self.dispatch_auth_command(command);
         }
@@ -13609,7 +13689,17 @@ impl TelegramSession {
             self.current_list_chats()
         };
         if !query.is_empty() {
-            chats.retain(|c| c.title.to_lowercase().contains(&query));
+            // Keep matching the real title, and additionally match a private-chat peer
+            // alias so a local display alias is searchable. The stored model is never
+            // transformed (display-time alias only).
+            chats.retain(|c| {
+                let real_match = c.title.to_lowercase().contains(&query);
+                let alias_match = c.user_id.is_some_and(|uid| {
+                    self.alias_for(uid)
+                        .is_some_and(|a| a.to_lowercase().contains(&query))
+                });
+                real_match || alias_match
+            });
         }
         if chats.is_empty() {
             ui.weak("No chats yet.");
@@ -13683,7 +13773,17 @@ impl TelegramSession {
                 self.client.send(req);
             }
         }
-        let results = self.global_search.results().to_vec();
+        let mut results = self.global_search.results().to_vec();
+        // In streamer mode locally hidden chats are excluded from the search results too
+        // (they are already suppressed from every list). Display-time only.
+        if self.privacy().streamer_mode && self.local_chats.hidden_len() > 0 {
+            results.retain(|m| {
+                m.get("chat_id")
+                    .and_then(serde_json::Value::as_i64)
+                    .map(|cid| !self.local_chats.is_hidden(cid))
+                    .unwrap_or(true)
+            });
+        }
         let groups = group_by_chat(&results);
         let mut jump: Option<(i64, i64, Option<i32>)> = None;
         egui::ScrollArea::vertical()
@@ -13695,25 +13795,20 @@ impl TelegramSession {
                     ui.weak("No messages found.");
                 }
                 for (chat_id, msgs) in &groups {
+                    // The header is alias-resolved (and SFW-shortened) at display time;
+                    // the result text below still matches the real title, and searching
+                    // still uses the stored model (never transformed).
                     let title = self
                         .state
                         .chats
                         .get(chat_id)
-                        .map(|c| c.title.clone())
+                        .map(|c| self.chat_display_title(c))
                         .unwrap_or_else(|| "Chat".to_string());
-                    // SFW search result group headers are redacted to initials too; the
-                    // result text below still matches the real title, and searching still
-                    // uses the stored model (never transformed).
-                    let title = if self.privacy().sfw_mode {
-                        super::sfw::sfw_title(&title)
-                    } else {
-                        title
-                    };
                     ui.label(egui::RichText::new(title).strong());
                     for m in msgs {
                         if let Some(m) = crate::telegram::parse::message_from(m) {
                             ui.push_id((m.chat_id, m.id), |ui| {
-                                let text = friendly_snippet(&m);
+                                let text = self.masked_snippet(&m);
                                 if ui.selectable_label(false, text).clicked() {
                                     jump = Some((m.chat_id, m.id, m.topic_id));
                                 }
@@ -13796,11 +13891,7 @@ impl TelegramSession {
         } else {
             8.0
         };
-        let title_display = if self.privacy().sfw_mode {
-            super::sfw::sfw_title(&chat.title)
-        } else {
-            chat.title.clone()
-        };
+        let title_display = self.chat_display_title(chat);
         let title_rect = egui::Rect::from_min_max(
             egui::pos2(text_left, rect.top() + pad),
             egui::pos2(rect.right() - pin_indent, rect.center().y - 1.0),
@@ -14023,7 +14114,7 @@ impl TelegramSession {
         if chat.user_id == Some(TG_SERVICE_USER) {
             return "Notification".to_string();
         }
-        match &chat.last_message {
+        let preview = match &chat.last_message {
             Some(last) => {
                 if last.starts_with("message") {
                     friendly_label(last)
@@ -14032,6 +14123,33 @@ impl TelegramSession {
                 }
             }
             None => "No messages yet".to_string(),
+        };
+        // Streamer mode masks phone numbers in the preview line too.
+        if self.privacy().streamer_mode {
+            crate::telegram::streamer::mask_phones_in_text(&preview)
+        } else {
+            preview
+        }
+    }
+    /// A search/result snippet for `m`, with phone numbers masked when streamer mode is
+    /// on. Display-time only; the stored message is untouched.
+    fn masked_snippet(&self, m: &Message) -> String {
+        let snippet = friendly_snippet(m);
+        if self.privacy().streamer_mode {
+            crate::telegram::streamer::mask_phones_in_text(&snippet)
+        } else {
+            snippet
+        }
+    }
+    /// The full friendly content of `m`, with phone numbers masked when streamer mode
+    /// is on (used for hover/tooltip and fallback-label surfaces that show a message's
+    /// text). Display-time only; the stored message is untouched.
+    fn masked_content(&self, m: &Message) -> String {
+        let content = friendly_content(m);
+        if self.privacy().streamer_mode {
+            crate::telegram::streamer::mask_phones_in_text(&content)
+        } else {
+            content
         }
     }
     /// Whether a chat is a (non-channel) group, where incoming sender names are shown.
@@ -14894,10 +15012,12 @@ impl TelegramSession {
             } else {
                 "private chat"
             };
+            let user_id = self.state.chats.get(&chat_id).and_then(|c| c.user_id);
+            let resolved = self.display_name_for(title, user_id).to_string();
             let display_title = if self.privacy().sfw_mode {
-                super::sfw::sfw_title(title)
+                super::sfw::sfw_title(&resolved)
             } else {
-                title.to_owned()
+                resolved
             };
             ui.vertical(|ui| {
                 ui.label(
@@ -15273,48 +15393,105 @@ impl TelegramSession {
     }
     fn contact_profile_ui(&mut self, ctx: &egui::Context, chat: i64, title: &str) {
         let user = self.profile_user(chat);
+        let resolved = self.display_name_for(title, user).to_string();
         let display_title = if self.privacy().sfw_mode {
-            super::sfw::sfw_title(title)
+            super::sfw::sfw_title(&resolved)
         } else {
-            title.to_owned()
+            resolved
         };
-        let Some(profile) = &mut self.contact_profile else {
-            return;
+        // Clone the profile display data into owned locals so the window closure does
+        // not hold a mutable borrow of `self.contact_profile` across the `&mut self`
+        // uses required by the alias editor below.
+        let (usernames, bio, common_groups, unavailable, loading) = {
+            let Some(profile) = &mut self.contact_profile else {
+                return;
+            };
+            if profile.chat != chat || user != Some(profile.user) {
+                self.contact_profile = None;
+                return;
+            }
+            profile.expire(Instant::now());
+            (
+                profile.usernames.clone(),
+                profile.bio.clone(),
+                profile.common_groups,
+                profile.unavailable,
+                profile.loading(),
+            )
         };
-        if profile.chat != chat || user != Some(profile.user) {
-            self.contact_profile = None;
-            return;
+        // In streamer mode mask any phone number in the profile bio (profile text goes
+        // through the same display transform as message text). Display-time only.
+        let bio = bio.map(|b| {
+            if self.privacy().streamer_mode {
+                crate::telegram::streamer::mask_phones_in_text(&b)
+            } else {
+                b
+            }
+        });
+        // Seed the local-alias edit buffer only when the profiled contact changes, so
+        // typing never resets it (the buffer lives on the session, not the profile).
+        if user.is_some() && self.contact_alias_edit_user != user {
+            self.contact_alias_edit = user
+                .and_then(|uid| self.alias_for(uid))
+                .unwrap_or("")
+                .to_string();
+            self.contact_alias_edit_user = user;
         }
-        profile.expire(Instant::now());
         let mut open = true;
         let mut retry = false;
+        let mut alias_save = false;
+        let mut alias_clear = false;
         egui::Window::new("Contact profile")
             .id(egui::Id::new("contact_profile"))
             .open(&mut open)
             .default_width(280.0)
             .show(ctx, |ui| {
                 ui.heading(display_title);
-                for name in &profile.usernames {
+                for name in &usernames {
                     ui.label(format!("@{name}"));
                 }
-                if let Some(bio) = &profile.bio {
+                if let Some(bio) = &bio {
                     ui.label(bio);
                 }
-                if let Some(count) = profile.common_groups {
+                if let Some(count) = common_groups {
                     ui.label(format!("Groups in common: {count}"));
                 }
-                if profile.loading() {
+                if loading {
                     ui.weak("Loading profile…");
-                } else if profile.unavailable {
+                } else if unavailable {
                     ui.weak("Some profile details are unavailable.");
                     retry = ui.button("Retry").clicked();
-                } else if profile.bio.is_none()
-                    && profile.usernames.is_empty()
-                    && profile.common_groups.is_none()
-                {
+                } else if bio.is_none() && usernames.is_empty() && common_groups.is_none() {
                     ui.weak("No additional profile details.");
                 }
+                if user.is_some() {
+                    ui.separator();
+                    ui.label(egui::RichText::new("Local alias").strong());
+                    ui.weak("Only visible on this device.");
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.contact_alias_edit)
+                                .hint_text("alias"),
+                        );
+                        if ui.button("Save").clicked() {
+                            alias_save = true;
+                        }
+                        if ui.button("Clear").clicked() {
+                            alias_clear = true;
+                        }
+                    });
+                }
             });
+        if let Some(uid) = user {
+            if alias_save {
+                let value = self.contact_alias_edit.trim().to_string();
+                self.push_alias_edit(uid, Some(value));
+            }
+            if alias_clear {
+                self.contact_alias_edit.clear();
+                self.push_alias_edit(uid, None);
+            }
+        }
         if !open {
             self.contact_profile = None;
         } else if retry && let Some(user) = user {
@@ -16230,13 +16407,7 @@ impl TelegramSession {
             return None;
         }
         if let Some(uid) = m.sender {
-            let name = self
-                .state
-                .users
-                .get(&uid)
-                .map(|u| u.name.clone())
-                .unwrap_or_else(|| "User".to_string());
-            return Some(name);
+            return Some(self.user_display_name(uid));
         }
         if let Some(cid) = m.sender_chat {
             // A `messageSenderChat` is a group/channel posting into this chat. Its
@@ -16355,10 +16526,32 @@ impl TelegramSession {
                     Some(PreviewStatus::Ready { .. })
                 );
                 let text = friendly_content(m);
+                // In streamer mode phone numbers in message text are masked at display
+                // time. The mask preserves the character count (and UTF-16 length), so
+                // `m.entities` offsets stay valid for the rich-text path. The inline
+                // custom-emoji path, however, reads *byte* offsets into `text` and the
+                // masked replacement is byte-wider (a bullet is 2 UTF-8 bytes vs 1 for a
+                // digit), so that offset-based path can only use the original string. To
+                // close the leak we bypass the custom-emoji path whenever streamer mode
+                // actually masked a phone in a custom-emoji message, letting the emoji fall
+                // back to their literal characters for that one message.
+                let masked_text = self
+                    .privacy()
+                    .streamer_mode
+                    .then(|| crate::telegram::streamer::mask_phones_in_text(&text));
+                let display_text: &str = masked_text.as_deref().unwrap_or(&text);
+                // `Some(_)` only while streamer mode is on; `!= text` only when a phone was
+                // actually masked (not merely reallocated). Combined with non-empty custom
+                // emoji this forces the plain wrapped label below.
+                let masked_phone_with_emoji = self.privacy().streamer_mode
+                    && !m.custom_emoji.is_empty()
+                    && masked_text
+                        .as_deref()
+                        .is_some_and(|masked| masked != text.as_str());
                 if m.content_kind == ContentKind::NonText {
                     if !raster_ready && !sticker_ready {
                         ui.label(
-                            egui::RichText::new(text)
+                            egui::RichText::new(display_text)
                                 .color(palette.text)
                                 .size(15.0)
                                 .strong(),
@@ -16371,13 +16564,19 @@ impl TelegramSession {
                     // interactive. A spoiler always beats the inline custom-emoji overlay (the
                     // glyphs fall back to their literal text) so a hidden spoiler is never
                     // displayed as plain text.
-                    self.render_rich_text(ui, m, &text, max_w, palette);
-                } else if m.custom_emoji.is_empty() {
-                    // No inline custom emoji: the plain wrapped label path is kept exactly
-                    // as-is (byte-exact text, no glyph overlay).
+                    self.render_rich_text(ui, m, display_text, max_w, palette);
+                } else if m.custom_emoji.is_empty() || masked_phone_with_emoji {
+                    // No inline custom emoji, OR streamer masked a phone in a custom-emoji
+                    // message: the plain wrapped label path is used (the custom-emoji glyphs
+                    // render as their literal characters; the byte-offset overlay would not
+                    // line up with the masked text).
                     ui.add(
-                        egui::Label::new(egui::RichText::new(text).color(palette.text).size(15.0))
-                            .wrap(),
+                        egui::Label::new(
+                            egui::RichText::new(display_text)
+                                .color(palette.text)
+                                .size(15.0),
+                        )
+                        .wrap(),
                     );
                 } else {
                     // Inline custom-emoji spans: a single galley for the full text (so
@@ -16783,6 +16982,7 @@ impl TelegramSession {
         max_w: f32,
         palette: Palette,
     ) {
+        let streamer = self.privacy().streamer_mode;
         let ft = rich_text::FormattedText {
             text: text.to_string(),
             entities: m.entities.clone(),
@@ -16818,12 +17018,15 @@ impl TelegramSession {
             if let Some(span) = rich_text::link_at(&spans, byte) {
                 if span.is_spoiler() {
                     toggle_spoiler = Some(span.spoiler_index);
-                } else if let Some(url) = rich_link_url(&span.target) {
+                } else if !(streamer && matches!(span.target, rich_text::LinkTarget::Phone))
+                    && let Some(url) = rich_link_url(&span.target)
+                {
                     open_url = Some(url);
                 }
             }
         } else if resp.hovered() {
-            // Cursor feedback over any link span.
+            // Cursor feedback over any link span. Phone spans are deliberately not
+            // interactive in streamer mode, so they never show a pointing hand.
             let cursor = ui
                 .ctx()
                 .pointer_latest_pos()
@@ -16839,6 +17042,7 @@ impl TelegramSession {
                 });
             if let Some(span) = cursor
                 && span.is_link()
+                && !(streamer && matches!(span.target, rich_text::LinkTarget::Phone))
             {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
@@ -17599,25 +17803,31 @@ impl TelegramSession {
                     .get(&uid)
                     .map(|u| u.name.clone())
                     .unwrap_or_else(|| "User".to_string());
+                // The letters come from the *displayed* name (the local alias, if any),
+                // while the tile color is seeded from the real name so a user's avatar
+                // stays a stable, recognizable color regardless of an alias.
+                let displayed = self.display_name_for(&name, Some(uid));
                 let letters = if sfw {
-                    super::sfw::sfw_avatar_letters(&name)
+                    super::sfw::sfw_avatar_letters(displayed)
                 } else {
-                    initials(&name)
+                    initials(displayed)
                 };
                 (letters, avatar_color(&name))
             }
             AvatarTarget::Chat(cid) => {
-                // Resolved only from already-known chats; never a user lookup.
-                let title = self
-                    .state
-                    .chats
-                    .get(&cid)
+                // Resolved only from already-known chats; never a user lookup. For a
+                // private chat the avatar falls under the same display-time alias as the
+                // row title: initials come from the *displayed* name (the local alias, if
+                // any) while the tile color stays seeded from the real title.
+                let chat = self.state.chats.get(&cid);
+                let title = chat
                     .map(|c| c.title.clone())
                     .unwrap_or_else(|| "Chat".to_string());
+                let displayed = self.display_name_for(&title, chat.and_then(|c| c.user_id));
                 let letters = if sfw {
-                    super::sfw::sfw_avatar_letters(&title)
+                    super::sfw::sfw_avatar_letters(displayed)
                 } else {
-                    initials(&title)
+                    initials(displayed)
                 };
                 (letters, avatar_color(&title))
             }
@@ -30730,6 +30940,222 @@ mod tests {
         // A separate account's session is fully isolated: none of the above chats leak.
         let other = TelegramSession::new(Box::new(FakeClient::new()), &dummy_config());
         assert_eq!(other.total_unread(), 0);
+    }
+    // ------------------------------------------------------------ streamer / aliases
+    /// Run one headless egui frame that draws `draw(session, ui)` and return every text
+    /// string the frame emitted (from the tessellated text shapes). Used to assert on
+    /// *display-time* transforms (aliases, streamer masking) without parsing widget
+    /// internals; the underlying model is never touched by this helper.
+    fn render_collected_text<F>(session: &mut TelegramSession, mut draw: F) -> String
+    where
+        F: FnMut(&mut TelegramSession, &mut egui::Ui),
+    {
+        let ctx = egui::Context::default();
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 800.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    draw(session, ui);
+                });
+            },
+        );
+        let mut out = String::new();
+        for clipped in &output.shapes {
+            if let egui::epaint::Shape::Text(ts) = &clipped.shape
+                && !ts.galley.job.text.is_empty()
+            {
+                out.push_str(&ts.galley.job.text);
+                out.push('\n');
+            }
+        }
+        out
+    }
+    /// A local display alias replaces the real name everywhere the client shows it: the
+    /// private-chat title is resolved through the alias, and a group incoming message
+    /// sender name is resolved the same way. The alias applies inside the slot it was
+    /// set for (the host uses the account slot string as the alias key prefix); no other
+    /// slot sees it.
+    #[test]
+    fn local_alias_replaces_private_chat_title_and_group_sender_name() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        establish_identity(&mut session, &handle);
+        setup_regular_private(&mut session, &handle); // chat 5 (user 5 "Alex"), opened
+        // Set the account slot so alias resolution is keyed identically to the host.
+        let slot = "slot1";
+        session.set_appearance(
+            std::sync::Arc::new(crate::ui::appearance::AppearancePrefs::default()),
+            slot,
+        );
+        let mut prefs = crate::telegram::privacy_prefs::PrivacyPrefs::default();
+        prefs.set_alias(slot, 5, Some("Bobby"));
+        session.set_privacy(std::sync::Arc::new(prefs));
+        // Private-chat title is the alias (display-time only; the stored title is "Alex").
+        let chat = session.state.chats.get(&5).cloned().unwrap();
+        assert_eq!(session.chat_display_title(&chat), "Bobby");
+        assert_eq!(
+            chat.title, "Alex",
+            "the stored model must stay untransformed"
+        );
+        // Group incoming sender name also resolves through the alias.
+        session.apply(TgEvent::Chat(ChatUpdate::Full(ChatInfo {
+            id: 30,
+            title: "Group".to_string(),
+            unread_count: 0,
+            last_message: None,
+            order: Some(200),
+            kind: ChatKind::BasicGroup,
+            user_id: None,
+            avatar: None,
+            permissions: ChatPermissions::default(),
+            message_auto_delete_time: None,
+            notification_settings: None,
+            positions: Vec::new(),
+        })));
+        let mut incoming = text_message(40, 30, false, "hi");
+        incoming.sender = Some(5);
+        assert_eq!(
+            session.sender_name(&incoming).as_deref(),
+            Some("Bobby"),
+            "a known group sender must be shown by its local alias"
+        );
+    }
+    /// In streamer mode, enabling it closes an open Hidden surface, locally hidden chats
+    /// disappear from the rendered chat list, and a phone number in a message renders
+    /// masked while the unmasked number never appears on screen.
+    #[test]
+    fn streamer_mode_hides_hidden_chat_and_masks_phone_message() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        establish_identity(&mut session, &handle);
+        // Two main-list private chats; chat 6 will be hidden locally. Chat 5 is opened
+        // and carries a phone-bearing message.
+        session.apply(private_chat_position(5, 5, 100));
+        session.apply(regular_user(5));
+        session.apply(private_chat_position(6, 6, 200));
+        session.apply(regular_user(6));
+        session.open_chat(5);
+        session.apply(TgEvent::NewMessage(text_message(
+            12,
+            5,
+            false,
+            "call +44 20 7946 0958 now",
+        )));
+        let mut local = crate::telegram::local_chats::LocalChats::default();
+        local.hide(6);
+        session.set_local_chats(local);
+        // Pretend the Hidden surface was open; enabling streamer must close it.
+        session.show_hidden_chats = true;
+        let prefs = crate::telegram::privacy_prefs::PrivacyPrefs {
+            streamer_mode: true,
+            ..Default::default()
+        };
+        session.set_privacy(std::sync::Arc::new(prefs));
+        assert!(
+            !session.show_hidden_chats,
+            "streamer mode must close the Hidden surface"
+        );
+        // The chat list excludes the locally hidden chat while the open chat remains.
+        let list_text = render_collected_text(&mut session, |s, ui| s.chat_list_ui(ui));
+        assert!(
+            list_text.contains("Chat 5"),
+            "chat list must keep chat 5: {list_text}"
+        );
+        assert!(
+            !list_text.contains("Chat 6"),
+            "streamer must hide the locally hidden chat from the list: {list_text}"
+        );
+        // The phone message is masked on screen; the raw number never appears.
+        let view_text = render_collected_text(&mut session, |s, ui| s.chat_view_ui(ui));
+        assert!(
+            view_text.contains("call +•• •• •••• ••58 now"),
+            "a message phone must be masked in streamer mode: {view_text}"
+        );
+        assert!(
+            !view_text.contains("+44 20 7946 0958"),
+            "the unmasked phone must not render: {view_text}"
+        );
+    }
+    /// Streamer mode masks a phone inside a message that also carries inline custom
+    /// emoji. The inline custom-emoji renderer slices the text by *byte* offsets, and the
+    /// masked phone is byte-wider (a bullet is 3 UTF-8 bytes vs 1 for a digit), so that
+    /// path cannot use the masked string without corrupting the glyph overlay offsets.
+    /// We therefore bypass the custom-emoji path whenever streamer mode actually masked a
+    /// phone in such a message, letting the emoji render as their literal characters for
+    /// that one message instead. The raw number must never render; the masked form must.
+    #[test]
+    fn streamer_masks_phone_in_custom_emoji_message() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        establish_identity(&mut session, &handle);
+        session.apply(private_chat_position(5, 5, 100));
+        session.apply(regular_user(5));
+        session.open_chat(5);
+        // A custom-emoji message whose literal text also carries a phone number. The
+        // emoji span covers the 4-byte rocket glyph; a phone run sits after it.
+        let mut msg = text_message(12, 5, false, "🚀 +44 20 7946 0958");
+        msg.custom_emoji = vec![EmojiSpan {
+            start: 0,
+            end: 4,
+            custom_emoji_id: 7,
+        }];
+        session.apply(TgEvent::NewMessage(msg));
+        let prefs = crate::telegram::privacy_prefs::PrivacyPrefs {
+            streamer_mode: true,
+            ..Default::default()
+        };
+        session.set_privacy(std::sync::Arc::new(prefs));
+        let view_text = render_collected_text(&mut session, |s, ui| s.chat_view_ui(ui));
+        assert!(
+            view_text.contains("+•• •• •••• ••58"),
+            "the phone in a custom-emoji message must be masked in streamer mode: {view_text}"
+        );
+        assert!(
+            !view_text.contains("+44 20 7946 0958"),
+            "the raw phone must not render in a custom-emoji message: {view_text}"
+        );
+    }
+    /// Alias edits staged by the contact-profile window are drained by the host and
+    /// applied to the shared privacy prefs (the same path the real `set_alias` uses);
+    /// after draining, the outbox is empty.
+    #[test]
+    fn alias_edit_outbox_drains_and_applies_to_prefs() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        establish_identity(&mut session, &handle);
+        session.push_alias_edit(5, Some("Bobby".to_string()));
+        session.push_alias_edit(6, None);
+        let edits = session.take_alias_edits();
+        assert_eq!(
+            edits,
+            vec![(5, Some("Bobby".to_string())), (6, None)],
+            "the outbox must yield edits in staging order"
+        );
+        assert!(
+            session.take_alias_edits().is_empty(),
+            "the outbox must drain to empty"
+        );
+        // The host applies each edit via `set_alias` (dropping `Some("")`/None as a clear).
+        let slot = "slot1";
+        let mut prefs = crate::telegram::privacy_prefs::PrivacyPrefs::default();
+        for (uid, alias) in edits {
+            prefs.set_alias(slot, uid, alias.as_deref());
+        }
+        assert_eq!(prefs.alias_for(slot, 5), Some("Bobby"));
+        assert_eq!(prefs.alias_for(slot, 6), None);
     }
 }
 /// Non-content sidebar affordance that lets the user pick a gated recognized

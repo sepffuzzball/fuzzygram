@@ -244,6 +244,32 @@ impl PrivacyPrefs {
             .get(&Self::alias_key(slot, user_id))
             .map(String::as_str)
     }
+    /// Set (or, with `None`/empty, remove) the local alias for a (slot, user) pair.
+    ///
+    /// The value is sanitized exactly the way [`Self::from_json`] sanitizes a loaded
+    /// document: trim, truncate to [`MAX_ALIAS_VALUE_CHARS`] characters, then trim
+    /// again (so a single pass is idempotent). An empty (after trimming) value or
+    /// `None` removes the alias. A brand-new key is only inserted while the alias
+    /// map has fewer than [`MAX_ALIASES`] entries; at the cap a new key is refused
+    /// (any pre-existing alias for the same key is still updated).
+    pub fn set_alias(&mut self, slot: &str, user_id: i64, alias: Option<&str>) {
+        let key = Self::alias_key(slot, user_id);
+        let Some(raw) = alias else {
+            self.aliases.remove(&key);
+            return;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            self.aliases.remove(&key);
+            return;
+        }
+        let value = truncate_chars(trimmed, MAX_ALIAS_VALUE_CHARS).trim();
+        if value.is_empty() {
+            self.aliases.remove(&key);
+        } else if self.aliases.contains_key(&key) || self.aliases.len() < MAX_ALIASES {
+            self.aliases.insert(key, value.to_string());
+        }
+    }
     /// The next rule id that does not collide with any existing filter or keyword
     /// alert, for callers that add a new rule. Uses `max + 1` when that does not
     /// overflow; otherwise returns the smallest unused id starting from 1. Never
@@ -732,6 +758,56 @@ mod tests {
         assert_eq!(prefs.alias_for("0", 42), Some("Alice"));
         assert_eq!(prefs.alias_for("1", 42), None);
         assert_eq!(prefs.alias_for("0", 7), None);
+    }
+
+    #[test]
+    fn set_alias_sets_sanitized_value() {
+        let mut prefs = PrivacyPrefs::default();
+        prefs.set_alias("0", 42, Some("  Alice  "));
+        assert_eq!(prefs.alias_for("0", 42), Some("Alice"));
+        // The stored value is truncated to the alias char cap, exactly like load.
+        prefs.set_alias("0", 43, Some(&"x".repeat(MAX_ALIAS_VALUE_CHARS + 10)));
+        assert_eq!(
+            prefs.alias_for("0", 43).map(str::chars).map(|c| c.count()),
+            Some(MAX_ALIAS_VALUE_CHARS)
+        );
+    }
+
+    #[test]
+    fn set_alias_none_or_empty_removes() {
+        let mut prefs = PrivacyPrefs::default();
+        prefs.set_alias("0", 42, Some("Alice"));
+        assert_eq!(prefs.alias_for("0", 42), Some("Alice"));
+        prefs.set_alias("0", 42, None);
+        assert_eq!(prefs.alias_for("0", 42), None);
+        prefs.set_alias("0", 43, Some("Bob"));
+        prefs.set_alias("0", 43, Some("  "));
+        assert_eq!(prefs.alias_for("0", 43), None);
+    }
+
+    #[test]
+    fn set_alias_refuses_new_key_at_cap_but_updates_existing() {
+        let mut prefs = PrivacyPrefs::default();
+        let mut i = 0;
+        while prefs.aliases.len() < MAX_ALIASES {
+            assert!(
+                prefs
+                    .aliases
+                    .insert(PrivacyPrefs::alias_key("0", i), "x".to_string())
+                    .is_none()
+            );
+            i += 1;
+        }
+        assert_eq!(prefs.aliases.len(), MAX_ALIASES);
+        // A brand-new key is refused at the cap.
+        prefs.set_alias("0", i, Some("new"));
+        assert_eq!(prefs.alias_for("0", i), None);
+        // An existing key is still updated at the cap.
+        prefs.set_alias("0", 5, Some("updated"));
+        assert_eq!(prefs.alias_for("0", 5), Some("updated"));
+        // And a removal still works at the cap.
+        prefs.set_alias("0", 6, None);
+        assert_eq!(prefs.alias_for("0", 6), None);
     }
 
     #[test]
