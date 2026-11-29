@@ -118,6 +118,8 @@ pub mod invite_link_admin;
 pub mod invite_link_admin_ui;
 /// Chat join requests: list, approve and decline one or all.
 pub mod join_requests;
+/// Conservative cleanup of tracking query parameters from http(s) links.
+pub mod link_cleanup;
 pub mod link_media;
 /// Local-only chat pins and hidden chats per account.
 pub mod local_chats;

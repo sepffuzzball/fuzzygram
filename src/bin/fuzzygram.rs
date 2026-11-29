@@ -3622,8 +3622,7 @@ impl TelegramApp {
         }
         if self.settings_nav.entry_visible("privacy_link_cleanup") {
             ui.label(egui::RichText::new("Link cleanup").strong());
-            ui.weak("Strips tracking query parameters from message links.");
-            ui.weak("Not active yet.");
+            ui.weak("Removes tracking parameters (utm_*, fbclid, gclid and similar) from links before opening them. You can still open the original.");
             let mut value = self.privacy.link_cleanup;
             if ui
                 .checkbox(&mut value, "Clean tracking parameters from links")

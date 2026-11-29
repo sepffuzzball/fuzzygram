@@ -43,6 +43,7 @@ use crate::telegram::installed_packs::{InstalledPack, InstalledPacksCoordinator,
 use crate::telegram::installed_packs_ui::{
     self, InstalledPacksFilter, InstalledPacksUiAction, InstalledPacksView,
 };
+use crate::telegram::link_cleanup;
 use crate::telegram::local_chats::LocalChats;
 use crate::telegram::lru_map::LruMap;
 use crate::telegram::media::MediaKind;
@@ -1380,6 +1381,18 @@ impl EmojiMedia {
 /// Build a `cancelDownloadFile` request for a timed-out emoji media download. `only_if_pending`
 /// makes the cancel a no-op if the transfer has already completed on TDLib's side, so an
 /// abandoned-but-finished download is never torn down.
+/// A link the user clicked, awaiting the Open-link confirm decision.
+///
+/// The URL may be cleaned of tracking query parameters before it is shown/opened when the
+/// `link_cleanup` privacy preference is on. `display_text` is the visible link text, set only
+/// for rich-text URL entities where the shown text can differ from the target (a text URL
+/// that names a different host than it opens); everything else passes `None`.
+#[derive(Debug, Clone)]
+struct PendingLink {
+    url: String,
+    display_text: Option<String>,
+}
+
 /// Whether `url` is acceptable for the link-confirm dialog. Only `http` / `https` / `tg` links are
 /// opened (scheme matched case-insensitively); anything with surrounding whitespace or an internal
 /// control/whitespace character is rejected (fail closed) rather than handed to the browser.
@@ -2344,10 +2357,11 @@ pub struct TelegramSession {
     /// text keyboards + per-message inline buttons). Auth/epoch and selected-chat
     /// isolated; only wired for the currently selected known private bot.
     bot_keyboard: BotKeyboard,
-    /// A strict-HTTPS URL the bot-keyboard lane decided to open (via explicit user
-    /// tap on a URL button, or a `callbackQueryAnswer.url`). Consumed by the UI
-    /// frame that owns an egui `Context`; never opened eagerly.
-    pending_open_url: Option<String>,
+    /// A link the bot-keyboard / link lanes decided to open (via explicit user tap on a
+    /// URL button, a `callbackQueryAnswer.url`, or a message-link click). Holds the URL plus
+    /// the visible link text (for text-URL entities), and is consumed by the UI frame that
+    /// owns an egui `Context`; never opened eagerly.
+    pending_open_url: Option<PendingLink>,
     /// The Open / "Not now" button rects of the link-confirm dialog, captured each frame for
     /// tests (mirrors the moderation selection bar's `bar_rects`).
     link_confirm_rects: Vec<egui::Rect>,
@@ -6139,7 +6153,12 @@ impl TelegramSession {
                     self.note = text;
                 }
             }
-            K::OpenUrl { url } => self.pending_open_url = Some(url.as_url().to_string()),
+            K::OpenUrl { url } => {
+                self.pending_open_url = Some(PendingLink {
+                    url: url.as_url().to_string(),
+                    display_text: None,
+                })
+            }
             K::OpenWebApp { url, .. } => self.request_mini_app(url),
             K::Rejected { reason } => {
                 let msg = format!("{reason}");
@@ -6823,18 +6842,29 @@ impl TelegramSession {
     /// (only `http` / `https` / `tg` links are opened; other schemes fail closed), surfaced as a
     /// single "Open link?" modal, and consumed exactly once — Open routes through
     /// [`open_url_or_proxy`](Self::open_url_or_proxy) (so `tg://proxy` still stages a proxy import),
-    /// and "Not now" clears it. This removes the stale `pending_open_url` case (a URL that used to
+    /// "Open original" opens the untouched URL when tracking parameters were cleaned, and
+    /// "Not now" clears it. This removes the stale `pending_open_url` case (a URL that used to
     /// linger until a keyboard intent consumed it).
     fn link_confirm_ui(&mut self, ctx: &egui::Context) {
-        let Some(url) = self.pending_open_url.clone() else {
+        let Some(pending) = self.pending_open_url.clone() else {
             return;
         };
+        let PendingLink { url, display_text } = pending;
         if !confirmable_link(&url) {
             // Unhandled scheme: never open the browser, never linger.
             self.pending_open_url = None;
             return;
         }
+        let cleanup = self.privacy().link_cleanup;
+        let cleaned = if cleanup {
+            link_cleanup::clean_url(&url)
+        } else {
+            None
+        };
+        let open_url = cleaned.clone().unwrap_or_else(|| url.clone());
+        let host = link_cleanup::link_host(&url);
         let mut open = false;
+        let mut open_original = false;
         let mut decline = false;
         self.link_confirm_rects.clear();
         egui::Window::new("Open link")
@@ -6842,21 +6872,52 @@ impl TelegramSession {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                ui.label(format!("Open this link?\n\n{url}"));
+                if let Some(host) = &host {
+                    ui.label(egui::RichText::new(format!("Opens: {host}")).strong());
+                }
+                ui.label(format!("Open this link?\n\n{open_url}"));
+                if cleaned.is_some() {
+                    ui.weak("Tracking parameters removed.");
+                }
+                if let Some(display) = &display_text
+                    && link_cleanup::host_mismatch(display, &url)
+                {
+                    let shown = link_cleanup::looks_like_host(display).unwrap_or_default();
+                    let real = host.clone().unwrap_or_default();
+                    ui.colored_label(
+                        ui.visuals().error_fg_color,
+                        format!("The link text shows {shown}, but it opens {real}."),
+                    );
+                }
                 ui.horizontal(|ui| {
                     let open_btn = ui.button("Open");
                     if open_btn.clicked() {
                         open = true;
                     }
+                    let open_original_rect = if cleaned.is_some() {
+                        let open_original_btn = ui.button("Open original");
+                        if open_original_btn.clicked() {
+                            open_original = true;
+                        }
+                        Some(open_original_btn.rect)
+                    } else {
+                        None
+                    };
                     let decline_btn = ui.button("Not now");
                     if decline_btn.clicked() {
                         decline = true;
                     }
                     self.link_confirm_rects.push(open_btn.rect);
+                    if let Some(rect) = open_original_rect {
+                        self.link_confirm_rects.push(rect);
+                    }
                     self.link_confirm_rects.push(decline_btn.rect);
                 });
             });
         if open {
+            self.pending_open_url = None;
+            self.open_url_or_proxy(ctx, open_url, true);
+        } else if open_original {
             self.pending_open_url = None;
             self.open_url_or_proxy(ctx, url, true);
         } else if decline {
@@ -7648,7 +7709,10 @@ impl TelegramSession {
             }
             SponsoredIntent::OpenSponsor { url, .. }
             | SponsoredIntent::OpenTelegram { url, .. } => {
-                self.pending_open_url = Some(url);
+                self.pending_open_url = Some(PendingLink {
+                    url,
+                    display_text: None,
+                });
             }
             SponsoredIntent::UnsupportedSponsorUrl { .. } | SponsoredIntent::NoOp => {}
         }
@@ -9094,7 +9158,10 @@ impl TelegramSession {
                     self.player_note = Some(format!("This video can’t play inline ({code})."));
                 }
                 Event::OpenExternal { url } => {
-                    self.pending_open_url = Some(url);
+                    self.pending_open_url = Some(PendingLink {
+                        url,
+                        display_text: None,
+                    });
                 }
                 Event::Closed => {
                     self.youtube_player = None;
@@ -9114,7 +9181,10 @@ impl TelegramSession {
             }
             Err(super::youtube_player::OpenError::Unavailable) => {
                 // No native helper: open the video in the system browser instead.
-                self.pending_open_url = Some(video.watch_url());
+                self.pending_open_url = Some(PendingLink {
+                    url: video.watch_url(),
+                    display_text: None,
+                });
             }
             Err(super::youtube_player::OpenError::Io(e)) => {
                 self.player_note = Some(format!("YouTube player: {e}"));
@@ -9949,7 +10019,12 @@ impl TelegramSession {
                 message_id,
                 topic_id,
             } => self.open_global_search_hit(chat_id, message_id, topic_id),
-            SharedMediaAction::OpenUrl(url) => self.pending_open_url = Some(url),
+            SharedMediaAction::OpenUrl(url) => {
+                self.pending_open_url = Some(PendingLink {
+                    url,
+                    display_text: None,
+                });
+            }
         }
     }
     /// The (id, title) pairs for every chat known to the session, used only by the folder-editor
@@ -17995,7 +18070,7 @@ impl TelegramSession {
         // id so the reveal/open click is never confused with the bubble's media interact.
         let id = ui.id().with(("rich-text", m.chat_id, m.id));
         let resp = ui.interact(rect, id, egui::Sense::click());
-        let mut open_url = None;
+        let mut open_url: Option<(String, Option<String>)> = None;
         let mut toggle_spoiler = None;
         if resp.clicked()
             && let Some(pos) = resp.interact_pointer_pos()
@@ -18012,7 +18087,8 @@ impl TelegramSession {
                 } else if !(streamer && matches!(span.target, rich_text::LinkTarget::Phone))
                     && let Some(url) = rich_link_url(&span.target)
                 {
-                    open_url = Some(url);
+                    let display = text.get(span.byte_range.clone()).map(str::to_string);
+                    open_url = Some((url, display));
                 }
             }
         } else if resp.hovered() {
@@ -18045,8 +18121,8 @@ impl TelegramSession {
                 .insert(idx);
             ui.ctx().request_repaint();
         }
-        if let Some(url) = open_url {
-            self.pending_open_url = Some(url);
+        if let Some((url, display_text)) = open_url {
+            self.pending_open_url = Some(PendingLink { url, display_text });
             ui.ctx().request_repaint();
         }
     }
@@ -25074,6 +25150,38 @@ mod tests {
             _ => None,
         })
     }
+    /// Render the link-confirm dialog for two frames (the window only materializes its text on
+    /// the second frame, once its layout has settled) and return every text string the frame
+    /// emitted. Mirrors [`render_collected_text`], but for the floating `egui::Window`.
+    fn render_link_confirm_text(session: &mut TelegramSession) -> String {
+        let ctx = egui::Context::default();
+        let mut out = String::new();
+        for _ in 0..2 {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |_ui| {
+                        session.link_confirm_ui(ctx);
+                    });
+                },
+            );
+            for clipped in &output.shapes {
+                if let egui::epaint::Shape::Text(ts) = &clipped.shape
+                    && !ts.galley.job.text.is_empty()
+                {
+                    out.push_str(&ts.galley.job.text);
+                    out.push('\n');
+                }
+            }
+        }
+        out
+    }
     fn click_at(pos: egui::Pos2) -> Vec<egui::Event> {
         vec![
             egui::Event::PointerMoved(pos),
@@ -25102,7 +25210,10 @@ mod tests {
             TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
         establish_identity(&mut session, &handle);
         let ctx = egui::Context::default();
-        session.pending_open_url = Some("mailto:alex@example.com".to_string());
+        session.pending_open_url = Some(PendingLink {
+            url: "mailto:alex@example.com".to_string(),
+            display_text: None,
+        });
         let opened = run_link_confirm(&ctx, &mut session, vec![]);
         assert!(
             session.pending_open_url.is_none(),
@@ -25125,7 +25236,10 @@ mod tests {
             TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
         establish_identity(&mut session, &handle);
         let ctx = egui::Context::default();
-        session.pending_open_url = Some("https://example.com/page".to_string());
+        session.pending_open_url = Some(PendingLink {
+            url: "https://example.com/page".to_string(),
+            display_text: None,
+        });
         // Frames 1-2: let the centered window settle to a stable position; nothing opened yet.
         let _ = run_link_confirm(&ctx, &mut session, vec![]);
         let _ = run_link_confirm(&ctx, &mut session, vec![]);
@@ -25154,7 +25268,10 @@ mod tests {
             TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
         establish_identity(&mut session, &handle);
         let ctx = egui::Context::default();
-        session.pending_open_url = Some("https://example.com/page".to_string());
+        session.pending_open_url = Some(PendingLink {
+            url: "https://example.com/page".to_string(),
+            display_text: None,
+        });
         let _ = run_link_confirm(&ctx, &mut session, vec![]);
         let _ = run_link_confirm(&ctx, &mut session, vec![]);
         let decline_rect = session.link_confirm_rects[1];
@@ -25174,7 +25291,10 @@ mod tests {
         establish_identity(&mut session, &handle);
         assert!(session.proxy.ready());
         let ctx = egui::Context::default();
-        session.pending_open_url = Some("tg://proxy?server=1.2.3.4&port=443".to_string());
+        session.pending_open_url = Some(PendingLink {
+            url: "tg://proxy?server=1.2.3.4&port=443".to_string(),
+            display_text: None,
+        });
         let _ = run_link_confirm(&ctx, &mut session, vec![]);
         let _ = run_link_confirm(&ctx, &mut session, vec![]);
         let open_rect = session.link_confirm_rects[0];
@@ -25189,6 +25309,105 @@ mod tests {
         );
         assert!(opened.is_none(), "a proxy link never browses");
     }
+
+    /// With `link_cleanup` on, the confirm dialog shows the cleaned URL, marks the tracking
+    /// parameters as removed, and offers to open the original in addition to the cleaned one.
+    #[test]
+    fn link_confirm_cleans_url_when_cleanup_on() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        establish_identity(&mut session, &handle);
+        let prefs = crate::telegram::privacy_prefs::PrivacyPrefs {
+            link_cleanup: true,
+            ..Default::default()
+        };
+        session.set_privacy(std::sync::Arc::new(prefs));
+        session.pending_open_url = Some(PendingLink {
+            url: "https://a.co/page?utm_source=x".to_string(),
+            display_text: None,
+        });
+        let text = render_link_confirm_text(&mut session);
+        assert!(
+            text.contains("https://a.co/page"),
+            "the cleaned URL must be shown: {text}"
+        );
+        assert!(
+            text.contains("Tracking parameters removed."),
+            "the cleanup line must be shown: {text}"
+        );
+        assert!(
+            text.contains("Open original"),
+            "the original must be offered: {text}"
+        );
+        assert!(
+            text.contains("Opens: a.co"),
+            "the destination host must be shown: {text}"
+        );
+        assert!(
+            !text.contains("utm_source"),
+            "the tracking parameter must be gone: {text}"
+        );
+    }
+
+    /// With `link_cleanup` off, the original URL is shown and neither the cleanup line nor the
+    /// "Open original" button appears.
+    #[test]
+    fn link_confirm_keeps_original_when_cleanup_off() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        establish_identity(&mut session, &handle);
+        let prefs = crate::telegram::privacy_prefs::PrivacyPrefs {
+            link_cleanup: false,
+            ..Default::default()
+        };
+        session.set_privacy(std::sync::Arc::new(prefs));
+        session.pending_open_url = Some(PendingLink {
+            url: "https://a.co/page?utm_source=x".to_string(),
+            display_text: None,
+        });
+        let text = render_link_confirm_text(&mut session);
+        assert!(
+            text.contains("utm_source"),
+            "the original URL must be shown when cleanup is off: {text}"
+        );
+        assert!(
+            !text.contains("Tracking parameters removed."),
+            "no cleanup line when cleanup is off: {text}"
+        );
+        assert!(
+            !text.contains("Open original"),
+            "no original button when cleanup is off: {text}"
+        );
+    }
+
+    /// A text-URL link whose visible text names a different host draws a warning in the dialog.
+    #[test]
+    fn link_confirm_warns_on_host_mismatch() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        establish_identity(&mut session, &handle);
+        let prefs = crate::telegram::privacy_prefs::PrivacyPrefs {
+            link_cleanup: true,
+            ..Default::default()
+        };
+        session.set_privacy(std::sync::Arc::new(prefs));
+        session.pending_open_url = Some(PendingLink {
+            url: "https://a.co/page?utm_source=x".to_string(),
+            display_text: Some("example.com".to_string()),
+        });
+        let text = render_link_confirm_text(&mut session);
+        assert!(
+            text.contains("The link text shows example.com, but it opens a.co."),
+            "a host-mismatch must be flagged: {text}"
+        );
+    }
+
     #[test]
     fn group_composer_requires_live_membership_and_exact_text_permission() {
         let fake = FakeClient::new();
