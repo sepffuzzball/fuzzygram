@@ -1,0 +1,104 @@
+[package]
+name = "fuzzygram"
+version = "0.1.0"
+edition = "2024"
+description = "A local, per-account catalog for Telegram GIFs and stickers (metadata only)."
+
+[features]
+default = []
+# The desktop prototype is gated behind this feature so plain `cargo build` and
+# `cargo test` never pull in eframe, and the catalog library stays independent.
+# It also enables the TDLib runtime bridge (libloading) -- no native build-time
+# requirement: the tdjson shared library is loaded at runtime from a user path.
+desktop = [
+    "dep:eframe",
+    "dep:image",
+    "dep:libloading",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:tempfile",
+    "dep:url",
+    "dep:flate2",
+    "dep:kurbo",
+    "dep:peniko",
+    "dep:tiny-skia",
+    "dep:velato",
+    "dep:arboard",
+    "dep:cpal",
+    "dep:qrcode",
+    "dep:ksni",
+    "dep:ab_glyph",
+]
+
+[[bin]]
+name = "fuzzygram"
+path = "src/bin/fuzzygram.rs"
+# Only build/run the desktop binary when the `desktop` feature is enabled.
+required-features = ["desktop"]
+
+[dependencies]
+# Bundled SQLite is used so the catalog has no external system library dependency.
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }
+
+# Optional GUI backend for the desktop prototype. Explicit features only: the
+# egui/glow renderer with X11 and Wayland windowing and built-in fonts, and
+# deliberately no wgpu so the catalog library build stays independent.
+eframe = { version = "0.33.3", optional = true, default-features = false, features = ["default_fonts", "glow", "persistence", "wayland", "x11"] }
+
+# Telegram connection runtime bindings. TDLib (libtdjson) is loaded via
+# `libloading` at runtime, so the build has no native TDLib dependency.
+libloading = { version = "0.8.9", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+tempfile = { version = "3", optional = true }
+url = { version = "2", optional = true }
+
+# Bounded raster decoding for the connected/desktop slice (chat photos, avatars,
+# thumbnail JPEG/PNG/WebP). The `image` crate is already pulled in transitively at
+# 0.25.x (via eframe and arboard, both with default-features off); this direct
+# optional dependency only enables the codecs this slice needs — WebP (stickers)
+# plus JPEG and PNG for real photo/avatar rasters — on that shared build, and is
+# enabled by the `desktop` feature. Default features stay off so no other format
+# crates are pulled in.
+image = { version = "0.25", optional = true, default-features = false, features = ["webp", "jpeg", "png", "gif"] }
+
+# Telegram TGS (gzip-compressed Lottie) sticker decoding, driven on the desktop
+# build only. `velato` parses Lottie into a runtime composition; we render it to a
+# CPU RGBA bitmap via the `RenderSink` trait (no vello/GPU), so `default-features
+# = false` deliberately drops the vello backend. `kurbo`/`peniko` are pinned to the
+# exact versions velato 0.12 is built against (they are the sink's argument types),
+# and `tiny-skia` is the bounded CPU rasterizer. `flate2` gunzips the compacted
+# TGS container stream.
+velato = { version = "0.12", optional = true, default-features = false }
+tiny-skia = { version = "0.12", optional = true }
+kurbo = { version = "0.13", optional = true }
+peniko = { version = "0.6", optional = true }
+flate2 = { version = "1", optional = true }
+
+# Media and attachments: clipboard image paste (arboard is already in the tree via
+# egui-winit; this enables its image-data feature) and audio output for the
+# built-in video/audio player (cpal over ALSA on Linux).
+arboard = { version = "3.7", optional = true, default-features = false, features = ["image-data"] }
+cpal = { version = "0.18", optional = true }
+
+# Font byte validation (epaint 0.33.3 panics on unparsable TTF/OTF bytes, so we
+# pre-validate with the same ab_glyph engine it uses). Pinned to the exact version
+# already resolved in Cargo.lock (a transitive dependency of epaint) so the lock
+# is unchanged; optional and gated by the desktop feature.
+ab_glyph = { version = "0.2.32", optional = true }
+
+# Accounts and security: QR-code login renders the tg://login link as a QR matrix
+# drawn with egui; only the core encoder is needed (no image/svg renderers).
+qrcode = { version = "0.15", optional = true, default-features = false, features = ["std"] }
+
+# Linux system tray (StatusNotifierItem over D-Bus). ksni 0.3.x requires one of
+# its `tokio`/`async-io` runtime features; the default is tokio, so we opt into
+# the lighter `async-io` runtime and `blocking` (no async runtime on the main
+# thread — the tray service runs on its own background thread). Optional and
+# Linux-only, gated by the `desktop` feature.
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = { version = "0.3.8", optional = true, default-features = false, features = ["blocking", "async-io"] }
+
+[profile.test]
+# SQLite source is compiled as part of the bundled feature; opt-level=0 keeps
+# test builds fast while still exercising realistic code paths.

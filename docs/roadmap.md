@@ -1,0 +1,143 @@
+# Fuzzygram roadmap
+
+## Parity is a release goal, not a property of the transport
+
+Use [Telegram Desktop v7.4.6][desktop] as the baseline for desktop behavior and the
+[SereinGram feature matrix][serein] for enhancements. SereinGram is a C++/Qt
+fork of Telegram Desktop; a Rust implementation does not inherit either
+client's UI or feature coverage. The matrix includes work in progress as well
+as implemented features. Before claiming parity, track individual upstream
+feature IDs (or acceptance scenarios for Telegram
+Desktop), and mark each as unverified, implemented, verified, or blocked with
+a reason. Keep the upstream IDs when a feature has to be redesigned. This
+roadmap groups the work. Start the audit with the
+[desktop acceptance checklist](desktop-parity.md), the
+[SereinGram family inventory](serein-parity.md), and the
+[media acceptance checklist](media-parity.md).
+
+The app should use its own Telegram API credentials and branding, and should
+not read or import another client's live session. [Telegram's API terms][terms]
+expressly prohibit ghost mode, suppressing typing or presence, preventing
+self-destructing content from disappearing, and interfering with sponsored
+channel messages. Those behaviors cannot be shipped as-is in a compliant
+client and are deferred; they are not part of current development or milestone
+acceptance. In the audit, flag the receipt and presence suppression in
+`SG-GHOST`, the expired-media behavior in `SG-HIST-09`, and sponsored-channel
+message suppression in `SG-PRIV-05`. Evaluate standalone behaviors such as
+silent sending independently of ghost mode. Review deleted-message
+retention, protected-content handling, and
+external AI, translation and transcription integrations separately before
+implementation. Being off by default does not resolve a terms conflict.
+
+## Desktop architecture to validate
+
+- **Rust application and UI.** Keep the catalog independent of UI and
+  transport. Evaluate a desktop toolkit using an actual scrollable chat and
+  animated-picker prototype, not a static mockup. Include IME, accessibility,
+  keyboard navigation, drag-and-drop, high DPI, and Wayland in that test.
+  Use a Telegram-style chat list and timeline as the home screen. Open the
+  resizable media drawer on demand from the composer or chat toolbar; allow
+  pinning it open. Saving to a library root must also work with the drawer
+  closed. On narrow windows, offer a save action even when drag and drop is
+  impractical.
+  Use OpenChamber-style color roles rather than hard-coded widget colors.
+  Start with neutral light/dark, Monokai, Tokyo Night, and Catppuccin palettes;
+  keep UI density and message shape separate from palette choice.
+- **Telegram service boundary.** Evaluate official [TDLib][tdlib] first for
+  authentication, ordered updates, and file transfers. It is a native C++
+  dependency of a Rust application, not an all-Rust stack. Prove that it can
+  support the required flows on Windows and Arch before committing to it;
+  explicitly audit calls, group calls, stories, proxies, and desktop data
+  export rather than assuming TDLib covers them end to end. For example, TDLib
+  exposes call state and signaling, but that isn't an audio/video engine.
+  [Telegram Desktop uses a separate call engine and WebRTC integration][desktop-deps];
+  validate those dependencies, permissions, and screen capture on each target.
+  Do not implement protocol cryptography from scratch. Keep session keys out of
+  the catalog, source, and logs.
+- **Media pipeline.** Decode [static WebP, animated TGS/Lottie, and VP9 WebM
+  stickers][stickers], and Telegram animations (often MP4, not
+  literal GIF). Check alpha, loops, pause/reduced-motion behavior, visible-only
+  playback, bounded decode/cache costs, and safe handling of malformed media.
+  Verify dependencies, codecs, and licensing on each target.
+
+## Media-library contract
+
+- **Save from chat:** drag an eligible item to a matching folder, or use the
+  message's context menu to save it at the root of its media type. The root
+  shows saved items alongside the folder hierarchy; it is not a folder the
+  user has to create. Adding a membership never removes another membership or
+  changes Telegram favorites. Start with GIFs and stickers; each additional
+  media type needs its own eligibility and send checks.
+- **GIFs:** allow `Memes → Pokémon → Pikachu` and `Office → Tableflip` in the
+  same library; one saved animation can belong to both without downloading it
+  twice. GTK/Qt-style tree navigation is not a requirement; keyboard and
+  pointer users should both be able to browse and file from the picker.
+- **Stickers:** put Telegram packs and local curated packs in folders like
+  `SFW` and `Memes`. These are user-created organizational labels, not automatic
+  content classification. A folder can also hold individual stickers saved
+  directly from chat. Curated packs (for example, `SFW → Eevee`) are separate
+  and do not install or publish a duplicate Telegram pack.
+- **Hiding:** hide or restore a sticker in the source pack picker without
+  changing incoming messages, a curated pack, or the server-side pack.
+- **Sending and offline behavior:** resolve a saved entry to the original
+  Telegram media and send it as a regular animation or sticker, readable by
+  standard clients. The transport adapter must translate stable catalog keys
+  to current sendable references and gracefully handle removed or inaccessible
+  items. Don't use transient session file IDs as permanent catalog keys.
+  If TDLib is selected, evaluate its [remote file identifiers][remote-file]:
+  `unique_id` is a candidate for deduplication, not a send handle; keep
+  account-scoped send references and refresh sources separately.
+  Test reload and [expired file references][file-refs], including media saved
+  from a chat or sticker set rather than only from Telegram's favorites.
+  Cache eviction should not delete folders or memberships.
+- **Persistence and privacy:** isolate each catalog by account at the app
+  boundary. The initial SQLite catalog is local metadata only: it does not
+  manage accounts, encrypt the metadata, download media, or sync to Telegram.
+  Design explicit metadata backup and restore separately from Telegram
+  favorites, pack installation, sessions, and cached media.
+
+## Milestones and acceptance
+
+The offline organizer and connected text preview are implemented. On an
+Arch-family host, automated tests cover the session state machine and a
+credential-free round trip through the pinned TDLib library. Live account
+acceptance on Windows and Arch, and the connected media workflow, are still
+open; the preview does not establish desktop parity.
+
+1. **Local organizer:** test nested folders (including moving a subtree),
+   multi-folder memberships, curation order, hiding independent of curation,
+   and persistence across restarts. Exercise those workflows in a desktop
+   prototype using sample or manually entered references, without Telegram access.
+2. **[First connected desktop slice](connected-prototype.md) (Windows and Arch
+   Linux):** first prove fresh sign-in, session restore, a live chat list,
+   history, and text send/receive. Then save, organize, preview,
+   and resend an animation and each sticker format from the composer. Confirm
+   sends render normally in Telegram Desktop. Add folder editing, search,
+   drag-and-drop, and bulk organization before calling the library complete.
+3. **Telegram Desktop coverage:** track multi-account login, chat folders
+   and archive, messages and search, groups/channels/topics and admin tools,
+   notifications, media and downloads, stories, calls, bots and Mini Apps,
+   exports, accessibility, and desktop integration. Test against pinned
+   references with real account scenarios before claiming coverage.
+4. **SereinGram coverage:** work from the feature matrix, prioritizing
+   media and sticker controls, pack import/export, playback, download queue,
+   presentation mode, keyboard shortcuts, then chat, appearance, filtering,
+   composer, network, and other enhancements. Verify each behavior and
+   record incompatible or restricted items explicitly.
+5. **Distribution:** build and smoke-test a Windows installer and native
+   Arch package first. Then validate broader Linux packages (e.g. Flatpak,
+   `.deb`, `.rpm`) and a signed/notarized macOS app. Keep codec and native
+   dependency tests in platform CI.
+
+If upstream code is ported, review SereinGram's GPLv3-or-later terms,
+applicable exceptions, and third-party notices before distributing it. Using
+upstream as a behavior reference does not require copying its code or branding.
+
+[desktop]: https://github.com/telegramdesktop/tdesktop/releases/tag/v7.4.6
+[desktop-deps]: https://github.com/telegramdesktop/tdesktop/blob/v7.4.6/.gitmodules
+[serein]: https://github.com/eltavine/SereinGram/blob/f4c2cfe2af865c08f8f4e6e82d282ca0b65a3c12/docs/serein/features.md
+[terms]: https://core.telegram.org/api/terms
+[tdlib]: https://core.telegram.org/tdlib
+[stickers]: https://core.telegram.org/stickers
+[file-refs]: https://core.telegram.org/api/file-references
+[remote-file]: https://core.telegram.org/tdlib/docs/classtd_1_1td__api_1_1remote_file.html

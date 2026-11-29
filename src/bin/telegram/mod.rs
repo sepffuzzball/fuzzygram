@@ -1,0 +1,223 @@
+//! TDLib runtime bridge for the fuzzygram connected slice.
+//!
+//! The official TDLib JSON C ABI (`libtdjson`) is loaded at runtime via
+//! `libloading`, so there is no build-time native dependency. A single worker
+//! thread owns the loaded library and the client handle; it performs both
+//! `td_send` and ordered `td_receive`, so the UI never
+//! blocks and every request/update is processed in order.
+
+pub mod account_catalog;
+/// Multi-account registry: up to three connected TDLib clients, per-account unread totals.
+pub mod accounts;
+pub mod actions;
+/// Active sessions (devices) list: terminate one / all others, toggles, inactive TTL.
+pub mod active_sessions;
+mod archive;
+pub mod attachment_send;
+/// Bounded audio output (cpal) for the built-in media player.
+pub mod audio_out;
+/// Full sign-in state machine: QR login, registration + ToS, password hint/recovery, resend code, log out.
+pub mod auth_flow;
+/// Full-size video/audio player: FFmpeg video + audio children, audio-clock sync, seeking.
+pub mod av_player;
+pub mod base64;
+/// Typed, bounded protocol for bot keyboards (ordinary reply text keyboards and
+/// inline callback/URL buttons) with exact chat/message binding and unique
+/// request correlation. Self-contained; not wired into the session or parse
+/// dispatch — the lead owns the gate.
+pub mod bot_keyboard;
+/// Reusable egui drawing for verified-scoped bot keyboards (ordinary reply text
+/// keyboard + per-message inline buttons). Returns only row/col intents typed
+/// against the exact chat/message; no I/O, no browser opening, unsupported
+/// buttons disabled + explained. Rendering-only; the lead owns the gate.
+pub mod bot_keyboard_ui;
+/// Per-bot **menu button** state from `getUserFullInfo` (`userFullInfo.bot_info.menu_button`),
+/// exact-correlated under a unique `fzbm` tag, with a bounded cache, auth/epoch reset,
+/// and refresh on `updateUserFullInfo`. Produces an [`mini_apps::OpenRequest`] launch for
+/// a Web App menu button (resolving a non-HTTPS deep link via `getWebAppUrl`), and
+/// never opens an ordinary bot command menu. Self-contained; not wired into the session
+/// or parse dispatch — the lead owns the gate.
+pub mod bot_menu;
+mod chat_discovery;
+mod chat_flags;
+/// Telegram chat folders (updateChatFolders) and per-folder chat lists.
+pub mod chat_folders;
+pub mod chat_invites;
+pub mod chat_invites_ui;
+pub mod chat_members;
+/// Host-ready adapter binding the members roster/admin coordinator to one exact
+/// (account, epoch, chat, kind) scope; wired into the session.
+pub mod chat_members_panel;
+pub mod chat_members_ui;
+/// Bounded, correlated per-chat mute coordinator + egui controls (read/snapshot ->
+/// setChatNotificationSettings, preserving unrelated notification settings).
+pub mod chat_mute;
+pub mod client;
+/// Composer media draft: drag-and-drop, clipboard image paste, albums (up to 10 items).
+pub mod compose_media;
+mod contact_profile;
+/// Bounded resolution of Telegram custom emoji (custom-emoji sticker metadata).
+/// Self-contained coordinator + request/reply parsers + span extraction; not yet
+/// wired into the session (the lead owns the gate).
+pub mod custom_emoji;
+pub mod document;
+mod document_export;
+pub mod document_transfer;
+/// TDLib download manager state (addFileToDownloads/searchFileDownloads and updates).
+pub mod downloads;
+/// egui panel for the download manager.
+pub mod downloads_ui;
+/// Reusable egui tile gesture recognizer (primary click -> Send, long press -> Info,
+/// drag threshold -> typed payload, no secondary sends). Self-contained and headlessly
+/// testable; the session lane hosts it per open drawer scope.
+pub mod drawer_gestures;
+mod drawer_info;
+/// Bounded, credential-free inline autoplay for drawer tiles (GIF/MP4/WebM) driven by
+/// hover/focus, with usable static thumbnails and stable tile identity. Self-contained:
+/// the session lane wires it into the favorites drawer tile closure.
+pub mod drawer_packs;
+pub mod drawer_preview;
+pub mod drawer_source;
+pub mod favorites;
+pub mod favorites_ui;
+/// Bounded, typed **write** coordinator for the account favorites lists (favorite
+/// stickers + saved GIFs). Emits correlated `add*`/`remove*` mutations using
+/// `inputFileId`; never holds the authoritative lists (the read-only `favorites`
+/// module does, refreshed by the server push). Self-contained; the lead owns the gate.
+pub mod favorites_write;
+pub mod filing;
+/// Edits Telegram chat folders on the server: getChatFolder / createChatFolder /
+/// editChatFolder / deleteChatFolder with a `fzfe`-prefixed, single-in-flight, confirmed-delete
+/// coordinator plus a pure egui editor form. Never holds the authoritative folder list.
+pub mod folder_edit;
+pub mod forum_admin;
+pub mod forum_admin_ui;
+pub mod forum_topics;
+pub mod forward;
+/// Bounded, correlated **global** message search (`searchMessages`) coordinator: debounced
+/// query, exact-`@extra` correlation, opaque-string paging, capped at 1000 results, timeout,
+/// raw result `Value`s for the host's own parsing. Self-contained; not wired into the session
+/// or parse dispatch — the lead owns the gate.
+pub mod global_search;
+/// Bounded, correlated inline-bot requests (`searchPublicChat` -> confirm inline
+/// support -> `getInlineQueryResults` -> explicit `sendInlineQueryResultMessage`).
+/// Self-contained; never sends; auth/chat/session/time scoped with stale-discard.
+pub mod inline_bots;
+pub mod inline_bots_ui;
+pub mod installed_packs;
+pub mod installed_packs_ui;
+pub mod invite_link_admin;
+pub mod invite_link_admin_ui;
+/// Chat join requests: list, approve and decline one or all.
+pub mod join_requests;
+pub mod link_media;
+/// Local-only chat pins and hidden chats per account.
+pub mod local_chats;
+mod lru_map;
+pub mod media;
+/// Two-way Telegram Mini App bridge: a pure state machine that validates every
+/// page->native event (payload types, lengths, `#RRGGBB` colors, popup button caps,
+/// https-only open_link / t.me-only open_tg_link), keeps main/back/settings button and
+/// header/background/bottom-bar state for the host to render, and returns
+/// receiveEvent replies, render snapshots, and correlated TDLib requests. Self-contained;
+/// the lead routes raw replies via `on_reply`, advances auth, and drops it on close.
+pub mod mini_app_bridge;
+pub mod mini_app_runtime;
+/// Typed, bounded protocol for an approved inline Web App button in a positively
+/// confirmed bot private chat: consent-gated `openWebApp`, strict HTTPS parsed
+/// origin, no ordinary-browser fallback, redacted URL logging, and a correlated
+/// signed-int64 `closeWebApp`/`updateWebAppMessageSent` lifecycle. Self-contained;
+/// not wired into the session or parse dispatch — the lead owns the gate.
+pub mod mini_apps;
+pub mod model;
+/// Moderation: multi-select bulk actions, sender cleanup, restrict presets, slow mode.
+pub mod moderation;
+/// Network statistics (getNetworkStatistics / resetNetworkStatistics).
+pub mod network_stats;
+/// Per-account desktop notifications: mute and sound.
+pub mod notifications;
+/// Bounded, typed **write** coordinator for the account's installed regular sticker
+/// packs (install / archive / uninstall / reorder / archived list / pack preview).
+/// Emits correlated `changeStickerSet`, `reorderInstalledStickerSets`,
+/// `getArchivedStickerSets`, `getStickerSet` and `searchStickerSet` requests; never
+/// holds the authoritative installed order (the read-only `installed_packs` module
+/// does, refreshed by the server push). Self-contained; the lead owns the gate.
+pub mod packs_write;
+pub mod parse;
+mod participation;
+pub mod pins;
+pub mod playback;
+pub mod playback_source;
+pub mod poll_compose;
+/// Typed, bounded parsers and request builders for TDLib polls (self-contained).
+pub mod polls;
+pub mod preview;
+/// Proxy settings: SOCKS5/HTTP/MTProto add/edit/enable/disable/remove/ping and tg://proxy import.
+pub mod proxy;
+pub mod raster;
+pub mod raw;
+/// Typed, bounded parsers and request builders for TDLib message reactions (self-contained).
+pub mod reactions;
+pub mod resend;
+pub mod rich;
+/// Typed composition + rendering for TDLib `formattedText`: inbound/outbound
+/// parsing, local composer markup (parse_markup/to_markup), toggle helpers and an
+/// egui layout_job. Self-contained; another lane wires it into the session.
+pub mod rich_text;
+mod scheduled_queue;
+/// Per-chat scroll positions remembered for this run.
+pub mod scroll_memory;
+pub mod search;
+/// Secret chats: create, accept/decline, key fingerprint, self-destruct timer, close/delete.
+pub mod secret_chats;
+mod send_modes;
+pub mod session;
+/// Settings presets + credential-free JSON import/export of settings snapshots.
+pub mod settings_presets;
+/// Searchable settings catalog and sidebar navigation (name, section, match counts).
+pub mod settings_search;
+/// Bounded, correlated **shared-media** browser for one chat/topic (`searchChatMessages` +
+/// `getChatMessageCounts`): per-tab state preserved across tab switches, `from_message_id`
+/// paging, per-tab cap, timeout, raw result `Value`s. Self-contained; not wired into the session
+/// or parse dispatch — the lead owns the gate.
+pub mod shared_media;
+/// Standalone typed handling of TDLib sponsored messages (impression request /
+/// response correlation, click/report/view helpers, destination classification).
+/// Self-contained; not wired into the session or parse dispatch — the future
+/// sponsored integration owns rendering and the placement gate.
+pub mod sponsored;
+/// Correlated, bounded sponsored-message lifecycle controller. Stateful
+/// complement to `sponsored`; the lead wires this in, route raw replies via
+/// `on_reply`, send the `Command::Send` payloads, and render `presentable`
+/// messages. Wired into the session.
+pub mod sponsored_controller;
+/// Placement of a sponsored roster against ordinary timeline rows (runtime).
+pub mod sponsored_placement;
+/// Reusable egui ad card for an authorized sponsored-message display snapshot.
+/// Rendering-only contract: caller supplies exact media texture, card returns typed
+/// UI intents and a laid-out rect; full visibility is geometry+foreground only.
+pub mod sponsored_ui;
+/// Startup folder choice and last open folder/chat memory.
+pub mod startup;
+/// Bounded, off-UI-thread decoding of Telegram animated stickers (gzip-compressed
+/// Lottie / TGS) into CPU RGBA frames, via velato + tiny-skia (no vello/GPU).
+/// Only ever reached via the `desktop` feature, which enables these deps.
+/// Shared TDLib receive loop routing events to several clients by @client_id.
+pub mod td_hub;
+/// tg:// and t.me link handling (proxy links staged for confirmation).
+pub mod tg_links;
+pub mod tgs;
+/// Bounded delivery driver for animated (TGS) stickers in the drawer, timeline, and
+/// inline custom emoji: it issues `downloadFile`, submits bytes to the shared
+/// [`tgs::TgsWorker`](tgs::TgsWorker), correlates `@extra` replies, and publishes the
+/// decoded [`tgs::TgsAnimation`](tgs::TgsAnimation) per stable host slot. Wired into
+/// the session.
+pub mod tgs_stickers;
+/// Bounded static WebP sticker decoding (only ever reached via the `desktop`
+/// feature, which also enables the `image` WebP codec).
+/// Upload progress, cancel and retry tracking for outgoing media messages.
+pub mod transfers;
+pub mod webp;
+mod youtube;
+/// Separate-window YouTube player via the WebKitGTK helper (browser fallback).
+pub mod youtube_player;

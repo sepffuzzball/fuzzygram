@@ -1,0 +1,5507 @@
+//! Fuzzygram local-catalog desktop prototype.
+//!
+//! This binary is gated behind the `desktop` Cargo feature so normal library
+//! builds stay independent of eframe. It is a metadata-only organizer: it shows
+//! the catalog stored in SQLite and never contacts Telegram or plays media.
+//!
+//! Run with `--demo` for an in-memory seeded catalog, or `--db PATH` for a
+//! persistent catalog (which is never seeded). Opaque refs supplied by the user
+//! in persistent mode are demonstrated as keys only; this prototype does not
+//! claim they resolve to real Telegram media.
+
+mod telegram;
+mod ui;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use fuzzygram::{
+    AnimationRef, Catalog, Collection, CollectionId, CollectionKind, Error, Folder, FolderId,
+    FolderKind, PackRef, StickerRef,
+};
+use telegram::accounts::{self, AccountRegistry};
+use telegram::chat_folders::ChatListId;
+use telegram::client::TdConfig;
+use telegram::local_chats::{LocalChats, LocalChatsStore};
+use telegram::model::AuthState;
+use telegram::notifications::{AudioSoundPlayer, NotificationPolicy, Notifier, SoundPlayer};
+use telegram::session::TelegramSession;
+use telegram::settings_presets::{self, PresetsUi, SettingsSnapshot};
+use telegram::settings_search::{SettingsNav, SettingsSection};
+use telegram::startup::{self, LastOpened, StartupPrefs, StartupTarget};
+use telegram::td_hub::TdHub;
+use ui::appearance::{AppearancePrefs, BubbleShape, Density};
+use ui::fonts::{self, FontFamilyEntry, FontPickerState};
+use ui::theme::Theme;
+use ui::tray::{self, CloseAction, Tray, TrayEvent, TrayPrefs};
+use ui::wallpaper::{self, GradientPreset, PatternPreset, SolidPreset, Wallpaper};
+use ui::{
+    DragPayload, DropTarget, can_accept, dispatch_drop, draggable_label_ui, drop_zone_ui,
+    primary_drop, sample_tiles,
+};
+
+/// Shown at the top of every view so nobody mistakes this for a live client.
+const LOCAL_ONLY_NOTE: &str = "Local metadata only — no Telegram connection, no media playback.";
+
+// ------------------------------------------------------------------ small refs
+
+fn anim(value: &str) -> AnimationRef {
+    AnimationRef::new(value).expect("demo animation ref")
+}
+
+fn pack(value: &str) -> PackRef {
+    PackRef::new(value).expect("demo pack ref")
+}
+
+fn sticker(value: &str) -> StickerRef {
+    StickerRef::new(value).expect("demo sticker ref")
+}
+
+// ----------------------------------------------------------------- CLI modes
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Mode {
+    /// In-memory, seeded with a sample catalog.
+    Demo,
+    /// Persistent catalog at the given path (never seeded).
+    Db(PathBuf),
+    /// Connected Telegram slice. The paths may be supplied on the CLI or via env;
+    /// they are resolved (and validated to be absolute) before the client starts.
+    Telegram {
+        tdlib: Option<PathBuf>,
+        session_dir: Option<PathBuf>,
+    },
+    /// No selection given: print usage.
+    Help,
+}
+
+fn parse_args(args: &[String]) -> Result<Mode, String> {
+    if matches!(args, [arg] if arg == "--help" || arg == "-h") {
+        return Ok(Mode::Help);
+    }
+    let mut demo = false;
+    let mut db = None;
+    let mut telegram = false;
+    let mut tdlib = None;
+    let mut session_dir = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--demo" => demo = true,
+            "--db" => {
+                let path = iter
+                    .next()
+                    .ok_or_else(|| "--db requires a PATH argument".to_string())?;
+                if db.is_some() {
+                    return Err("--db given more than once".to_string());
+                }
+                db = Some(PathBuf::from(path));
+            }
+            "--telegram" => telegram = true,
+            "--tdlib" => {
+                let path = iter
+                    .next()
+                    .ok_or_else(|| "--tdlib requires a PATH argument".to_string())?;
+                if tdlib.is_some() {
+                    return Err("--tdlib given more than once".to_string());
+                }
+                tdlib = Some(PathBuf::from(path));
+            }
+            "--session-dir" => {
+                let path = iter
+                    .next()
+                    .ok_or_else(|| "--session-dir requires a PATH argument".to_string())?;
+                if session_dir.is_some() {
+                    return Err("--session-dir given more than once".to_string());
+                }
+                session_dir = Some(PathBuf::from(path));
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    if telegram {
+        if demo || db.is_some() {
+            return Err("choose one of --telegram, --demo, or --db PATH".to_string());
+        }
+        return Ok(Mode::Telegram { tdlib, session_dir });
+    }
+    if tdlib.is_some() || session_dir.is_some() {
+        return Err("--tdlib and --session-dir require --telegram".to_string());
+    }
+    match (demo, db) {
+        (true, None) => Ok(Mode::Demo),
+        (false, Some(path)) => Ok(Mode::Db(path)),
+        (false, None) => Ok(Mode::Help),
+        (true, Some(_)) => Err("choose either --demo or --db PATH, not both".to_string()),
+    }
+}
+
+fn print_usage() {
+    eprintln!(
+        "fuzzygram — Telegram desktop preview and offline media organizer\n\
+         \n\
+         Usage:\n\
+         \x20 fuzzygram --demo                open an in-memory catalog seeded with sample data\n\
+         \x20 fuzzygram --db PATH             open (creating if needed) the persistent catalog at PATH\n\
+         \x20 fuzzygram --telegram --tdlib PATH --session-dir PATH\n\
+         \x20                                connect to Telegram via the loaded libtdjson\n\
+         \n\
+         Telegram mode needs:\n\
+         \x20 --tdlib PATH         absolute path to libtdjson (or FUZZYGRAM_TDLIB)\n\
+         \x20 --session-dir PATH   dedicated directory for the session DB (or FUZZYGRAM_SESSION_DIR)\n\
+         \x20 FUZZYGRAM_API_ID     Telegram client api_id (int32), via environment\n\
+         \x20 FUZZYGRAM_API_HASH   Telegram client api_hash, via environment\n\
+         \x20 FUZZYGRAM_TDLIB_DB_KEY  required: secret text used as the local DB encryption key\n\
+         \n\
+         No arguments, --help, or -h prints this usage.\n\
+         Ref keys are opaque and are not claimed to resolve to real media."
+    );
+}
+
+// -------------------------------------------------------------- demo seeding
+
+fn seed_demo(cat: &Catalog) {
+    // GIF tree: Memes -> Pokémon -> Pikachu, and Office -> Tableflip.
+    let memes = cat.create_folder(FolderKind::Gif, "Memes", None).unwrap();
+    let pokemon = cat
+        .create_folder(FolderKind::Gif, "Pokémon", Some(memes))
+        .unwrap();
+    let pikachu_folder = cat
+        .create_folder(FolderKind::Gif, "Pikachu", Some(pokemon))
+        .unwrap();
+    let office = cat.create_folder(FolderKind::Gif, "Office", None).unwrap();
+    let tableflip = cat
+        .create_folder(FolderKind::Gif, "Tableflip", Some(office))
+        .unwrap();
+
+    let pikachu_gif = anim("demo://gif/pikachu");
+    let tableflip_gif = anim("demo://gif/tableflip");
+    // The same animation can be filed in more than one folder without aliasing.
+    cat.file_gif(pikachu_folder, &pikachu_gif).unwrap();
+    cat.file_gif(memes, &pikachu_gif).unwrap();
+    cat.file_gif(tableflip, &tableflip_gif).unwrap();
+    cat.file_gif(office, &tableflip_gif).unwrap();
+
+    // Sticker tree: SFW and Memes roots.
+    let sfw = cat.create_folder(FolderKind::Sticker, "SFW", None).unwrap();
+    let memes_sticker = cat
+        .create_folder(FolderKind::Sticker, "Memes", None)
+        .unwrap();
+
+    // A source pack with an individual sticker hidden (local preference only).
+    let source = cat
+        .file_source_pack(sfw, &pack("demo://pack/pokemon"), "Pokémon Pack")
+        .unwrap();
+    let pikachu = sticker("demo://sticker/pikachu");
+    let eevee = sticker("demo://sticker/eevee");
+    cat.add_sticker(source, &pikachu).unwrap();
+    cat.add_sticker(source, &pikachu).unwrap(); // idempotent
+    cat.add_sticker(source, &eevee).unwrap();
+    cat.add_sticker(source, &sticker("demo://sticker/raichu"))
+        .unwrap();
+    cat.set_sticker_hidden(source, &pikachu, true).unwrap();
+
+    // A second source pack with its own stickers so cross-source curation is
+    // demonstrable (a curated pack may pull from more than one source pack).
+    let gen1 = cat
+        .file_source_pack(memes_sticker, &pack("demo://pack/gen1"), "Gen 1")
+        .unwrap();
+    let bulbasaur = sticker("demo://sticker/bulbasaur");
+    cat.add_sticker(gen1, &bulbasaur).unwrap();
+    cat.add_sticker(gen1, &sticker("demo://sticker/charmander"))
+        .unwrap();
+
+    // A curated local pack that references sticker refs from both source packs;
+    // the sticker hidden in the Pokémon pack is still visible here (hiding is
+    // independent and never affects a curated pack).
+    let curated = cat.file_local_pack(sfw, "Eevee").unwrap();
+    cat.add_sticker(curated, &eevee).unwrap();
+    cat.add_sticker(curated, &sticker("demo://sticker/pikachu"))
+        .unwrap();
+    cat.add_sticker(curated, &bulbasaur).unwrap();
+
+    // Seed the library roots so the media drawer has visible samples immediately.
+    cat.save_gif(&pikachu_gif).unwrap();
+    cat.save_gif(&tableflip_gif).unwrap();
+    cat.save_sticker(&sticker("demo://sticker/raichu")).unwrap();
+}
+
+// -------------------------------------------------------------- tree helpers
+
+#[derive(Clone)]
+struct TreeNode {
+    folder: Folder,
+    children: Vec<TreeNode>,
+}
+
+fn build_tree(cat: &Catalog, kind: FolderKind) -> std::result::Result<Vec<TreeNode>, Error> {
+    let mut out = Vec::new();
+    for folder in cat.list_root_folders(kind)? {
+        out.push(build_node(cat, folder)?);
+    }
+    Ok(out)
+}
+
+fn build_node(cat: &Catalog, folder: Folder) -> std::result::Result<TreeNode, Error> {
+    let mut children = Vec::new();
+    for child in cat.children(folder.id)? {
+        children.push(build_node(cat, child)?);
+    }
+    Ok(TreeNode { folder, children })
+}
+
+fn render_tree_ui(
+    ui: &mut egui::Ui,
+    nodes: &[TreeNode],
+    selected: Option<FolderId>,
+    out_clicked: &mut Option<FolderId>,
+    out_drops: &mut Vec<(DropTarget, Arc<DragPayload>)>,
+    cat: &Catalog,
+    depth: usize,
+) {
+    for node in nodes {
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 20.0), egui::Sense::click());
+        let hovering = response.dnd_hover_payload::<DragPayload>();
+        let released = primary_drop(&response);
+        if let Some(payload) = released {
+            out_drops.push((DropTarget::Folder(node.folder.id), payload));
+        }
+        let target = DropTarget::Folder(node.folder.id);
+        let ok = hovering
+            .as_ref()
+            .is_some_and(|p| can_accept(cat, p, target));
+        let wrong = hovering.is_some() && !ok;
+        let is_selected = selected == Some(node.folder.id);
+        let bg = if is_selected {
+            ui.visuals().selection.bg_fill
+        } else if ok {
+            egui::Color32::from_rgb(45, 90, 50)
+        } else if wrong {
+            egui::Color32::from_rgb(110, 50, 50)
+        } else {
+            egui::Color32::TRANSPARENT
+        };
+        if bg != egui::Color32::TRANSPARENT {
+            ui.painter().rect_filled(rect, 2.0, bg);
+        }
+        let indent = depth as f32 * 16.0;
+        let text_color = if wrong {
+            egui::Color32::from_rgb(255, 120, 120)
+        } else {
+            ui.visuals().text_color()
+        };
+        ui.painter().text(
+            egui::pos2(rect.left() + indent + 4.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            &node.folder.name,
+            egui::FontId::proportional(14.0),
+            text_color,
+        );
+        if response.clicked() {
+            *out_clicked = Some(node.folder.id);
+        }
+        render_tree_ui(
+            ui,
+            &node.children,
+            selected,
+            out_clicked,
+            out_drops,
+            cat,
+            depth + 1,
+        );
+    }
+}
+
+fn all_folders(cat: &Catalog, kind: FolderKind) -> std::result::Result<Vec<Folder>, Error> {
+    let mut out = Vec::new();
+    let mut stack = cat.list_root_folders(kind)?;
+    while let Some(folder) = stack.pop() {
+        out.push(folder.clone());
+        stack.extend(cat.children(folder.id)?);
+    }
+    Ok(out)
+}
+
+fn subtree_ids(cat: &Catalog, root: FolderId) -> std::result::Result<HashSet<i64>, Error> {
+    let mut out = HashSet::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        out.insert(id.as_i64());
+        for child in cat.children(id)? {
+            stack.push(child.id);
+        }
+    }
+    Ok(out)
+}
+
+fn move_candidates(
+    cat: &Catalog,
+    folder: FolderId,
+    kind: FolderKind,
+) -> std::result::Result<Vec<Folder>, Error> {
+    let excluded = subtree_ids(cat, folder)?;
+    let all = all_folders(cat, kind)?;
+    Ok(all
+        .into_iter()
+        .filter(|f| !excluded.contains(&f.id.as_i64()))
+        .collect())
+}
+
+fn kind_label(kind: FolderKind) -> &'static str {
+    match kind {
+        FolderKind::Gif => "GIF",
+        FolderKind::Sticker => "Sticker",
+    }
+}
+
+fn pack_kind_label(kind: CollectionKind) -> &'static str {
+    match kind {
+        CollectionKind::Source => "source",
+        CollectionKind::Local => "curated",
+    }
+}
+
+fn err_str(r: std::result::Result<(), Error>) -> std::result::Result<(), String> {
+    r.map_err(|e| e.to_string())
+}
+
+/// Saves a sample tile's media to the matching root, shared by the button and the
+/// right-click menu so neither duplicates the storage call.
+fn save_sample_tile(cat: &Catalog, payload: &DragPayload) -> std::result::Result<(), String> {
+    match payload {
+        DragPayload::Gif(animation) => cat.save_gif(animation).map_err(|e| e.to_string()),
+        DragPayload::Sticker(sticker) => cat.save_sticker(sticker).map_err(|e| e.to_string()),
+    }
+}
+
+/// Where a saved media row was reached from; used only to scope the remove action.
+#[derive(Clone, Copy)]
+enum SavedLocation {
+    Root,
+    Folder(FolderId),
+}
+
+// ---------------------------------------------------------------------- app
+
+struct CatalogApp {
+    catalog: Catalog,
+    title: String,
+
+    gif_tree: Vec<TreeNode>,
+    sticker_tree: Vec<TreeNode>,
+
+    selected_folder: Option<FolderId>,
+    selected_pack: Option<CollectionId>,
+    selected_root: Option<FolderKind>,
+    pending_drops: Vec<(DropTarget, Arc<DragPayload>)>,
+    last_selected_folder: Option<FolderId>,
+    rename_name: String,
+    new_folder_name: String,
+    new_root_gif_name: String,
+    new_root_sticker_name: String,
+
+    gif_ref_input: String,
+    pack_ref_input: String,
+    pack_name_input: String,
+    curated_name_input: String,
+
+    attach_pack_choice: Option<CollectionId>,
+    curation_target: Option<CollectionId>,
+    sticker_ref_input: String,
+    move_target: Option<FolderId>,
+    show_hidden: bool,
+    gif_share_targets: Vec<Option<FolderId>>,
+
+    status: Option<std::result::Result<(), String>>,
+}
+
+impl CatalogApp {
+    fn new(cc: &eframe::CreationContext, catalog: Catalog, title: String) -> Self {
+        // Emoji fallback for the offline organizer too, so any inline emoji is legible.
+        ui::emoji::install(&cc.egui_ctx);
+        let mut status = None;
+        let gif_tree = match build_tree(&catalog, FolderKind::Gif) {
+            Ok(tree) => tree,
+            Err(e) => {
+                status = Some(Err(e.to_string()));
+                Vec::new()
+            }
+        };
+        let sticker_tree = match build_tree(&catalog, FolderKind::Sticker) {
+            Ok(tree) => tree,
+            Err(e) => {
+                status = Some(Err(e.to_string()));
+                Vec::new()
+            }
+        };
+        Self {
+            catalog,
+            title,
+            gif_tree,
+            sticker_tree,
+            selected_folder: None,
+            selected_pack: None,
+            selected_root: None,
+            pending_drops: Vec::new(),
+            last_selected_folder: None,
+            rename_name: String::new(),
+            new_folder_name: String::new(),
+            new_root_gif_name: String::new(),
+            new_root_sticker_name: String::new(),
+            gif_ref_input: String::new(),
+            pack_ref_input: String::new(),
+            pack_name_input: String::new(),
+            curated_name_input: String::new(),
+            attach_pack_choice: None,
+            curation_target: None,
+            sticker_ref_input: String::new(),
+            move_target: None,
+            show_hidden: false,
+            gif_share_targets: Vec::new(),
+            status,
+        }
+    }
+
+    fn set_status(&mut self, result: std::result::Result<(), String>) {
+        // Always surface the result but never leave a stale error for long.
+        self.status = Some(result);
+    }
+
+    fn refresh_trees(&mut self) {
+        match build_tree(&self.catalog, FolderKind::Gif) {
+            Ok(tree) => self.gif_tree = tree,
+            Err(e) => {
+                self.gif_tree = Vec::new();
+                self.set_status(Err(e.to_string()));
+            }
+        }
+        match build_tree(&self.catalog, FolderKind::Sticker) {
+            Ok(tree) => self.sticker_tree = tree,
+            Err(e) => {
+                self.sticker_tree = Vec::new();
+                self.set_status(Err(e.to_string()));
+            }
+        }
+    }
+
+    fn folder_name(&self, id: FolderId) -> Option<String> {
+        self.catalog.folder(id).ok().map(|f| f.name)
+    }
+
+    fn show_banner(&self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.heading("fuzzygram");
+            ui.label(&self.title);
+        });
+        ui.weak(LOCAL_ONLY_NOTE);
+        if let Some(result) = &self.status {
+            match result {
+                Ok(()) => {
+                    ui.label(egui::RichText::new("done").color(egui::Color32::DARK_GREEN));
+                }
+                Err(message) => {
+                    ui.label(
+                        egui::RichText::new(format!("Error: {message}")).color(egui::Color32::RED),
+                    );
+                }
+            }
+        }
+        ui.separator();
+    }
+
+    fn nav_panel(&mut self, ui: &mut egui::Ui) {
+        // ---- Media drawer: the two library roots, distinct from child folders.
+        ui.heading("Media drawer");
+        let gif_count = match self.catalog.gifs_in_root() {
+            Ok(v) => v.len(),
+            Err(e) => {
+                self.set_status(Err(e.to_string()));
+                0
+            }
+        };
+        let sticker_count = match self.catalog.stickers_in_root() {
+            Ok(v) => v.len(),
+            Err(e) => {
+                self.set_status(Err(e.to_string()));
+                0
+            }
+        };
+        if ui
+            .selectable_label(
+                self.selected_root == Some(FolderKind::Gif),
+                format!("GIF library root ({gif_count})"),
+            )
+            .clicked()
+        {
+            self.selected_root = Some(FolderKind::Gif);
+            self.selected_folder = None;
+            self.selected_pack = None;
+            self.last_selected_folder = None;
+        }
+        if ui
+            .selectable_label(
+                self.selected_root == Some(FolderKind::Sticker),
+                format!("Sticker library root ({sticker_count})"),
+            )
+            .clicked()
+        {
+            self.selected_root = Some(FolderKind::Sticker);
+            self.selected_folder = None;
+            self.selected_pack = None;
+            self.last_selected_folder = None;
+        }
+        ui.weak("Roots are membership views, not reserved folders.");
+        ui.separator();
+
+        // ---- Folder trees (both are drop targets too).
+        ui.heading("GIF folders");
+        let mut clicked: Option<FolderId> = None;
+        render_tree_ui(
+            ui,
+            &self.gif_tree,
+            self.selected_folder,
+            &mut clicked,
+            &mut self.pending_drops,
+            &self.catalog,
+            0,
+        );
+        ui.horizontal(|ui| {
+            ui.text_edit_singleline(&mut self.new_root_gif_name);
+            let name = self.new_root_gif_name.clone();
+            if ui.button("+ GIF root").clicked() {
+                self.create_root(FolderKind::Gif, &name);
+            }
+        });
+        ui.separator();
+        ui.heading("Sticker folders");
+        render_tree_ui(
+            ui,
+            &self.sticker_tree,
+            self.selected_folder,
+            &mut clicked,
+            &mut self.pending_drops,
+            &self.catalog,
+            0,
+        );
+        ui.horizontal(|ui| {
+            ui.text_edit_singleline(&mut self.new_root_sticker_name);
+            let name = self.new_root_sticker_name.clone();
+            if ui.button("+ Sticker root").clicked() {
+                self.create_root(FolderKind::Sticker, &name);
+            }
+        });
+
+        if let Some(id) = clicked {
+            self.selected_folder = Some(id);
+            self.selected_pack = None;
+            self.selected_root = None;
+            self.last_selected_folder = None;
+        }
+    }
+
+    fn create_root(&mut self, kind: FolderKind, name: &str) {
+        if name.is_empty() {
+            return;
+        }
+        match self.catalog.create_folder(kind, name, None) {
+            Ok(id) => {
+                self.selected_folder = Some(id);
+                self.selected_pack = None;
+                self.last_selected_folder = None;
+                match kind {
+                    FolderKind::Gif => self.new_root_gif_name.clear(),
+                    FolderKind::Sticker => self.new_root_sticker_name.clear(),
+                }
+                self.set_status(Ok(()));
+            }
+            Err(e) => self.set_status(Err(e.to_string())),
+        }
+    }
+
+    fn prefill_rename(&mut self, id: FolderId, name: &str) {
+        if self.last_selected_folder != Some(id) {
+            self.rename_name = name.to_string();
+            self.last_selected_folder = Some(id);
+        }
+    }
+
+    fn folder_view(&mut self, ui: &mut egui::Ui, folder_id: FolderId) {
+        let folder = match self.catalog.folder(folder_id) {
+            Ok(folder) => folder,
+            Err(_) => {
+                self.selected_folder = None;
+                ui.label("Selected folder no longer exists.");
+                return;
+            }
+        };
+        ui.heading(format!("{} — {}", kind_label(folder.kind), folder.name));
+        self.prefill_rename(folder_id, &folder.name);
+
+        // This folder is a drop target for media of the matching kind.
+        let target = DropTarget::Folder(folder_id);
+        let drop_label = match folder.kind {
+            FolderKind::Gif => "Drop a GIF here to add it to this GIF folder",
+            FolderKind::Sticker => "Drop a sticker here to add it to this sticker folder",
+        };
+        if let Some(payload) = drop_zone_ui(ui, drop_label, &self.catalog, target) {
+            self.pending_drops.push((target, payload));
+        }
+
+        ui.horizontal(|ui| {
+            ui.label("Rename:");
+            ui.text_edit_singleline(&mut self.rename_name);
+            if ui.button("Rename").clicked() {
+                let r = err_str(self.catalog.rename_folder(folder_id, &self.rename_name));
+                self.set_status(r);
+            }
+        });
+
+        ui.horizontal(|ui| {
+            ui.label("New subfolder:");
+            ui.text_edit_singleline(&mut self.new_folder_name);
+            if ui.button("Create here").clicked() {
+                match self.catalog.create_folder(
+                    folder.kind,
+                    &self.new_folder_name,
+                    Some(folder_id),
+                ) {
+                    Ok(child) => {
+                        self.selected_folder = Some(child);
+                        self.last_selected_folder = None;
+                        self.new_folder_name.clear();
+                        self.set_status(Ok(()));
+                    }
+                    Err(e) => self.set_status(Err(e.to_string())),
+                }
+            }
+        });
+
+        self.move_folder_ui(ui, folder_id, folder.kind);
+        ui.separator();
+
+        match folder.kind {
+            FolderKind::Gif => self.gif_contents(ui, folder_id),
+            FolderKind::Sticker => self.sticker_contents(ui, folder_id),
+        }
+    }
+
+    fn move_folder_ui(&mut self, ui: &mut egui::Ui, folder_id: FolderId, kind: FolderKind) {
+        let candidates = match move_candidates(&self.catalog, folder_id, kind) {
+            Ok(candidates) => candidates,
+            Err(e) => {
+                self.set_status(Err(e.to_string()));
+                Vec::new()
+            }
+        };
+        ui.collapsing("Move folder", |ui| {
+            if !candidates.is_empty() {
+                if let Some(target) = self.move_target
+                    && !candidates.iter().any(|f| f.id == target)
+                {
+                    self.move_target = None;
+                }
+                let label = self
+                    .move_target
+                    .and_then(|id| self.folder_name(id))
+                    .unwrap_or_else(|| "choose destination…".to_string());
+                ui.horizontal(|ui| {
+                    ui.label("Destination:");
+                    egui::ComboBox::from_id_salt("move_folder")
+                        .selected_text(label)
+                        .show_ui(ui, |ui| {
+                            for candidate in &candidates {
+                                ui.selectable_value(
+                                    &mut self.move_target,
+                                    Some(candidate.id),
+                                    &candidate.name,
+                                );
+                            }
+                            ui.selectable_value(&mut self.move_target, None, "root");
+                        });
+                    if ui.button("Move here").clicked() {
+                        let r = err_str(self.catalog.move_folder(folder_id, self.move_target));
+                        self.set_status(r);
+                    }
+                });
+            } else {
+                ui.label("No other folder in this tree — this is the only one.");
+            }
+        });
+    }
+
+    fn gif_contents(&mut self, ui: &mut egui::Ui, folder_id: FolderId) {
+        ui.heading("GIFs");
+        let gifs = match self.catalog.gifs_in_folder(folder_id) {
+            Ok(gifs) => gifs,
+            Err(e) => {
+                self.set_status(Err(e.to_string()));
+                return;
+            }
+        };
+        ui.horizontal(|ui| {
+            ui.label("Animation ref:");
+            ui.text_edit_singleline(&mut self.gif_ref_input);
+            if ui.button("Add GIF").clicked() {
+                match AnimationRef::new(self.gif_ref_input.clone()) {
+                    Ok(animation) => {
+                        let r = err_str(self.catalog.file_gif(folder_id, &animation));
+                        self.set_status(r);
+                    }
+                    Err(e) => self.set_status(Err(e.to_string())),
+                }
+            }
+        });
+
+        ui.separator();
+        let share_options: Vec<Folder> = match all_folders(&self.catalog, FolderKind::Gif) {
+            Ok(all) => all.into_iter().filter(|f| f.id != folder_id).collect(),
+            Err(e) => {
+                self.set_status(Err(e.to_string()));
+                Vec::new()
+            }
+        };
+        let names: HashMap<i64, String> = share_options
+            .iter()
+            .map(|f| (f.id.as_i64(), f.name.clone()))
+            .collect();
+        self.gif_share_targets.resize(gifs.len(), None);
+
+        for (index, animation) in gifs.iter().enumerate() {
+            // Each saved GIF row's label is a drag / right-click surface; action
+            // buttons stay outside it so they never intercept the drag.
+            ui.horizontal(|ui| {
+                let row_id = egui::Id::new(("gif_folder_row", folder_id.as_i64(), index));
+                let resp = draggable_label_ui(
+                    ui,
+                    row_id,
+                    animation.as_str(),
+                    DragPayload::Gif(animation.clone()),
+                );
+                resp.context_menu(|ui| {
+                    if ui.button("Save to GIF root").clicked() {
+                        let r = self.catalog.save_gif(animation).map_err(|e| e.to_string());
+                        self.set_status(r);
+                        ui.close();
+                    }
+                    if ui.button("Remove from folder").clicked() {
+                        let r = err_str(self.catalog.unfile_gif(folder_id, animation));
+                        self.set_status(r);
+                        ui.close();
+                    }
+                });
+                if ui.button("Save to GIF root").clicked() {
+                    let r = self.catalog.save_gif(animation).map_err(|e| e.to_string());
+                    self.set_status(r);
+                }
+                if ui.button("Remove").clicked() {
+                    let r = err_str(self.catalog.unfile_gif(folder_id, animation));
+                    self.set_status(r);
+                }
+                ui.push_id(index, |ui| {
+                    let selected = self.gif_share_targets[index];
+                    let label = selected
+                        .and_then(|id| names.get(&id.as_i64()).cloned())
+                        .unwrap_or_else(|| "also file into…".to_string());
+                    egui::ComboBox::from_id_salt(format!("share_{index}"))
+                        .selected_text(label)
+                        .show_ui(ui, |ui| {
+                            for folder in &share_options {
+                                ui.selectable_value(
+                                    &mut self.gif_share_targets[index],
+                                    Some(folder.id),
+                                    &folder.name,
+                                );
+                            }
+                        });
+                    if ui.button("File").clicked() {
+                        if let Some(dest) = self.gif_share_targets[index] {
+                            let r = err_str(self.catalog.file_gif(dest, animation));
+                            self.set_status(r);
+                        } else {
+                            self.set_status(Err("choose a destination folder first".to_string()));
+                        }
+                    }
+                });
+            });
+        }
+        if gifs.is_empty() {
+            ui.weak("No GIFs filed here yet.");
+        }
+    }
+
+    fn sticker_contents(&mut self, ui: &mut egui::Ui, folder_id: FolderId) {
+        ui.heading("Packs");
+        let packs = match self.catalog.packs_in_folder(folder_id) {
+            Ok(packs) => packs,
+            Err(e) => {
+                self.set_status(Err(e.to_string()));
+                return;
+            }
+        };
+        ui.horizontal(|ui| {
+            ui.label("Source pack ref:");
+            ui.text_edit_singleline(&mut self.pack_ref_input);
+            ui.label("name:");
+            ui.text_edit_singleline(&mut self.pack_name_input);
+            if ui.button("Add source pack").clicked() {
+                match PackRef::new(self.pack_ref_input.clone()) {
+                    Ok(pack_ref) => {
+                        let target = {
+                            let name = self.pack_name_input.clone();
+                            self.catalog.file_source_pack(folder_id, &pack_ref, &name)
+                        };
+                        match target {
+                            Ok(_id) => {
+                                self.set_status(Ok(()));
+                            }
+                            Err(e) => self.set_status(Err(e.to_string())),
+                        }
+                    }
+                    Err(e) => self.set_status(Err(e.to_string())),
+                }
+            }
+        });
+
+        ui.horizontal(|ui| {
+            ui.label("Curated pack name:");
+            ui.text_edit_singleline(&mut self.curated_name_input);
+            if ui.button("Add curated pack").clicked() {
+                match self
+                    .catalog
+                    .file_local_pack(folder_id, &self.curated_name_input)
+                {
+                    Ok(_id) => {
+                        self.set_status(Ok(()));
+                    }
+                    Err(e) => self.set_status(Err(e.to_string())),
+                }
+            }
+        });
+
+        // The attach picker is catalog-wide (persisted), not limited to packs
+        // discovered this session: the UI never has to have visited a folder.
+        let all_packs = match self.catalog.list_packs() {
+            Ok(all) => all,
+            Err(e) => {
+                self.set_status(Err(e.to_string()));
+                Vec::new()
+            }
+        };
+        let attach_label = self
+            .attach_pack_choice
+            .and_then(|id| {
+                all_packs
+                    .iter()
+                    .find(|c| c.id == id)
+                    .map(|c| c.name.clone())
+            })
+            .unwrap_or_else(|| "choose a known pack…".to_string());
+        ui.horizontal(|ui| {
+            ui.label("Attach known pack:");
+            egui::ComboBox::from_id_salt("attach_pack")
+                .selected_text(attach_label)
+                .show_ui(ui, |ui| {
+                    for collection in &all_packs {
+                        ui.selectable_value(
+                            &mut self.attach_pack_choice,
+                            Some(collection.id),
+                            &collection.name,
+                        );
+                    }
+                });
+            if ui.button("Attach").clicked() {
+                let r = match self.attach_pack_choice {
+                    Some(pack_id) => err_str(self.catalog.add_pack_to_folder(folder_id, pack_id)),
+                    None => Err("choose a known pack first".to_string()),
+                };
+                self.set_status(r);
+            }
+        });
+
+        ui.separator();
+        for collection in &packs {
+            ui.horizontal(|ui| {
+                ui.label(format!(
+                    "{} [{}] {}",
+                    collection.name,
+                    pack_kind_label(collection.kind),
+                    collection.ref_key.as_deref().unwrap_or("local")
+                ));
+                if ui.button("Open").clicked() {
+                    self.selected_pack = Some(collection.id);
+                    self.selected_folder = Some(folder_id);
+                }
+                if ui.button("Remove from folder").clicked() {
+                    let r = err_str(
+                        self.catalog
+                            .remove_pack_from_folder(folder_id, collection.id),
+                    );
+                    self.set_status(r);
+                }
+            });
+        }
+
+        // Direct (individual ref) sticker membership is shown separately from the
+        // pack rows above; it never auto-creates a pack and never touches hides.
+        ui.separator();
+        ui.heading("Direct stickers (individual refs)");
+        let direct = match self.catalog.stickers_in_folder(folder_id) {
+            Ok(direct) => direct,
+            Err(e) => {
+                self.set_status(Err(e.to_string()));
+                Vec::new()
+            }
+        };
+        if direct.is_empty() {
+            ui.weak("No individual sticker refs filed here yet (packs are shown above).");
+        }
+        for (index, sticker) in direct.iter().enumerate() {
+            self.saved_sticker_row(
+                ui,
+                egui::Id::new(("folder_sticker", folder_id.as_i64(), index)),
+                sticker,
+                SavedLocation::Folder(folder_id),
+            );
+        }
+    }
+
+    fn curation_target_ui(&mut self, ui: &mut egui::Ui) {
+        let all = match self.catalog.list_packs() {
+            Ok(all) => all,
+            Err(e) => {
+                self.set_status(Err(e.to_string()));
+                Vec::new()
+            }
+        };
+        let locals: Vec<Collection> = all
+            .into_iter()
+            .filter(|c| c.kind == CollectionKind::Local)
+            .collect();
+        if locals.is_empty() {
+            ui.weak("No curated pack yet — create one in a sticker folder.");
+            return;
+        }
+        if !locals.iter().any(|c| Some(c.id) == self.curation_target) {
+            self.curation_target = locals.first().map(|c| c.id);
+        }
+        let label = self
+            .curation_target
+            .and_then(|id| locals.iter().find(|c| c.id == id).map(|c| c.name.clone()))
+            .unwrap_or_else(|| "choose a curated pack…".to_string());
+        ui.horizontal(|ui| {
+            ui.label("Curate into:");
+            egui::ComboBox::from_id_salt("curation_target")
+                .selected_text(label)
+                .show_ui(ui, |ui| {
+                    for collection in &locals {
+                        ui.selectable_value(
+                            &mut self.curation_target,
+                            Some(collection.id),
+                            &collection.name,
+                        );
+                    }
+                });
+        });
+    }
+
+    fn pack_view(&mut self, ui: &mut egui::Ui, pack_id: CollectionId) {
+        let collection = match self.catalog.collection(pack_id) {
+            Ok(collection) => collection,
+            Err(fuzzygram::Error::CollectionNotFound(_)) => {
+                self.selected_pack = None;
+                ui.label("Selected pack no longer exists.");
+                return;
+            }
+            Err(err) => {
+                self.set_status(Err(err.to_string()));
+                return;
+            }
+        };
+        if let Some(folder_id) = self.selected_folder {
+            let name = self.folder_name(folder_id).unwrap_or_default();
+            ui.horizontal(|ui| {
+                if ui.button("← Back to folder").clicked() {
+                    self.selected_pack = None;
+                }
+                ui.weak(format!("in {name}"));
+            });
+        }
+        ui.heading(collection.name.clone());
+        ui.label(format!("Kind: {}", pack_kind_label(collection.kind)));
+        if let Some(reference) = &collection.ref_key {
+            ui.label(format!("Ref: {reference}"));
+        }
+
+        if collection.kind == CollectionKind::Source {
+            ui.checkbox(&mut self.show_hidden, "Show hidden stickers");
+            // Manual entry so a source pack can be populated from an opaque ref
+            // even when no curate-from-source flow has been used.
+            ui.horizontal(|ui| {
+                ui.label("Add sticker ref:");
+                ui.text_edit_singleline(&mut self.sticker_ref_input);
+                if ui.button("Add sticker").clicked() {
+                    match StickerRef::new(self.sticker_ref_input.clone()) {
+                        Ok(s) => {
+                            let r = err_str(self.catalog.add_sticker(pack_id, &s));
+                            self.set_status(r);
+                        }
+                        Err(e) => self.set_status(Err(e.to_string())),
+                    }
+                }
+            });
+            self.curation_target_ui(ui);
+        } else {
+            ui.weak("Curated pack — members shown in curated order; source-pack hide flags never apply here.");
+        }
+        ui.separator();
+
+        let stickers = match self.catalog.list_stickers(pack_id) {
+            Ok(stickers) => stickers,
+            Err(e) => {
+                self.set_status(Err(e.to_string()));
+                return;
+            }
+        };
+
+        let mut shown = 0;
+        for entry in &stickers {
+            let hidden = entry.hidden;
+            if collection.kind == CollectionKind::Source && hidden && !self.show_hidden {
+                continue;
+            }
+            shown += 1;
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(entry.sticker.as_str()).monospace());
+                if collection.kind == CollectionKind::Source {
+                    if hidden {
+                        ui.label(egui::RichText::new("hidden").color(egui::Color32::GRAY));
+                        if ui.button("Restore").clicked() {
+                            let r = err_str(self.catalog.set_sticker_hidden(
+                                pack_id,
+                                &entry.sticker,
+                                false,
+                            ));
+                            self.set_status(r);
+                        }
+                    } else if ui.button("Hide").clicked() {
+                        let r = err_str(self.catalog.set_sticker_hidden(
+                            pack_id,
+                            &entry.sticker,
+                            true,
+                        ));
+                        self.set_status(r);
+                    }
+                    if ui.button("Curate →").clicked() {
+                        let r = match self.curation_target {
+                            Some(target) => {
+                                err_str(self.catalog.add_sticker(target, &entry.sticker))
+                            }
+                            None => Err("choose a curated pack target above".to_string()),
+                        };
+                        self.set_status(r);
+                    }
+                } else {
+                    ui.label(format!("pos {}", entry.position));
+                    if ui.button("Remove").clicked() {
+                        let r = err_str(self.catalog.remove_sticker(pack_id, &entry.sticker));
+                        self.set_status(r);
+                    }
+                }
+            });
+        }
+        if shown == 0 {
+            ui.weak("No stickers shown (hidden stickers are filtered out by default).");
+        }
+    }
+
+    fn sample_chat_ui(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Sample chat:");
+            ui.weak(
+                "drag a tile onto a root or folder, or use the save button (right-click also saves)",
+            );
+        });
+        ui.horizontal_wrapped(|ui| {
+            for (index, tile) in sample_tiles().iter().enumerate() {
+                let payload = tile.payload.clone();
+                let save_label = match &payload {
+                    DragPayload::Gif(_) => "Save to GIF root",
+                    DragPayload::Sticker(_) => "Save to Sticker root",
+                };
+                // The label is the drag / right-click surface; the save button stays
+                // outside it so it never intercepts the drag.
+                let resp =
+                    draggable_label_ui(ui, ("sample_tile", index), tile.label, payload.clone());
+                resp.context_menu(|ui| {
+                    if ui.button(save_label).clicked() {
+                        let r = save_sample_tile(&self.catalog, &payload);
+                        self.set_status(r);
+                        ui.close();
+                    }
+                });
+                if ui.button(save_label).clicked() {
+                    let r = save_sample_tile(&self.catalog, &payload);
+                    self.set_status(r);
+                }
+            }
+        });
+    }
+
+    fn root_view(&mut self, ui: &mut egui::Ui, kind: FolderKind) {
+        match kind {
+            FolderKind::Gif => {
+                ui.heading("GIF library root");
+                if let Some(payload) = drop_zone_ui(
+                    ui,
+                    "Drop a GIF here to save it to the GIF root",
+                    &self.catalog,
+                    DropTarget::GifRoot,
+                ) {
+                    self.pending_drops.push((DropTarget::GifRoot, payload));
+                }
+                let gifs = match self.catalog.gifs_in_root() {
+                    Ok(gifs) => gifs,
+                    Err(e) => {
+                        self.set_status(Err(e.to_string()));
+                        Vec::new()
+                    }
+                };
+                ui.separator();
+                if gifs.is_empty() {
+                    ui.weak("No GIFs saved to the root yet.");
+                }
+                for (index, animation) in gifs.iter().enumerate() {
+                    self.saved_gif_row(
+                        ui,
+                        egui::Id::new(("root_gif", index)),
+                        animation,
+                        SavedLocation::Root,
+                    );
+                }
+            }
+            FolderKind::Sticker => {
+                ui.heading("Sticker library root");
+                if let Some(payload) = drop_zone_ui(
+                    ui,
+                    "Drop a sticker here to save it to the sticker root",
+                    &self.catalog,
+                    DropTarget::StickerRoot,
+                ) {
+                    self.pending_drops.push((DropTarget::StickerRoot, payload));
+                }
+                let stickers = match self.catalog.stickers_in_root() {
+                    Ok(stickers) => stickers,
+                    Err(e) => {
+                        self.set_status(Err(e.to_string()));
+                        Vec::new()
+                    }
+                };
+                ui.separator();
+                if stickers.is_empty() {
+                    ui.weak("No stickers saved to the root yet.");
+                }
+                for (index, sticker) in stickers.iter().enumerate() {
+                    self.saved_sticker_row(
+                        ui,
+                        egui::Id::new(("root_sticker", index)),
+                        sticker,
+                        SavedLocation::Root,
+                    );
+                }
+            }
+        }
+    }
+
+    fn saved_gif_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: egui::Id,
+        animation: &AnimationRef,
+        location: SavedLocation,
+    ) {
+        let remove_label = match location {
+            SavedLocation::Root => "Remove from root",
+            SavedLocation::Folder(_) => "Remove from here",
+        };
+        // The label is the drag / right-click surface; buttons stay outside it so
+        // they never intercept the drag.
+        ui.horizontal(|ui| {
+            let resp = draggable_label_ui(
+                ui,
+                id,
+                animation.as_str(),
+                DragPayload::Gif(animation.clone()),
+            );
+            resp.context_menu(|ui| {
+                if ui.button("Save to GIF root").clicked() {
+                    let r = self.catalog.save_gif(animation).map_err(|e| e.to_string());
+                    self.set_status(r);
+                    ui.close();
+                }
+                if ui.button(remove_label).clicked() {
+                    let r = match location {
+                        SavedLocation::Root => self
+                            .catalog
+                            .remove_gif_from_root(animation)
+                            .map_err(|e| e.to_string()),
+                        SavedLocation::Folder(folder) => self
+                            .catalog
+                            .unfile_gif(folder, animation)
+                            .map_err(|e| e.to_string()),
+                    };
+                    self.set_status(r);
+                    ui.close();
+                }
+            });
+            if ui.button("Save to GIF root").clicked() {
+                let r = self.catalog.save_gif(animation).map_err(|e| e.to_string());
+                self.set_status(r);
+            }
+            if ui.button(remove_label).clicked() {
+                let r = match location {
+                    SavedLocation::Root => self
+                        .catalog
+                        .remove_gif_from_root(animation)
+                        .map_err(|e| e.to_string()),
+                    SavedLocation::Folder(folder) => self
+                        .catalog
+                        .unfile_gif(folder, animation)
+                        .map_err(|e| e.to_string()),
+                };
+                self.set_status(r);
+            }
+        });
+    }
+
+    fn saved_sticker_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: egui::Id,
+        sticker: &StickerRef,
+        location: SavedLocation,
+    ) {
+        let remove_label = match location {
+            SavedLocation::Root => "Remove from root",
+            SavedLocation::Folder(_) => "Remove from here",
+        };
+        // The label is the drag / right-click surface; buttons stay outside it so
+        // they never intercept the drag.
+        ui.horizontal(|ui| {
+            let resp = draggable_label_ui(
+                ui,
+                id,
+                sticker.as_str(),
+                DragPayload::Sticker(sticker.clone()),
+            );
+            resp.context_menu(|ui| {
+                if ui.button("Save to Sticker root").clicked() {
+                    let r = self
+                        .catalog
+                        .save_sticker(sticker)
+                        .map_err(|e| e.to_string());
+                    self.set_status(r);
+                    ui.close();
+                }
+                if ui.button(remove_label).clicked() {
+                    let r = match location {
+                        SavedLocation::Root => self
+                            .catalog
+                            .remove_sticker_from_root(sticker)
+                            .map_err(|e| e.to_string()),
+                        SavedLocation::Folder(folder) => self
+                            .catalog
+                            .unfile_sticker_from_folder(folder, sticker)
+                            .map_err(|e| e.to_string()),
+                    };
+                    self.set_status(r);
+                    ui.close();
+                }
+            });
+            if ui.button("Save to Sticker root").clicked() {
+                let r = self
+                    .catalog
+                    .save_sticker(sticker)
+                    .map_err(|e| e.to_string());
+                self.set_status(r);
+            }
+            if ui.button(remove_label).clicked() {
+                let r = match location {
+                    SavedLocation::Root => self
+                        .catalog
+                        .remove_sticker_from_root(sticker)
+                        .map_err(|e| e.to_string()),
+                    SavedLocation::Folder(folder) => self
+                        .catalog
+                        .unfile_sticker_from_folder(folder, sticker)
+                        .map_err(|e| e.to_string()),
+                };
+                self.set_status(r);
+            }
+        });
+    }
+
+    fn clean_up_invalid_selection(&mut self) {
+        if let Some(folder) = self.selected_folder
+            && matches!(
+                self.catalog.folder(folder),
+                Err(fuzzygram::Error::FolderNotFound(_))
+            )
+        {
+            self.selected_folder = None;
+        }
+        if let Some(pack) = self.selected_pack
+            && matches!(
+                self.catalog.collection(pack),
+                Err(fuzzygram::Error::CollectionNotFound(_))
+            )
+        {
+            self.selected_pack = None;
+        }
+    }
+}
+
+impl eframe::App for CatalogApp {
+    fn persist_egui_memory(&self) -> bool {
+        false
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.refresh_trees();
+        self.clean_up_invalid_selection();
+        // Drops are buffered during rendering and applied once, after the frame.
+        self.pending_drops.clear();
+
+        // The sample chat stays visible (non-modal) while the user navigates targets.
+        egui::TopBottomPanel::top("sample_chat").show(ctx, |ui| {
+            egui::ScrollArea::horizontal()
+                .auto_shrink([false, false])
+                .show(ui, |ui| self.sample_chat_ui(ui));
+        });
+
+        // Both panes scroll vertically so deep trees and long sticker lists remain
+        // navigable; the scroll areas never affect the underlying catalog.
+        egui::SidePanel::left("nav")
+            .default_width(340.0)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.nav_panel(ui));
+            });
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    self.show_banner(ui);
+                    if let Some(pack) = self.selected_pack {
+                        self.pack_view(ui, pack);
+                    } else if let Some(root) = self.selected_root {
+                        self.root_view(ui, root);
+                    } else if let Some(folder) = self.selected_folder {
+                        self.folder_view(ui, folder);
+                    } else {
+                        ui.label("Select a media drawer root, folder or pack on the left, or seed the demo.");
+                        ui.horizontal(|ui| {
+                            ui.label("Local metadata only.");
+                            ui.label(
+                                "Use --demo for sample data, or --db PATH for a persistent catalog.",
+                            );
+                        });
+                    }
+                });
+        });
+
+        // Apply any drops collected this frame (read-only rendering never writes).
+        let drops = std::mem::take(&mut self.pending_drops);
+        for (target, payload) in drops {
+            let result = dispatch_drop(&self.catalog, &payload, target);
+            self.set_status(result);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- main
+
+// ---------------------------------------------------------------- Telegram app
+
+/// A connected Telegram slice rendered in its own restrained shell. It never
+/// claims the offline catalog is connected, and labels features that are not
+/// modelled yet (bots/channels until sponsored-message support).
+/// An account slot whose server-side sign-out is in flight (a `logOut` was sent).
+/// The slot is kept in the registry and switcher until the matching session reaches
+/// `authorizationStateClosed`, so removal is never optimistic.
+#[derive(Clone, Copy, Debug)]
+struct PendingRemove {
+    slot: u32,
+    started: Instant,
+    /// Set once the timeout notice has been surfaced, so it is never re-armed each frame.
+    timeout_noted: bool,
+}
+
+/// An account slot whose server-side sign-out is in flight, but which is only
+/// *logged out* (the device is deauthorized) rather than removed: the slot stays
+/// registered and, once `authorizationStateClosed` arrives, its session is recreated
+/// so the sign-in flow appears again. Slot 0 is supported.
+#[derive(Clone, Copy, Debug)]
+struct PendingLogout {
+    slot: u32,
+    started: Instant,
+    /// Set once the timeout notice has been surfaced, so it is never re-armed each frame.
+    timeout_noted: bool,
+}
+
+/// Transient UI state for the Appearance settings section (never persisted).
+#[derive(Default)]
+struct AppearanceUiState {
+    /// Cached system font families, populated lazily the first time the font
+    /// picker is shown (the `fc-list` scan is slow, so it is done once).
+    font_entries: Option<Vec<FontFamilyEntry>>,
+    font_picker: FontPickerState,
+    /// The wallpaper-image path text field.
+    wallpaper_image_path: String,
+    /// A path-free error from the last wallpaper-image Apply.
+    wallpaper_image_error: Option<String>,
+    /// Whether "Reset appearance" has been armed (second confirm shown).
+    reset_arm: bool,
+}
+
+/// A connected multi-account Telegram desktop client.
+///
+/// The app owns a single shared [`TdHub`] transport (one process-wide receive
+/// thread), a persisted [`AccountRegistry`] rooted at the session directory, and
+/// up to [`accounts::MAX_ACCOUNTS`] live [`TelegramSession`]s — one per registered
+/// account slot. Only the active account renders; all accounts are polled each
+/// frame so background accounts keep receiving events and stay correlated.
+struct TelegramApp {
+    /// The shared multi-client transport. `None` only in the fatal startup error
+    /// state (where no session can exist) or in hermetic tests.
+    hub: Option<Arc<TdHub>>,
+    /// Persisted account slots (never holds secrets). The source of truth for the
+    /// active slot and the account cap.
+    registry: AccountRegistry,
+    /// Live sessions keyed by account slot id. Absent for a slot whose client
+    /// failed to start, or which has not been created yet.
+    sessions: BTreeMap<u32, TelegramSession>,
+    /// A fatal startup error (hub/registry), surfaced on the error screen.
+    error: Option<String>,
+    tdlib_path: PathBuf,
+    session_dir: PathBuf,
+    theme: Theme,
+    settings_open: bool,
+    /// Navigation/search state for the settings window sidebar.
+    settings_nav: SettingsNav,
+    /// Ephemeral state for the settings presets/export/import panel.
+    presets_ui: PresetsUi,
+    /// The user-chosen path for saving exported settings JSON.
+    export_path: String,
+    /// Transient display-name edit buffer for the active account's settings row.
+    account_name_edit: String,
+    /// Transient accent-color edit buffer for the active account's settings row.
+    account_color_edit: String,
+    /// The account the account-edit buffers were last loaded for (so they re-load on switch).
+    account_edit_slot: Option<u32>,
+    scale: u16,
+    /// A slot id armed for destructive "remove account" confirmation.
+    remove_arm: Option<u32>,
+    /// Whether the forced-remove confirmation has been armed (second explicit confirm
+    /// shown only after a removal times out).
+    remove_force_arm: bool,
+    /// A slot whose `logOut` is in flight, kept until it reaches `Closed`. While
+    /// set, that account is never removed optimistically and stays in the switcher
+    /// marked "Signing out…".
+    removing: Option<PendingRemove>,
+    /// A slot whose `logOut` is in flight for a *log-out* (not a removal): the slot
+    /// stays registered and its session is recreated on `Closed`. While set, the
+    /// account is marked "Logging out…" in the switcher.
+    logout: Option<PendingLogout>,
+    /// A monotonic counter bumped each time a session is created or recreated for a
+    /// slot. Combined with the slot id it namespaces each session's egui widgets so
+    /// a recreated session (post log-out) never reuses a prior incarnation's widget
+    /// state (which could carry a stale proxy form, active-session selection, or
+    /// half-typed sign-in input).
+    incarnation: u64,
+    /// A transient, human-readable account-management note (auto-cleared).
+    account_notice: Option<(String, Instant)>,
+    /// The base CLI config. Copied per-slot (only `session_dir` differs) so new
+    /// accounts share credentials and library path.
+    base_config: TdConfig,
+    /// Cross-account notification state: per-slot pending badge counts and the global
+    /// sound rate limiter. Never carries message text or sender names.
+    notifier: Notifier,
+    /// The lazily-opened notification sound player. `None` until first needed, and
+    /// stays `None` if the audio device is unavailable (play errors are swallowed,
+    /// never panicked).
+    sound_player: Option<Box<dyn SoundPlayer>>,
+    /// Appearance preferences (density, bubble shape, font, wallpaper). Kept in an
+    /// `Arc` so the active session can be handed a cheap clone every frame.
+    appearance: Arc<AppearancePrefs>,
+    /// The Appearance settings section's transient UI state.
+    appearance_ui: AppearanceUiState,
+    /// Tray preferences (show/minimize/close/start-minimized).
+    tray_prefs: TrayPrefs,
+    /// The running system tray, when it started successfully.
+    tray: Option<Tray>,
+    /// Whether the window is currently visible to the user (drives tray toggle).
+    window_visible: bool,
+    /// Whether the user asked to quit via the tray (bypasses close-to-tray).
+    tray_quit_requested: bool,
+    /// Whether the previous frame reported the window minimized (rising-edge detect).
+    was_minimized: bool,
+    /// Whether the tray start has been attempted at least once (so a missing
+    /// StatusNotifierWatcher is reported once, not every frame).
+    tray_attempted: bool,
+    /// Whether the one-shot start-minimized window state has been applied.
+    tray_visibility_applied: bool,
+    /// Startup preferences (open-on-start and remember-last-chat).
+    startup_prefs: StartupPrefs,
+    /// The last folder/chat per account slot, used only when `remember_last_chat`.
+    last_opened_per_slot: BTreeMap<u32, LastOpened>,
+    /// Slots whose startup resolution has already been applied (once per session
+    /// incarnation; cleared when a session is (re)created).
+    startup_applied: HashSet<u32>,
+    /// Slots that have already been re-seeded from the local-chats store this
+    /// incarnation, so `sync_local_chats` never clones a session's pins every frame.
+    local_chats_seeded: HashSet<u32>,
+    /// Per-account local chat pins/hides, loaded from disk and drained back.
+    local_chats: LocalChatsStore,
+    /// Path for the local chats file (no secrets; never logged).
+    local_chats_path: PathBuf,
+    /// A path-free notice from a failing-closed preference/settings load.
+    prefs_notice: Option<String>,
+}
+
+impl TelegramApp {
+    const THEME_KEY: &str = "telegram_theme";
+    const SCALE_KEY: &str = "telegram_ui_scale";
+    const APPEARANCE_KEY: &str = "telegram_appearance";
+    const TRAY_KEY: &str = "telegram_tray";
+    const STARTUP_KEY: &str = "telegram_startup";
+    const LAST_OPENED_KEY: &str = "telegram_last_opened";
+    const SCALE_RANGE: std::ops::RangeInclusive<u16> = 75..=200;
+
+    fn parse_scale(saved: &str) -> Option<u16> {
+        saved.parse().ok().filter(|n| Self::SCALE_RANGE.contains(n))
+    }
+
+    /// The switcher position selected by a `Ctrl+<digit>` account shortcut.
+    /// `Ctrl+1` → position 0, `Ctrl+2` → position 1, `Ctrl+3` → position 2; any
+    /// other digit (or zero) has no mapping.
+    fn shortcut_position(digit: u32) -> Option<usize> {
+        match digit {
+            1..=3 => Some((digit - 1) as usize),
+            _ => None,
+        }
+    }
+
+    /// The effective theme for an account: its per-account override when valid, else
+    /// the global theme. Unknown slugs and `None` always fall back to `global`.
+    fn resolve_account_theme(account_theme: Option<&str>, global: Theme) -> Theme {
+        account_theme.and_then(Theme::parse).unwrap_or(global)
+    }
+
+    /// The theme currently in effect for the active account: its per-account override
+    /// if set and valid, otherwise the global theme. Never mutates the stored global
+    /// theme, so switching accounts can never corrupt the persisted preference.
+    fn effective_theme(&self) -> Theme {
+        let global = self.theme;
+        let override_theme = self
+            .registry
+            .slots()
+            .iter()
+            .find(|slot| slot.id == self.registry.active())
+            .and_then(|slot| slot.theme.as_deref());
+        Self::resolve_account_theme(override_theme, global)
+    }
+
+    fn new(cc: &eframe::CreationContext, config: TdConfig) -> Self {
+        // Install the Noto Emoji fallback so emoji glyphs render correctly in chat text.
+        // Called at construction (not per frame) so it is registered exactly once; the
+        // lead-owned emoji module does not rely on private-use ranges for structure.
+        ui::emoji::install(&cc.egui_ctx);
+        let theme = cc
+            .storage
+            .and_then(|storage| storage.get_string(Self::THEME_KEY))
+            .and_then(|saved| Theme::parse(&saved))
+            .unwrap_or_default();
+        // The effective theme (account override or global) is installed through
+        // `install_theme` once the registry (and active account) is available,
+        // below. No theme is applied here so startup goes through one path only.
+        let scale = cc
+            .storage
+            .and_then(|storage| storage.get_string(Self::SCALE_KEY))
+            .and_then(|saved| Self::parse_scale(&saved))
+            .unwrap_or(100);
+        cc.egui_ctx.set_zoom_factor(f32::from(scale) / 100.0);
+        cc.egui_ctx
+            .options_mut(|options| options.zoom_with_keyboard = false);
+        let ctx = cc.egui_ctx.clone();
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx.request_repaint());
+        // A fatal startup failure (hub/registry) is surfaced in-app so the user sees
+        // a clear message instead of a silent exit; per-slot failures are non-fatal
+        // and shown as a transient notice while the other accounts keep working.
+        let mut app = match Self::build(&config, wake) {
+            Ok(app) => app,
+            Err(e) => Self {
+                hub: None,
+                registry: AccountRegistry::anchored(&config.session_dir),
+                sessions: BTreeMap::new(),
+                error: Some(e),
+                tdlib_path: config.tdlib_path.clone(),
+                session_dir: config.session_dir.clone(),
+                theme: Theme::default(),
+                settings_open: false,
+                settings_nav: SettingsNav::new(),
+                presets_ui: PresetsUi::new(),
+                export_path: String::new(),
+                account_name_edit: String::new(),
+                account_color_edit: String::new(),
+                account_edit_slot: None,
+                scale: 100,
+                remove_arm: None,
+                remove_force_arm: false,
+                removing: None,
+                logout: None,
+                incarnation: 0,
+                account_notice: None,
+                notifier: Notifier::new(),
+                sound_player: None,
+                appearance: Arc::new(AppearancePrefs::default()),
+                appearance_ui: AppearanceUiState::default(),
+                tray_prefs: TrayPrefs::default(),
+                tray: None,
+                window_visible: true,
+                tray_quit_requested: false,
+                was_minimized: false,
+                tray_attempted: false,
+                tray_visibility_applied: false,
+                startup_prefs: StartupPrefs::default(),
+                last_opened_per_slot: BTreeMap::new(),
+                startup_applied: HashSet::new(),
+                local_chats_seeded: HashSet::new(),
+                local_chats: LocalChatsStore::default(),
+                local_chats_path: config.session_dir.join("local_chats.json"),
+                prefs_notice: None,
+                base_config: config,
+            },
+        };
+        app.theme = theme;
+        app.scale = scale;
+        // Install the effective theme (the active account's override wins, else the
+        // global theme) through the single theme path, so startup matches every
+        // other theme change and a per-account override is never skipped.
+        app.install_theme(&cc.egui_ctx);
+        // Load the persisted appearance/tray/startup/last-opened preferences and the
+        // per-account local-chats store. Every parse fails closed (see the helper).
+        app.load_persisted_prefs(cc.storage);
+        // Apply the persisted font size once at startup. Re-applying it here (rather
+        // than every frame) means the global text styles are never re-multiplied.
+        Self::apply_font_size(&cc.egui_ctx, app.appearance.font_size_pt);
+        // Install the persisted font family, if any. Failure keeps the default fonts
+        // and clears the persisted selection (so a hand-corrupted font never blocks a
+        // future save with a dead value); the path-free notice tells the user why.
+        if let Some(family) = app.appearance.font_family.clone()
+            && let Err(err) = fonts::install(&cc.egui_ctx, Some(&family))
+        {
+            Arc::make_mut(&mut app.appearance).font_family = None;
+            app.prefs_notice = Some(err);
+        }
+        app
+    }
+
+    /// Build the hub, registry and one session per registered account slot.
+    ///
+    /// Hub/registry failures are fatal (returned as `Err`); a failure to start a
+    /// single slot's client is not — it surfaces a transient notice and leaves that
+    /// slot without a session, so the remaining accounts can still be used.
+    fn build(config: &TdConfig, wake: Arc<dyn Fn() + Send + Sync>) -> Result<Self, String> {
+        let registry = AccountRegistry::load(&config.session_dir)?;
+        let hub = TdHub::start(&config.tdlib_path, wake)?;
+        let slots: Vec<u32> = registry.slots().iter().map(|slot| slot.id).collect();
+        let mut sessions = BTreeMap::new();
+        let mut account_notice = None;
+        for id in slots {
+            match registry
+                .config_for(id, config)
+                .and_then(|cfg| hub.create_client(&cfg).map(|client| (cfg, client)))
+            {
+                Ok((cfg, client)) => {
+                    sessions.insert(id, TelegramSession::new(Box::new(client), &cfg));
+                }
+                Err(e) => {
+                    account_notice =
+                        Some((format!("Account {id} could not start: {e}"), Instant::now()));
+                }
+            }
+        }
+        Ok(Self {
+            hub: Some(hub),
+            registry,
+            sessions,
+            error: None,
+            tdlib_path: config.tdlib_path.clone(),
+            session_dir: config.session_dir.clone(),
+            theme: Theme::default(),
+            settings_open: false,
+            settings_nav: SettingsNav::new(),
+            presets_ui: PresetsUi::new(),
+            export_path: String::new(),
+            account_name_edit: String::new(),
+            account_color_edit: String::new(),
+            account_edit_slot: None,
+            scale: 100,
+            remove_arm: None,
+            remove_force_arm: false,
+            removing: None,
+            logout: None,
+            incarnation: 0,
+            account_notice,
+            notifier: Notifier::new(),
+            sound_player: None,
+            appearance: Arc::new(AppearancePrefs::default()),
+            appearance_ui: AppearanceUiState::default(),
+            tray_prefs: TrayPrefs::default(),
+            tray: None,
+            window_visible: true,
+            tray_quit_requested: false,
+            was_minimized: false,
+            tray_attempted: false,
+            tray_visibility_applied: false,
+            startup_prefs: StartupPrefs::default(),
+            last_opened_per_slot: BTreeMap::new(),
+            startup_applied: HashSet::new(),
+            local_chats_seeded: HashSet::new(),
+            local_chats: LocalChatsStore::default(),
+            local_chats_path: config.session_dir.join("local_chats.json"),
+            prefs_notice: None,
+            base_config: config.clone(),
+        })
+    }
+
+    /// Poll every connected account and record any newly-discovered identity into
+    /// the persisted registry. Called once per frame before any UI renders.
+    fn poll_accounts(&mut self) {
+        let now = Instant::now();
+        if self
+            .account_notice
+            .as_ref()
+            .is_some_and(|(_, till)| now >= *till)
+        {
+            self.account_notice = None;
+        }
+        // Collect discovered identities first, then apply them after releasing the
+        // mutable session borrow so we never hold `sessions` and `registry` mutably
+        // at the same time.
+        let ids: Vec<u32> = self.sessions.keys().copied().collect();
+        let mut identities = Vec::new();
+        for id in ids {
+            if let Some(session) = self.sessions.get_mut(&id) {
+                session.poll();
+                if let Some(account) = session.account_id {
+                    let uid = account.as_i64();
+                    let label = session.self_label();
+                    let known = self.registry.slots().iter().any(|slot| {
+                        slot.id == id
+                            && slot.user_id == Some(uid)
+                            && (label.is_none() || slot.label == label)
+                    });
+                    if !known {
+                        identities.push((id, uid, label));
+                    }
+                }
+            }
+        }
+        for (id, uid, label) in identities {
+            if self.registry.record_identity(id, uid, label).is_ok() {
+                self.commit_registry();
+            }
+        }
+        // After polling, advance any in-flight account sign-out; a session that has
+        // reached Closed is finalized now that its state is current.
+        self.tick_remove();
+        // Likewise advance any in-flight log-out (not removal): recreate the session
+        // once Closed, keeping the slot registered.
+        self.tick_logout();
+    }
+
+    /// Build a session for `config`. In production this creates a real client on
+    /// the shared hub; the `None` hub branch only occurs in the fatal error state
+    /// or in hermetic tests.
+    fn make_session(&self, config: &TdConfig) -> Result<TelegramSession, String> {
+        match &self.hub {
+            Some(hub) => {
+                let client = hub.create_client(config)?;
+                Ok(TelegramSession::new(Box::new(client), config))
+            }
+            None => self.make_test_session(config),
+        }
+    }
+
+    #[cfg(test)]
+    fn make_test_session(&self, config: &TdConfig) -> Result<TelegramSession, String> {
+        // No native library available in tests: build the session from a fake
+        // client so adding/removing accounts stays hermetic and offline.
+        let client = Box::new(test_client::FakeClient::new());
+        Ok(TelegramSession::new(client, config))
+    }
+
+    #[cfg(not(test))]
+    fn make_test_session(&self, _config: &TdConfig) -> Result<TelegramSession, String> {
+        // The hub is always present in production, so this only trips in the
+        // fatal error state (where adding an account cannot create a client).
+        Err("Network transport unavailable.".to_string())
+    }
+
+    /// A human-readable switcher label for `id`: the stored label, the discovered
+    /// user id, or a generic slot name.
+    fn account_label(&self, id: u32) -> String {
+        // Honors a custom display name first, then the recorded identity label, then a
+        // stable "Account N" fallback (see AccountRegistry::display_label).
+        self.registry.display_label(id)
+    }
+
+    /// The total unread count for the session in slot `id`. Because each account
+    /// owns a distinct session, this is inherently isolated to that account.
+    fn total_unread(&self, id: u32) -> i64 {
+        self.sessions
+            .get(&id)
+            .map(TelegramSession::total_unread)
+            .unwrap_or(0)
+    }
+
+    /// The switcher entry text for `id`: the account label, marked "Signing out…"
+    /// while a server-side sign-out is in flight, plus the unread badge.
+    fn account_switcher_text(&self, id: u32) -> String {
+        let label = self.account_label(id);
+        let mut text = if self.removing.is_some_and(|r| r.slot == id) {
+            format!("{label} · Signing out…")
+        } else if self.logout.is_some_and(|l| l.slot == id) {
+            format!("{label} · Logging out…")
+        } else {
+            label
+        };
+        let unread = self.total_unread(id);
+        let pending = self.notifier.pending(id) as i64;
+        let badge = unread + pending;
+        if badge > 0 {
+            text = format!("{text} ({badge})");
+        }
+        text
+    }
+
+    /// Switch the active account. Mutates only the registry's active slot; every
+    /// session (including the previously-active one) is left untouched so switching
+    /// never loses or resets another account's state.
+    fn switch_account(&mut self, id: u32) {
+        if self.registry.active() == id {
+            return;
+        }
+        if self.registry.set_active(id).is_ok() {
+            self.remove_arm = None;
+            // Viewing the account clears its pending notification badge.
+            self.notifier.clear(id);
+        }
+        self.set_notice(format!("Switched to account {}.", self.account_label(id)));
+        // Persist after the notice so a read-only failure can surface instead of
+        // being hidden by the (presumably successful) switch message.
+        self.commit_registry();
+    }
+
+    /// Register a new account slot, create its backing directory and start its
+    /// session. Refuses to exceed [`accounts::MAX_ACCOUNTS`] and rolls the slot
+    /// registration back if the client cannot be created.
+    fn add_account(&mut self) -> Result<u32, String> {
+        let slot = self.registry.add_slot()?;
+        let cfg = match self.registry.config_for(slot.id, &self.base_config) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                let _ = self.registry.remove_slot(slot.id);
+                self.commit_registry();
+                return Err(e);
+            }
+        };
+        match self.make_session(&cfg) {
+            Ok(session) => {
+                // A new account session is a fresh incarnation: its egui widgets must
+                // never collide with a prior one.
+                self.incarnation = self.incarnation.wrapping_add(1);
+                self.sessions.insert(slot.id, session);
+                // A fresh session resolves its own startup target once.
+                self.startup_applied.remove(&slot.id);
+                self.commit_registry();
+                Ok(slot.id)
+            }
+            Err(e) => {
+                let _ = self.registry.remove_slot(slot.id);
+                self.commit_registry();
+                Err(e)
+            }
+        }
+    }
+
+    /// Begin a server-side sign-out for `id`: ask its session to `logOut`, then
+    /// keep the slot registered and marked "Signing out…" in the switcher until the
+    /// server accepts the sign-out (the session reaches `authorizationStateLoggingOut`
+    /// then `Closed`), or the user retries / force-removes from a second armed
+    /// confirm after a timeout. Fail closed: with no live session, or a session that
+    /// closes without ever logging out, the slot is kept and the user is offered
+    /// Retry/Keep rather than having local data deleted on a guess.
+    fn begin_remove(&mut self, id: u32) -> Result<(), String> {
+        if id == 0 {
+            return Err("Slot 0 is the root account and cannot be removed.".to_string());
+        }
+        let label = self.account_label(id);
+        if self.registry.slots().iter().all(|slot| slot.id != id) {
+            return Err(format!("Unknown account slot {id}."));
+        }
+        // One pending account change at a time: never overlap a remove with a
+        // log-out, and never start a remove for a different slot while one is on the
+        // same slot (re-arming the same slot is allowed, e.g. a Retry).
+        if self.logout.is_some() {
+            return Err(
+                "Another account change is in progress; wait for it to finish.".to_string(),
+            );
+        }
+        if self.removing.is_some_and(|r| r.slot != id) {
+            return Err(
+                "Another account change is in progress; wait for it to finish.".to_string(),
+            );
+        }
+        // Ask the session to sign out. Even with no live session there is nothing to
+        // wait for, but we still keep the slot (fail closed) rather than deleting
+        // local data we cannot confirm was ever signed out.
+        if let Some(session) = self.sessions.get_mut(&id) {
+            session.request_log_out();
+        }
+        self.removing = Some(PendingRemove {
+            slot: id,
+            started: Instant::now(),
+            timeout_noted: false,
+        });
+        self.remove_arm = None;
+        self.remove_force_arm = false;
+        self.set_notice(format!("Signing out account {label}…"));
+        Ok(())
+    }
+
+    /// Advance an in-flight sign-out. Once the account's session has both been
+    /// accepted by the server (LoggingOut observed) and reached `Closed`, it is
+    /// finalized and its directory deleted. A timeout is surfaced once as a notice
+    /// so the user can retry or force-remove from the armed confirmation modal.
+    fn tick_remove(&mut self) {
+        const REMOVE_TIMEOUT: Duration = Duration::from_secs(5);
+        let Some(pr) = self.removing else {
+            return;
+        };
+        let finished = match self.sessions.get(&pr.slot) {
+            // Fail closed: only delete the slot directory once the server accepted
+            // the sign-out. A merely-crashed `Closed` session (never saw LoggingOut)
+            // keeps the slot so the user can retry or force-remove.
+            Some(session) => {
+                session.logout_completed() && matches!(session.state.auth, AuthState::Closed)
+            }
+            // No live session: nothing to observe, so keep the slot until the user
+            // retries or force-removes.
+            None => false,
+        };
+        if finished {
+            if let Err(e) = self.remove_account(pr.slot) {
+                // Never loop: clear the pending removal and surface the error.
+                self.removing = None;
+                self.set_notice(format!(
+                    "Could not remove account {}: {e}",
+                    self.account_label(pr.slot)
+                ));
+            }
+            return;
+        }
+        if Instant::now() >= pr.started + REMOVE_TIMEOUT && !pr.timeout_noted {
+            self.removing = Some(PendingRemove {
+                timeout_noted: true,
+                ..pr
+            });
+            self.set_notice(format!(
+                "Account {} is taking a while to sign out — retry or force remove.",
+                self.account_label(pr.slot)
+            ));
+        }
+    }
+
+    /// Begin a server-side log-out for `id` (any slot, including slot 0): ask its
+    /// session to `logOut`, then wait for `authorizationStateClosed` before recreating
+    /// a fresh session for the same slot directory so it shows the sign-in flow again.
+    /// The slot stays registered and its recorded identity is cleared. If the slot has
+    /// no live session there is nothing to wait for, so it is recreated immediately.
+    fn begin_logout(&mut self, id: u32) -> Result<(), String> {
+        let label = self.account_label(id);
+        if self.registry.slots().iter().all(|slot| slot.id != id) {
+            return Err(format!("Unknown account slot {id}."));
+        }
+        // One pending account change at a time: refuse a log-out while a removal is
+        // in flight, or while another slot is already logging out (re-arming the same
+        // slot stays allowed).
+        if self.removing.is_some() {
+            return Err(
+                "Another account change is in progress; wait for it to finish.".to_string(),
+            );
+        }
+        if self.logout.is_some_and(|l| l.slot != id) {
+            return Err(
+                "Another account change is in progress; wait for it to finish.".to_string(),
+            );
+        }
+        if let Some(session) = self.sessions.get_mut(&id) {
+            session.request_log_out();
+        } else {
+            self.recreate_session(id);
+            self.logout = None;
+            return Ok(());
+        }
+        self.logout = Some(PendingLogout {
+            slot: id,
+            started: Instant::now(),
+            timeout_noted: false,
+        });
+        self.set_notice(format!("Logging out account {label}…"));
+        Ok(())
+    }
+
+    /// Advance an in-flight log-out. Once the account's session reaches
+    /// `authorizationStateClosed` (or there is no session), the slot's session is
+    /// recreated and the recorded identity cleared, keeping the slot registered. A
+    /// timeout is surfaced once as a notice so the user can retry from settings.
+    fn tick_logout(&mut self) {
+        const LOGOUT_TIMEOUT: Duration = Duration::from_secs(5);
+        let Some(pl) = self.logout else {
+            return;
+        };
+        let finished = match self.sessions.get(&pl.slot) {
+            Some(session) => matches!(session.state.auth, AuthState::Closed),
+            None => true,
+        };
+        if finished {
+            let label = self.account_label(pl.slot);
+            self.recreate_session(pl.slot);
+            self.logout = None;
+            self.set_notice(format!("Logged out account {label}."));
+            return;
+        }
+        if Instant::now() >= pl.started + LOGOUT_TIMEOUT && !pl.timeout_noted {
+            self.logout = Some(PendingLogout {
+                timeout_noted: true,
+                ..pl
+            });
+            self.set_notice(format!(
+                "Account {} is taking a while to log out — retry from Settings.",
+                self.account_label(pl.slot)
+            ));
+        }
+    }
+
+    /// Clear every piece of local, per-slot state for `id` (local pins/hidden chats,
+    /// per-chat wallpapers, the remembered last-opened position) and persist the
+    /// local-chats store. Used on logout and on removal so a fresh sign-in never
+    /// inherits a prior account's local state. The wallpaper document, last-opened
+    /// map and startup flags are persisted on the next `save()`.
+    ///
+    /// TODO(startup): after the session lane lands the `is_authenticated`-style
+    /// user-id accessor, bind the verified user id alongside `last_opened` so an
+    /// identity change on the same slot invalidates the remembered position. For now
+    /// clearing on logout/removal is the safe (fail-closed) binding.
+    fn clear_slot_local_state(&mut self, id: u32) {
+        let key = id.to_string();
+        // Clear the slot's local pins/hidden chats. `LocalChatsStore::remove_slot` is
+        // test-only in the store, so instead overwrite the entry with an empty set
+        // (the leftover empty key re-loads as "no local pins" and is harmless).
+        if self.local_chats.slot(&key).is_some() {
+            *self.local_chats.slot_mut(&key) = LocalChats::default();
+            let _ = self.local_chats.save(&self.local_chats_path);
+        }
+        let prefix = format!("{key}:");
+        Arc::make_mut(&mut self.appearance)
+            .chat_wallpapers
+            .retain(|k, _| !k.starts_with(&prefix));
+        self.last_opened_per_slot.remove(&id);
+        self.startup_applied.remove(&id);
+        self.local_chats_seeded.remove(&id);
+    }
+
+    /// Drop the session in slot `id` (if any) and start a fresh one for the same slot
+    /// directory, so a logged-out account shows the sign-in flow again. Clears the
+    /// slot's recorded identity and saves. The slot stays registered.
+    fn recreate_session(&mut self, id: u32) {
+        // A logout is an identity change: drop the old session's local per-slot state
+        // before the replacement is created (see [`Self::clear_slot_local_state`]).
+        self.clear_slot_local_state(id);
+        let cfg = match self.registry.config_for(id, &self.base_config) {
+            Ok(cfg) => cfg,
+            Err(_) => return,
+        };
+        // Drop the old (Closed / dead) session first so its client closes and
+        // unregisters before the replacement is created for the same slot dir.
+        self.sessions.remove(&id);
+        // A recreated (sign-in-again) session is a fresh incarnation: namespacing its
+        // widgets by (slot, incarnation) keeps a stale proxy/form from a prior
+        // incarnation out of the new one.
+        self.incarnation = self.incarnation.wrapping_add(1);
+        if let Ok(session) = self.make_session(&cfg) {
+            self.sessions.insert(id, session);
+        }
+        // A fresh session must resolve its own startup target once (also cleared
+        // above, but kept explicit so the intent is clear).
+        self.startup_applied.remove(&id);
+        if self.registry.clear_identity(id).is_ok() {
+            self.commit_registry();
+        }
+    }
+
+    /// Finalize removal: drop the session (gracefully closing the TDLib client,
+    /// which unregisters from the hub, and closing the account catalog), delete the
+    /// slot's private backing directory, then unregister the slot and save. Falls
+    /// back to slot 0 if the active slot was removed. Refuses slot 0, so the last
+    /// account can never be dropped. Clears any pending sign-out state.
+    fn remove_account(&mut self, id: u32) -> Result<(), String> {
+        if id == 0 {
+            return Err("Slot 0 is the root account and cannot be removed.".to_string());
+        }
+        let label = self.account_label(id);
+        // Drop the session first so TdClient::Drop shuts the client down and
+        // unregisters it from the hub, and the catalog handle is closed, before the
+        // slot's directory is touched.
+        self.sessions.remove(&id);
+        // The slot is gone for good: clear its local per-slot state too.
+        self.clear_slot_local_state(id);
+        let dir = self
+            .registry
+            .slots()
+            .iter()
+            .find(|slot| slot.id == id)
+            .map(|slot| self.registry.root().join(&slot.dir));
+        // Delete the backing directory while the slot is still registered so the
+        // root-escape guard applies. A directory already gone externally is not
+        // fatal to the registry state.
+        if let Some(dir) = dir
+            && dir.exists()
+            && let Err(e) = self.registry.delete_slot_dir(id)
+        {
+            self.account_notice = Some((
+                format!("Could not remove account {id} data: {e}"),
+                Instant::now(),
+            ));
+        }
+        self.registry.remove_slot(id)?;
+        self.commit_registry();
+        self.removing = None;
+        self.remove_arm = None;
+        self.remove_force_arm = false;
+        self.set_notice(format!("Removed account {label}."));
+        Ok(())
+    }
+
+    fn set_notice(&mut self, text: String) {
+        self.account_notice = Some((text, Instant::now() + Duration::from_secs(4)));
+    }
+
+    /// Persist the account registry through the single commit path. On failure
+    /// (including the read-only startup fallback, or an I/O error) it surfaces a
+    /// notice so the user knows the change will not survive a restart.
+    fn commit_registry(&mut self) {
+        if let Err(err) = self.registry.save() {
+            self.set_notice(err);
+        }
+    }
+
+    /// Install the effective theme for the active account through the single
+    /// theme path. The per-account override wins when present; otherwise the
+    /// global theme is applied. Never installs the global theme over an active
+    /// override, and `ctx` is always the current egui context.
+    fn install_theme(&mut self, ctx: &egui::Context) {
+        self.effective_theme().apply(ctx);
+    }
+
+    /// Load the persistence-backed preferences (appearance, tray, startup,
+    /// last-opened) and the per-account local-chats store. Every parse fails closed:
+    /// a corrupt or incompatible document falls back to [`Default`] and records a
+    /// path-free notice rather than aborting startup. Never reads or logs secrets.
+    fn load_persisted_prefs(&mut self, storage: Option<&dyn eframe::Storage>) {
+        if let Some(json) = storage.and_then(|s| s.get_string(Self::APPEARANCE_KEY)) {
+            let (prefs, err) = AppearancePrefs::from_json(&json);
+            if let Some(err) = err {
+                self.prefs_notice = Some(err);
+            }
+            self.appearance = Arc::new(prefs);
+        }
+        // Never echo a stored wallpaper path into the text field (host paths must not
+        // appear in the UI); the "Choose image…" field always starts empty. A set
+        // custom-image state is indicated by the "Custom image set" label instead.
+        self.appearance_ui.wallpaper_image_path.clear();
+        if let Some(json) = storage.and_then(|s| s.get_string(Self::TRAY_KEY)) {
+            self.tray_prefs = TrayPrefs::from_json(&json);
+        }
+        if let Some(json) = storage.and_then(|s| s.get_string(Self::STARTUP_KEY)) {
+            self.startup_prefs = serde_json::from_str(&json).unwrap_or_default();
+        }
+        if let Some(json) = storage.and_then(|s| s.get_string(Self::LAST_OPENED_KEY)) {
+            self.last_opened_per_slot = serde_json::from_str(&json).unwrap_or_default();
+        }
+        // Local chats: loaded from the session directory (never from the app store).
+        self.local_chats_path = self.session_dir.join("local_chats.json");
+        let (store, err) = LocalChatsStore::load(&self.local_chats_path);
+        if let Some(err) = err {
+            self.prefs_notice = Some(err);
+        }
+        self.local_chats = store;
+    }
+
+    /// Persist every preference document into `storage`. Serialization cannot fail
+    /// for the bool-only tray doc; any other failure fails closed to its default.
+    fn persist_prefs_into(&self, storage: &mut dyn eframe::Storage) {
+        storage.set_string(Self::THEME_KEY, self.theme.id().to_owned());
+        storage.set_string(Self::SCALE_KEY, self.scale.to_string());
+        storage.set_string(Self::APPEARANCE_KEY, self.appearance.to_json());
+        storage.set_string(Self::TRAY_KEY, self.tray_prefs.to_json());
+        storage.set_string(
+            Self::STARTUP_KEY,
+            serde_json::to_string(&self.startup_prefs).unwrap_or_default(),
+        );
+        storage.set_string(
+            Self::LAST_OPENED_KEY,
+            serde_json::to_string(&self.last_opened_per_slot).unwrap_or_default(),
+        );
+    }
+
+    /// Render the account switcher in the status bar. Shows a per-account label
+    /// with its unread badge, an add button (gated by the cap) and a remove button
+    /// (only when more than one account exists, so the last is never removable).
+    fn account_switcher_ui(&mut self, ui: &mut egui::Ui) {
+        let active = self.registry.active();
+        let mut chosen = active;
+        // Show a color dot (when the account has an accent color) next to the label,
+        // both in the collapsed selector and in each dropdown item.
+        let accent = |id| {
+            self.registry
+                .color_rgb(id)
+                .map(|[r, g, b]| egui::Color32::from_rgb(r, g, b))
+        };
+        if let Some(color) = accent(active) {
+            egui::ComboBox::from_id_salt("account-switcher")
+                .selected_text(
+                    egui::RichText::new(format!("● {}", self.account_switcher_text(active)))
+                        .color(color),
+                )
+                .show_ui(ui, |ui| {
+                    for slot in self.registry.slots().to_vec() {
+                        let dot = match accent(slot.id) {
+                            Some(c) => egui::RichText::new("●").color(c),
+                            None => egui::RichText::new("○"),
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(dot);
+                            ui.selectable_value(
+                                &mut chosen,
+                                slot.id,
+                                self.account_switcher_text(slot.id),
+                            );
+                        });
+                    }
+                });
+        } else {
+            egui::ComboBox::from_id_salt("account-switcher")
+                .selected_text(self.account_switcher_text(active))
+                .show_ui(ui, |ui| {
+                    for slot in self.registry.slots().to_vec() {
+                        let dot = match accent(slot.id) {
+                            Some(c) => egui::RichText::new("●").color(c),
+                            None => egui::RichText::new("○"),
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(dot);
+                            ui.selectable_value(
+                                &mut chosen,
+                                slot.id,
+                                self.account_switcher_text(slot.id),
+                            );
+                        });
+                    }
+                });
+        }
+        if chosen != active {
+            self.switch_account(chosen);
+            // The new account's per-account theme (or the global fallback) takes
+            // effect immediately through the single theme path; the store is not
+            // re-saved (switch already saved).
+            self.install_theme(ui.ctx());
+        }
+        // Add is allowed only while under the hard cap.
+        if (self.registry.slots().len() as u32) < accounts::MAX_ACCOUNTS && ui.button("+").clicked()
+        {
+            match self.add_account() {
+                Ok(id) => self.set_notice(format!("Added account {id}.")),
+                Err(e) => self.set_notice(e),
+            }
+        }
+        // Remove is armed (destructive confirmation) and only offered for a
+        // non-root account when there is more than one account, so the single
+        // remaining account (always slot 0) is never dropped. While any account
+        // change (remove/log-out) is in flight, the remove button is disabled, so a
+        // second destructive action is never queued — except for the slot being
+        // removed, so the in-flight modal (Retry / Force remove / Keep) stays
+        // reachable.
+        let removal_here = self.removing.is_some_and(|r| r.slot == active);
+        let disable_remove = (self.removing.is_some() || self.logout.is_some()) && !removal_here;
+        if disable_remove {
+            ui.add_enabled(false, egui::Button::new("−"))
+                .on_disabled_hover_text("An account change is in progress.");
+        } else if self.registry.slots().len() > 1 && active != 0 && ui.button("−").clicked() {
+            self.remove_arm = Some(active);
+        }
+        if let Some((text, _)) = &self.account_notice {
+            ui.weak(text);
+        }
+    }
+
+    /// The armed remove-account confirmation modal.
+    fn remove_confirm_ui(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.remove_arm else {
+            return;
+        };
+        let label = self.account_label(id);
+        // A sign-out already in flight means this is the retry/force/keep prompt.
+        let in_progress = self.removing.is_some_and(|r| r.slot == id);
+        let mut close = false;
+        let modal = egui::Modal::new(egui::Id::new("account-remove-confirm")).show(ctx, |ui| {
+            ui.set_max_width(340.0);
+            if in_progress {
+                ui.heading("Signing out");
+                ui.label(format!(
+                    "Account {label} is signing out on Telegram's servers."
+                ));
+                // Only after the sign-out has timed out can the user force-remove.
+                let timed_out = self
+                    .removing
+                    .is_some_and(|r| r.slot == id && r.timeout_noted);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Retry").clicked() {
+                        if let Err(e) = self.begin_remove(id) {
+                            self.set_notice(e);
+                        }
+                        close = true;
+                    }
+                    if timed_out {
+                        // Force remove is destructive to local data, so it needs a second
+                        // explicit confirmation. Only shown once the sign-out has timed out.
+                        if !self.remove_force_arm {
+                            if ui.button("Force remove").clicked() {
+                                self.remove_force_arm = true;
+                            }
+                        } else {
+                            ui.weak("Deletes local data; the server session may stay active.");
+                            if ui
+                                .button(egui::RichText::new("Confirm force remove").strong())
+                                .clicked()
+                            {
+                                if let Err(e) = self.remove_account(id) {
+                                    self.set_notice(format!(
+                                        "Could not remove account {label}: {e}"
+                                    ));
+                                }
+                                close = true;
+                            }
+                        }
+                    }
+                    if ui.button("Keep").clicked() {
+                        self.removing = None;
+                        self.remove_force_arm = false;
+                        self.set_notice(format!("Kept account {label}."));
+                        close = true;
+                    }
+                });
+            } else {
+                ui.heading("Remove account");
+                ui.label(format!("Disconnect and forget account {label}?"));
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                    if ui.button(egui::RichText::new("Remove").strong()).clicked() {
+                        if let Err(e) = self.begin_remove(id) {
+                            self.set_notice(format!("Could not remove account {label}: {e}"));
+                        }
+                        close = true;
+                    }
+                });
+            }
+        });
+        if close || modal.should_close() {
+            self.remove_arm = None;
+            self.remove_force_arm = false;
+        }
+    }
+
+    /// A hermetic constructor used by unit tests: no native hub, a caller-provided
+    /// registry and session map. Exercises the account-management logic offline.
+    #[cfg(test)]
+    fn new_for_test(
+        registry: AccountRegistry,
+        sessions: BTreeMap<u32, TelegramSession>,
+        base_config: TdConfig,
+    ) -> Self {
+        let session_dir = registry.root().to_path_buf();
+        let local_chats_path = session_dir.join("local_chats.json");
+        let mut app = Self {
+            hub: None,
+            registry,
+            sessions,
+            error: None,
+            tdlib_path: PathBuf::new(),
+            session_dir,
+            theme: Theme::default(),
+            settings_open: false,
+            settings_nav: SettingsNav::new(),
+            presets_ui: PresetsUi::new(),
+            export_path: String::new(),
+            account_name_edit: String::new(),
+            account_color_edit: String::new(),
+            account_edit_slot: None,
+            scale: 100,
+            remove_arm: None,
+            remove_force_arm: false,
+            removing: None,
+            logout: None,
+            incarnation: 0,
+            account_notice: None,
+            notifier: Notifier::new(),
+            sound_player: None,
+            appearance: Arc::new(AppearancePrefs::default()),
+            appearance_ui: AppearanceUiState::default(),
+            tray_prefs: TrayPrefs::default(),
+            tray: None,
+            window_visible: true,
+            tray_quit_requested: false,
+            was_minimized: false,
+            tray_attempted: false,
+            tray_visibility_applied: false,
+            startup_prefs: StartupPrefs::default(),
+            last_opened_per_slot: BTreeMap::new(),
+            startup_applied: HashSet::new(),
+            local_chats_seeded: HashSet::new(),
+            local_chats: LocalChatsStore::default(),
+            local_chats_path,
+            prefs_notice: None,
+            base_config,
+        };
+        // Load the local-chats store (and any defaults) from the session dir. No
+        // app storage is available in tests, so only the filesystem-backed parts
+        // (local chats) are read here.
+        app.load_persisted_prefs(None);
+        app
+    }
+
+    fn settings_ui(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+        let previous_theme = self.theme;
+        let previous_scale = self.scale;
+        let theme_ids = self.theme_ids();
+        // A logout confirmed inside a row is deferred until after the modal closure,
+        // because `begin_logout` needs `&mut self` after the session borrow ends.
+        let mut logout_slot: Option<u32> = None;
+        let mut close = false;
+        // Size the modal from the window so every section fits: ~90% of the content
+        // area, capped for very large screens, with a floor for small windows.
+        let screen = ctx.content_rect();
+        let modal_w = (screen.width() * 0.9).clamp(360.0, 1280.0);
+        let modal_h = (screen.height() * 0.85).clamp(320.0, 960.0);
+        let modal = egui::Modal::new(egui::Id::new("telegram-settings")).show(ctx, |ui| {
+            ui.set_width(modal_w);
+            ui.heading("Settings");
+            ui.separator();
+            // Leave room for the heading and the Done row.
+            let body_h = (modal_h - 90.0).max(200.0);
+            ui.horizontal(|ui| {
+                ui.set_height(body_h);
+                // Left: searchable sidebar.
+                ui.vertical(|ui| {
+                    ui.set_width((modal_w * 0.24).clamp(160.0, 260.0));
+                    ui.set_height(body_h);
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            // The sidebar owns the query + section selection; any row
+                            // click is reflected directly in `settings_nav`.
+                            let _ = SettingsNav::show_sidebar(ui, &mut self.settings_nav);
+                        });
+                });
+                ui.separator();
+                // Right: sectioned rows, gated by `entry_visible`.
+                ui.vertical(|ui| {
+                    ui.set_height(body_h);
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.settings_rows_ui(ui, &theme_ids, &mut logout_slot);
+                        });
+                });
+            });
+            ui.separator();
+            if ui.button("Done").clicked() {
+                close = true;
+            }
+        });
+        if self.theme != previous_theme {
+            // Install the effective theme: if the active account has a per-account
+            // override, the changed global theme must not override it.
+            self.install_theme(ctx);
+        }
+        if self.scale != previous_scale {
+            ctx.set_zoom_factor(f32::from(self.scale) / 100.0);
+        }
+        if let Some(id) = logout_slot {
+            if let Err(e) = self.begin_logout(id) {
+                self.set_notice(e);
+            } else {
+                close = true;
+            }
+        }
+        if close || modal.should_close() {
+            self.settings_open = false;
+        }
+    }
+
+    /// The allowed theme id slugs (for validating per-account overrides and imports).
+    fn theme_ids(&self) -> Vec<&'static str> {
+        Theme::ALL.iter().map(|theme| theme.id()).collect()
+    }
+
+    /// Build a settings snapshot from the live registry, theme and scale. Proxy
+    /// auto-switch is account-scoped on the active session; with no live session it
+    /// reports the default (off). Never carries secrets.
+    fn settings_snapshot(&self) -> SettingsSnapshot {
+        let mut accounts = Vec::new();
+        for slot in self.registry.slots() {
+            accounts.push(settings_presets::AccountLook {
+                slot_id: slot.id,
+                name: slot.display_name.clone(),
+                color: slot.color.clone(),
+                theme: slot.theme.clone(),
+                muted: Some(slot.notify_muted),
+                sound: slot.sound.clone(),
+            });
+        }
+        let proxy = self
+            .sessions
+            .get(&self.registry.active())
+            .map(TelegramSession::proxy_auto_switch)
+            .unwrap_or(false);
+        SettingsSnapshot {
+            version: settings_presets::SNAPSHOT_VERSION,
+            theme: Some(self.theme.id().to_string()),
+            ui_scale: Some(u32::from(self.scale)),
+            accounts,
+            proxy: Some(settings_presets::ProxyPrefs { auto_switch: proxy }),
+        }
+    }
+
+    /// Apply a confirmed snapshot, consuming the same validated change set
+    /// ([`settings_presets::plan_patch`]) the preview was built from, so Apply can
+    /// never diverge from what the user saw. Fields the import leaves omitted
+    /// (None) are left unchanged; unknown slots are skipped. Theme is installed
+    /// through the single theme path, and any registry setter error is reported.
+    fn apply_settings_snapshot(&mut self, snapshot: &SettingsSnapshot, ctx: &egui::Context) {
+        let current = self.settings_snapshot();
+        let patch = settings_presets::plan_patch(&current, snapshot);
+        let theme_ids = self.theme_ids();
+        let mut setter_errors = Vec::new();
+
+        if let Some(theme) = patch.theme.as_deref()
+            && let Some(theme) = Theme::parse(theme)
+        {
+            self.theme = theme;
+        }
+        if let Some(scale) = patch.ui_scale {
+            self.scale =
+                scale.clamp(settings_presets::SCALE_MIN, settings_presets::SCALE_MAX) as u16;
+        }
+        // Proxy auto-switch is account-scoped on the active session; apply it there so
+        // an imported/confirmed snapshot's flag takes effect immediately.
+        if let Some(auto_switch) = patch.proxy_auto_switch
+            && let Some(session) = self.sessions.get_mut(&self.registry.active())
+        {
+            session.set_proxy_auto_switch(auto_switch);
+        }
+        for account in &patch.accounts {
+            if let Some(name) = &account.name
+                && let Err(e) = self.registry.set_display_name(account.slot_id, Some(name))
+            {
+                setter_errors.push(e);
+            }
+            if let Some(color) = &account.color
+                && let Err(e) = self.registry.set_color(account.slot_id, Some(color))
+            {
+                setter_errors.push(e);
+            }
+            if let Some(theme) = &account.theme
+                && let Err(e) = self
+                    .registry
+                    .set_theme(account.slot_id, Some(theme), &theme_ids)
+            {
+                setter_errors.push(e);
+            }
+            if let Some(muted) = account.muted
+                && let Err(e) = self.registry.set_notify_muted(account.slot_id, muted)
+            {
+                setter_errors.push(e);
+            }
+            if let Some(sound) = &account.sound
+                && let Err(e) = self.registry.set_sound(account.slot_id, Some(sound))
+            {
+                setter_errors.push(e);
+            }
+        }
+        if !setter_errors.is_empty() {
+            self.set_notice(format!(
+                "Some account settings were not applied: {}",
+                setter_errors.join("; ")
+            ));
+        }
+        self.commit_registry();
+        // Re-install the effective theme (the global theme may have changed, and an
+        // account override may have been added/removed).
+        self.install_theme(ctx);
+    }
+
+    /// Copy an exported JSON document to the system clipboard.
+    fn copy_export(&mut self, json: &str) {
+        match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(json.to_owned())) {
+            Ok(()) => self.set_notice("Export JSON copied to the clipboard.".to_string()),
+            Err(e) => self.set_notice(format!("Could not copy export: {e}")),
+        }
+    }
+
+    /// Save an exported JSON document to `self.export_path`.
+    fn save_export(&mut self, json: &str) {
+        if self.export_path.trim().is_empty() {
+            self.set_notice("Set an export path first.".to_string());
+            return;
+        }
+        let path = PathBuf::from(self.export_path.trim());
+        match std::fs::write(&path, json) {
+            Ok(()) => self.set_notice(format!("Export saved to {}.", path.display())),
+            Err(e) => self.set_notice(format!("Could not save export: {e}")),
+        }
+    }
+
+    /// Lazily open the notification sound player. Never replaces an existing player
+    /// and never panics: if the audio device is unavailable, the produced
+    /// [`AudioSoundPlayer`] stays usable (play errors are swallowed), so a failure
+    /// simply means no sound rather than a crash.
+    fn ensure_sound_player(&mut self) {
+        if self.sound_player.is_none() {
+            self.sound_player = Some(Box::new(AudioSoundPlayer::new()));
+        }
+    }
+
+    /// Advance the proxy auto-switch logic on every live session. No-op per session
+    /// unless that account's auto-switch is enabled.
+    fn tick_proxy_all(&mut self) {
+        let now = Instant::now();
+        for session in self.sessions.values_mut() {
+            session.tick_proxy(now);
+        }
+    }
+
+    /// If any session just staged a proxy/socks link import, surface the settings
+    /// window on the "Proxy & network" section — switching to that session's account
+    /// first if needed (a link belongs to a specific account).
+    fn check_open_proxy_settings(&mut self) {
+        let mut open_slot: Option<u32> = None;
+        for (slot, session) in self.sessions.iter_mut() {
+            if session.take_open_proxy_settings() {
+                open_slot = Some(*slot);
+                break;
+            }
+        }
+        if let Some(slot) = open_slot {
+            if self.registry.active() != slot {
+                self.switch_account(slot);
+            }
+            self.settings_open = true;
+            self.settings_nav.selected_section = Some(SettingsSection::ProxyAndNetwork);
+            self.settings_nav.query.clear();
+        }
+    }
+
+    /// Drain every session's incoming-message notices and run the notification policy.
+    /// Badges are recorded per-slot (shown in the switcher for other accounts) and
+    /// sounds are played through the rate-limited, lazily-opened player. No message
+    /// text or sender names are ever logged or stored here.
+    fn process_notifications(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        let app_focused = ctx.input(|i| i.focused);
+        let active = self.registry.active();
+        // Snapshot per-slot mute/sound prefs before borrowing any session.
+        let mut slot_prefs: std::collections::HashMap<u32, (bool, Option<String>)> =
+            std::collections::HashMap::new();
+        for slot in self.registry.slots() {
+            slot_prefs.insert(slot.id, (slot.notify_muted, slot.sound.clone()));
+        }
+        // The chat open on the active session (if any), used to suppress a badge and
+        // sound for the chat the user is currently viewing.
+        let open_chat = self
+            .sessions
+            .get(&active)
+            .and_then(TelegramSession::open_chat_id);
+        let slot_ids: Vec<u32> = self.sessions.keys().copied().collect();
+        for slot in slot_ids {
+            let notices = self
+                .sessions
+                .get_mut(&slot)
+                .map(|session| session.take_incoming_notices())
+                .unwrap_or_default();
+            let (account_muted, account_sound) =
+                slot_prefs.get(&slot).cloned().unwrap_or((false, None));
+            let is_active_account = slot == active;
+            for notice in notices {
+                let is_open_chat = open_chat == Some(notice.chat_id);
+                let decision = NotificationPolicy::should_notify(
+                    account_muted,
+                    notice.chat_muted,
+                    notice.is_outgoing,
+                    app_focused,
+                    is_active_account,
+                    is_open_chat,
+                );
+                // The policy suppresses sound for a muted account / muted chat / the
+                // focused open chat; a badge is additionally suppressed for a muted
+                // account and for the chat currently on screen (the user sees it).
+                let open_focused = app_focused && is_active_account && is_open_chat;
+                if decision.show_badge && !account_muted && !open_focused {
+                    self.notifier.record(slot, now);
+                }
+                if decision.play_sound {
+                    let sound = account_sound.as_deref().unwrap_or("none");
+                    // A silent ("none") slot must not reserve the global sound
+                    // cooldown, or it would swallow the next audible notice from
+                    // another account. Skip it before `allow_sound`.
+                    if sound != "none" && self.notifier.allow_sound(now) {
+                        self.ensure_sound_player();
+                        if let Some(player) = self.sound_player.as_mut() {
+                            let _ = player.play(sound);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Render every visible settings row grouped by section. Each section body is
+    /// only drawn when the search/section filter has at least one match, and each
+    /// row is gated independently by [`SettingsNav::entry_visible`].
+    fn settings_rows_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        theme_ids: &[&'static str],
+        logout_slot: &mut Option<u32>,
+    ) {
+        for section in SettingsSection::ALL {
+            if !self.settings_nav.section_matches(section) {
+                continue;
+            }
+            ui.label(egui::RichText::new(section.label()).strong());
+            ui.separator();
+            match section {
+                SettingsSection::Appearance => self.appearance_rows_ui(ui),
+                SettingsSection::Accounts => self.accounts_rows_ui(ui, theme_ids),
+                SettingsSection::Notifications => self.notifications_rows_ui(ui),
+                SettingsSection::PrivacyAndSecurity => self.privacy_rows_ui(ui, logout_slot),
+                SettingsSection::ProxyAndNetwork => self.proxy_rows_ui(ui),
+                SettingsSection::Tray => self.tray_rows_ui(ui),
+                SettingsSection::Startup => self.startup_rows_ui(ui),
+                SettingsSection::Advanced => self.advanced_rows_ui(ui, theme_ids),
+            }
+            ui.add_space(10.0);
+        }
+    }
+
+    /// Appearance: theme + interface scale.
+    fn appearance_rows_ui(&mut self, ui: &mut egui::Ui) {
+        if self.settings_nav.entry_visible("theme") {
+            ui.label(egui::RichText::new("Appearance theme").strong());
+            egui::ComboBox::from_id_salt("settings-theme")
+                .selected_text(self.theme.label())
+                .show_ui(ui, |ui| {
+                    for theme in Theme::ALL {
+                        ui.selectable_value(&mut self.theme, theme, theme.label());
+                    }
+                });
+            ui.add_space(6.0);
+        }
+        if self.settings_nav.entry_visible("ui_scale") {
+            ui.label(egui::RichText::new("Interface scale").strong());
+            ui.weak("Resize text, images, and controls together.");
+            ui.horizontal_wrapped(|ui| {
+                ui.add(egui::Slider::new(&mut self.scale, Self::SCALE_RANGE).suffix("%"));
+                if ui.button("Reset to 100%").clicked() {
+                    self.scale = 100;
+                }
+            });
+            ui.add_space(6.0);
+        }
+        if self.settings_nav.entry_visible("density") {
+            ui.label(egui::RichText::new("Chat density").strong());
+            ui.weak("Row height and spacing in the chat list.");
+            let mut density = self.appearance.density;
+            egui::ComboBox::from_id_salt("settings-density")
+                .selected_text(density.label())
+                .show_ui(ui, |ui| {
+                    for option in Density::ALL {
+                        ui.selectable_value(&mut density, option, option.label());
+                    }
+                });
+            if density != self.appearance.density {
+                Arc::make_mut(&mut self.appearance).density = density;
+            }
+            ui.add_space(6.0);
+        }
+        if self.settings_nav.entry_visible("bubble_shape") {
+            ui.label(egui::RichText::new("Bubble shape").strong());
+            let mut shape = self.appearance.bubble_shape;
+            egui::ComboBox::from_id_salt("settings-bubble-shape")
+                .selected_text(shape.label())
+                .show_ui(ui, |ui| {
+                    for option in BubbleShape::ALL {
+                        ui.selectable_value(&mut shape, option, option.label());
+                    }
+                });
+            if shape != self.appearance.bubble_shape {
+                Arc::make_mut(&mut self.appearance).bubble_shape = shape;
+            }
+            ui.add_space(6.0);
+        }
+        if self.settings_nav.entry_visible("bubble_tail") {
+            let mut tail = self.appearance.bubble_tail;
+            if ui.checkbox(&mut tail, "Show a speech tail").changed() {
+                Arc::make_mut(&mut self.appearance).bubble_tail = tail;
+            }
+            ui.add_space(6.0);
+        }
+        if self.settings_nav.entry_visible("bubble_max_width") {
+            ui.label(egui::RichText::new("Bubble max width").strong());
+            let mut pct = self.appearance.bubble_max_width_pct;
+            if ui
+                .add(egui::Slider::new(&mut pct, 40..=90).suffix("%"))
+                .changed()
+            {
+                Arc::make_mut(&mut self.appearance).bubble_max_width_pct = pct;
+            }
+            ui.add_space(6.0);
+        }
+        if self.settings_nav.entry_visible("font_size") {
+            ui.label(egui::RichText::new("Font size").strong());
+            ui.weak("Scales all chat text.");
+            let mut size = self.appearance.font_size_pt;
+            if ui
+                .add(egui::Slider::new(&mut size, 11.0..=20.0).text("pt"))
+                .changed()
+            {
+                let prefs = Arc::make_mut(&mut self.appearance);
+                prefs.font_size_pt = size.clamp(11.0, 20.0);
+                Self::apply_font_size(ui.ctx(), prefs.font_size_pt);
+            }
+            ui.add_space(6.0);
+        }
+        if self.settings_nav.entry_visible("font_family") {
+            ui.label(egui::RichText::new("Font family").strong());
+            if self.appearance_ui.font_entries.is_none() {
+                self.appearance_ui.font_entries = Some(fonts::system_font_families());
+            }
+            let entries = self.appearance_ui.font_entries.clone().unwrap_or_default();
+            let current = self.appearance.font_family.clone();
+            if let Some(choice) = fonts::font_picker_ui(
+                ui,
+                &mut self.appearance_ui.font_picker,
+                &entries,
+                current.as_deref(),
+            ) {
+                match fonts::install(ui.ctx(), choice.as_deref()) {
+                    Ok(()) => Arc::make_mut(&mut self.appearance).font_family = choice,
+                    Err(err) => self.set_notice(err),
+                }
+            }
+            ui.add_space(6.0);
+        }
+        if self.settings_nav.entry_visible("wallpaper") {
+            ui.label(egui::RichText::new("Wallpaper").strong());
+            self.wallpaper_picker_ui(ui);
+            ui.add_space(6.0);
+        }
+        if self.settings_nav.entry_visible("reset_appearance") {
+            self.reset_appearance_ui(ui);
+        }
+    }
+
+    /// Reset-then-scale egui text styles so the change never compounds across
+    /// frames (the global style would otherwise be re-multiplied each call).
+    fn apply_font_size(ctx: &egui::Context, font_size_pt: f32) {
+        let desired = font_size_pt.clamp(11.0, 20.0);
+        ctx.style_mut(|style| {
+            style.text_styles = egui::Style::default().text_styles;
+            AppearancePrefs::apply_text_styles(style, desired);
+        });
+    }
+
+    /// The wallpaper gallery: preset swatches plus a custom image path. Any choice
+    /// mutates the shared appearance prefs and is persisted through `save`.
+    fn wallpaper_picker_ui(&mut self, ui: &mut egui::Ui) {
+        let palette = self.effective_theme().resolve(ui.ctx().theme());
+        let selected = self.appearance.wallpaper.clone();
+        let mut changed: Option<Wallpaper> = None;
+        ui.horizontal_wrapped(|ui| {
+            let is_sel = matches!(selected, Wallpaper::Theme);
+            if ui.selectable_label(is_sel, "Theme").clicked() && !is_sel {
+                changed = Some(Wallpaper::Theme);
+            }
+            for preset in SolidPreset::ALL {
+                let w = Wallpaper::Solid { preset };
+                let is_sel = selected == w;
+                if wallpaper::preview_swatch(ui, &w, &palette, egui::vec2(56.0, 40.0))
+                    .on_hover_text(preset.label())
+                    .clicked()
+                    && !is_sel
+                {
+                    changed = Some(w);
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            for preset in GradientPreset::ALL {
+                let w = Wallpaper::Gradient { preset };
+                let is_sel = selected == w;
+                if wallpaper::preview_swatch(ui, &w, &palette, egui::vec2(56.0, 40.0))
+                    .on_hover_text(preset.label())
+                    .clicked()
+                    && !is_sel
+                {
+                    changed = Some(w);
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            for preset in PatternPreset::ALL {
+                let w = Wallpaper::Pattern { preset };
+                let is_sel = selected == w;
+                if wallpaper::preview_swatch(ui, &w, &palette, egui::vec2(56.0, 40.0))
+                    .on_hover_text(preset.label())
+                    .clicked()
+                    && !is_sel
+                {
+                    changed = Some(w);
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Custom image").strong());
+            if matches!(&self.appearance.wallpaper, Wallpaper::Image { .. }) {
+                ui.weak("Custom image set");
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Choose image:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.appearance_ui.wallpaper_image_path)
+                    .hint_text("/absolute/path/to/image")
+                    .desired_width(200.0),
+            );
+            if ui.button("Apply").clicked() {
+                let path = PathBuf::from(self.appearance_ui.wallpaper_image_path.trim());
+                match wallpaper::validate_image_path(&path) {
+                    Ok(canonical) => match canonical.to_str() {
+                        Some(s) => {
+                            changed = Some(Wallpaper::Image {
+                                path: s.to_string(),
+                            });
+                            self.appearance_ui.wallpaper_image_error = None;
+                        }
+                        None => {
+                            self.appearance_ui.wallpaper_image_error =
+                                Some("wallpaper image path is not valid text".to_string());
+                        }
+                    },
+                    Err(err) => self.appearance_ui.wallpaper_image_error = Some(err),
+                }
+            }
+            if matches!(&self.appearance.wallpaper, Wallpaper::Image { .. })
+                && ui.button("Remove image").clicked()
+            {
+                changed = Some(Wallpaper::Theme);
+            }
+        });
+        if let Some(err) = &self.appearance_ui.wallpaper_image_error {
+            ui.colored_label(egui::Color32::from_rgb(220, 90, 90), err);
+        }
+        if let Some(w) = changed {
+            let is_image = matches!(&w, Wallpaper::Image { .. });
+            Arc::make_mut(&mut self.appearance).wallpaper = w;
+            if !is_image {
+                self.appearance_ui.wallpaper_image_error = None;
+            }
+        }
+    }
+
+    /// A two-step "Reset appearance" with an armed confirmation, so a single click
+    /// can never wipe the user's customisation by accident.
+    fn reset_appearance_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("Reset appearance").strong());
+        if !self.appearance_ui.reset_arm {
+            if ui.button("Reset to defaults").clicked() {
+                self.appearance_ui.reset_arm = true;
+            }
+            return;
+        }
+        ui.weak("Restore density, bubble shape, font and wallpaper?");
+        ui.horizontal(|ui| {
+            if ui
+                .button(egui::RichText::new("Confirm reset").strong())
+                .clicked()
+            {
+                *Arc::make_mut(&mut self.appearance) = AppearancePrefs::default();
+                Self::apply_font_size(ui.ctx(), 14.0);
+                let _ = fonts::install(ui.ctx(), None);
+                self.appearance_ui.wallpaper_image_path.clear();
+                self.appearance_ui.wallpaper_image_error = None;
+                self.appearance_ui.reset_arm = false;
+            }
+            if ui.button("Cancel").clicked() {
+                self.appearance_ui.reset_arm = false;
+            }
+        });
+    }
+
+    /// System tray behaviour (show/minimize/close/start-minimized). Each row is
+    /// gated by its own settings-search entry, mirroring `appearance_rows_ui`.
+    fn tray_rows_ui(&mut self, ui: &mut egui::Ui) {
+        if self.settings_nav.entry_visible("tray_enabled") {
+            let mut enabled = self.tray_prefs.enabled;
+            if ui.checkbox(&mut enabled, "Show tray icon").changed() {
+                self.tray_prefs.enabled = enabled;
+                if !enabled {
+                    // Disabling the tray must never leave a hidden window unreachable.
+                    self.disable_tray(ui.ctx());
+                }
+            }
+        }
+        if self.settings_nav.entry_visible("tray_minimize") {
+            ui.checkbox(&mut self.tray_prefs.minimize_to_tray, "Minimize to tray");
+        }
+        if self.settings_nav.entry_visible("tray_close") {
+            ui.checkbox(&mut self.tray_prefs.close_to_tray, "Close to tray");
+        }
+        if self.settings_nav.entry_visible("tray_start_minimized") {
+            ui.checkbox(
+                &mut self.tray_prefs.start_minimized,
+                "Start minimized to tray",
+            );
+        }
+    }
+
+    /// Startup behaviour (open-on-start and remember-last-chat) plus a one-line
+    /// explanation of hidden chats. The folder picker only offers lists that exist
+    /// on the active account; Main and Archive are always present.
+    fn startup_rows_ui(&mut self, ui: &mut egui::Ui) {
+        if self.settings_nav.entry_visible("startup_open") {
+            ui.label(egui::RichText::new("Open on start").strong());
+            ui.weak("Choose what to open on launch.");
+            let mut available = vec![ChatListId::Main, ChatListId::Archive];
+            if let Some(session) = self.sessions.get(&self.registry.active()) {
+                for list in session.available_lists() {
+                    if !available.contains(&list) {
+                        available.push(list);
+                    }
+                }
+            }
+            let mut target = self.startup_prefs.open_on_start.clone();
+            egui::ComboBox::from_id_salt("startup-open")
+                .selected_text(match &target {
+                    StartupTarget::LastOpened => "Last opened".to_string(),
+                    StartupTarget::Folder(list) => chat_list_label(list),
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut target, StartupTarget::LastOpened, "Last opened");
+                    for list in &available {
+                        let option = StartupTarget::Folder(*list);
+                        ui.selectable_value(&mut target, option, chat_list_label(list));
+                    }
+                });
+            if target != self.startup_prefs.open_on_start {
+                self.startup_prefs.open_on_start = target;
+            }
+            ui.add_space(6.0);
+        }
+        if self
+            .settings_nav
+            .entry_visible("startup_remember_last_chat")
+        {
+            ui.checkbox(
+                &mut self.startup_prefs.remember_last_chat,
+                "Reopen the last folder/chat on start",
+            );
+            ui.weak("Off: start at the folder root rather than reopening a chat.");
+            ui.add_space(6.0);
+        }
+        if self.settings_nav.entry_visible("hidden_chats") {
+            ui.label(egui::RichText::new("Hidden chats").strong());
+            ui.weak(
+                "Chats you hide stay hidden on this device only; they are never \
+                 deleted and can be unhidden from the folder menu.",
+            );
+            ui.add_space(6.0);
+        }
+    }
+
+    /// Accounts: per-account name/color/theme, order and shortcut mapping.
+    fn accounts_rows_ui(&mut self, ui: &mut egui::Ui, theme_ids: &[&'static str]) {
+        let active = self.registry.active();
+        let Some(slot) = self
+            .registry
+            .slots()
+            .iter()
+            .find(|s| s.id == active)
+            .cloned()
+        else {
+            return;
+        };
+        let label = self.account_label(active);
+        if self.settings_nav.entry_visible("account_name") {
+            ui.label(egui::RichText::new("Account name").strong());
+            ui.weak(format!("For {label} (slot {active})"));
+            if self.account_edit_slot != Some(active) {
+                self.account_name_edit = slot.display_name.clone().unwrap_or_default();
+                self.account_edit_slot = Some(active);
+            }
+            if ui
+                .text_edit_singleline(&mut self.account_name_edit)
+                .changed()
+            {
+                match self
+                    .registry
+                    .set_display_name(active, Some(self.account_name_edit.trim()))
+                {
+                    Ok(()) => self.commit_registry(),
+                    Err(err) => self.set_notice(err),
+                }
+            }
+            ui.add_space(6.0);
+        }
+        if self.settings_nav.entry_visible("account_color") {
+            ui.label(egui::RichText::new("Account color").strong());
+            ui.weak("#RRGGBB accent (clear to disable).");
+            if self.account_edit_slot != Some(active) {
+                self.account_color_edit = slot.color.clone().unwrap_or_default();
+                self.account_edit_slot = Some(active);
+            }
+            if self.settings_nav.entry_visible("account_name") {
+                // The two buffers reload together; do not re-branch.
+            }
+            if ui
+                .text_edit_singleline(&mut self.account_color_edit)
+                .changed()
+            {
+                let value = self.account_color_edit.trim();
+                let value = if value.is_empty() { None } else { Some(value) };
+                match self.registry.set_color(active, value) {
+                    Ok(()) => self.commit_registry(),
+                    Err(err) => self.set_notice(err),
+                }
+            }
+            if let Some(rgb) = self.registry.color_rgb(active) {
+                let [r, g, b] = rgb;
+                ui.colored_label(
+                    egui::Color32::from_rgb(r, g, b),
+                    format!("#{:02X}{:02X}{:02X}", r, g, b),
+                );
+            }
+            ui.add_space(6.0);
+        }
+        if self.settings_nav.entry_visible("account_theme") {
+            ui.label(egui::RichText::new("Account theme").strong());
+            ui.weak("Overrides the global theme for this account only.");
+            let mut chosen = slot.theme.clone();
+            let selected = chosen.as_deref().unwrap_or("Inherit global");
+            egui::ComboBox::from_id_salt("settings-account-theme")
+                .selected_text(selected)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut chosen, None, "Inherit global");
+                    for theme in Theme::ALL {
+                        ui.selectable_value(
+                            &mut chosen,
+                            Some(theme.id().to_string()),
+                            theme.label(),
+                        );
+                    }
+                });
+            if chosen != slot.theme {
+                match self
+                    .registry
+                    .set_theme(active, chosen.as_deref(), theme_ids)
+                {
+                    Ok(()) => {
+                        self.commit_registry();
+                        // A per-account override edit must re-install the effective
+                        // theme immediately.
+                        self.install_theme(ui.ctx());
+                    }
+                    Err(err) => self.set_notice(err),
+                }
+            }
+            ui.add_space(6.0);
+        }
+        if self.settings_nav.entry_visible("account_order") {
+            ui.label(egui::RichText::new("Account order").strong());
+            let pos = self.registry.slots().iter().position(|s| s.id == active);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(pos.is_some_and(|p| p > 0), egui::Button::new("Move up"))
+                    .clicked()
+                {
+                    let _ = self
+                        .registry
+                        .move_slot(active, pos.unwrap_or(0).saturating_sub(1));
+                    self.commit_registry();
+                }
+                if ui
+                    .add_enabled(
+                        pos.is_some_and(|p| p + 1 < self.registry.slots().len()),
+                        egui::Button::new("Move down"),
+                    )
+                    .clicked()
+                {
+                    let _ = self.registry.move_slot(active, pos.unwrap_or(0) + 1);
+                    self.commit_registry();
+                }
+            });
+            ui.add_space(6.0);
+        }
+        if self.settings_nav.entry_visible("account_shortcuts") {
+            ui.label(egui::RichText::new("Account shortcuts").strong());
+            ui.weak("Ctrl+1..3 switch to the account at that position.");
+            let slots = self.registry.slots();
+            for (index, slot) in slots.iter().enumerate() {
+                if index >= 3 {
+                    break;
+                }
+                ui.label(format!(
+                    "Ctrl+{} → {}",
+                    index + 1,
+                    self.account_label(slot.id)
+                ));
+            }
+            ui.add_space(6.0);
+        }
+    }
+
+    /// Notifications: per-account mute and sound.
+    fn notifications_rows_ui(&mut self, ui: &mut egui::Ui) {
+        let active = self.registry.active();
+        let Some(slot) = self
+            .registry
+            .slots()
+            .iter()
+            .find(|s| s.id == active)
+            .cloned()
+        else {
+            return;
+        };
+        let label = self.account_label(active);
+        if self.settings_nav.entry_visible("notifications_mute") {
+            ui.label(egui::RichText::new("Notification mute").strong());
+            ui.weak(format!(
+                "For {label} (slot {active}); the badge still increments."
+            ));
+            let mut muted = slot.notify_muted;
+            if ui
+                .checkbox(&mut muted, "Muted (no sound for this account)")
+                .changed()
+            {
+                match self.registry.set_notify_muted(active, muted) {
+                    Ok(()) => self.commit_registry(),
+                    Err(err) => self.set_notice(err),
+                }
+            }
+            ui.add_space(6.0);
+        }
+        if self.settings_nav.entry_visible("notification_sound") {
+            ui.label(egui::RichText::new("Notification sound").strong());
+            let mut chosen = slot.sound.clone().unwrap_or_else(|| "none".to_string());
+            let selected = telegram::notifications::sound_label(&chosen);
+            egui::ComboBox::from_id_salt("settings-account-sound")
+                .selected_text(selected)
+                .show_ui(ui, |ui| {
+                    for sound in telegram::notifications::SOUND_IDS {
+                        ui.selectable_value(
+                            &mut chosen,
+                            (*sound).to_string(),
+                            telegram::notifications::sound_label(sound),
+                        );
+                    }
+                });
+            if chosen != slot.sound.clone().unwrap_or_else(|| "none".to_string()) {
+                let value = if chosen == "none" {
+                    None
+                } else {
+                    Some(chosen.as_str())
+                };
+                match self.registry.set_sound(active, value) {
+                    Ok(()) => self.commit_registry(),
+                    Err(err) => self.set_notice(err),
+                }
+            }
+            ui.add_space(6.0);
+        }
+    }
+
+    /// Privacy & security: sign-out (armed confirm) and active sessions.
+    fn privacy_rows_ui(&mut self, ui: &mut egui::Ui, logout_slot: &mut Option<u32>) {
+        let active = self.registry.active();
+        let op_pending = self.removing.is_some() || self.logout.is_some();
+        let label = self.account_label(active);
+        let show_logout = self.settings_nav.entry_visible("log_out");
+        let show_sessions = self.settings_nav.entry_visible("active_sessions");
+        if let Some(session) = self.sessions.get_mut(&active) {
+            if show_logout {
+                ui.label(egui::RichText::new("Log out").strong());
+                if session.state.auth.is_ready() {
+                    if session.logout_armed() {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .button(egui::RichText::new("Confirm log out").strong())
+                                .clicked()
+                            {
+                                *logout_slot = Some(active);
+                            }
+                            if ui.button("Keep").clicked() {
+                                session.cancel_log_out();
+                            }
+                        });
+                        ui.weak("Confirm to sign this account out on Telegram's servers.");
+                    } else if ui
+                        .add_enabled(!op_pending, egui::Button::new("Log out"))
+                        .on_disabled_hover_text("An account change is in progress.")
+                        .clicked()
+                    {
+                        session.arm_log_out();
+                    } else {
+                        ui.weak("Armed: confirm to sign this account out.");
+                    }
+                } else {
+                    ui.weak("Sign-in in progress; log out is available once ready.");
+                }
+                ui.weak(format!("{label} (slot {active})"));
+                ui.add_space(6.0);
+            }
+            if show_sessions {
+                ui.label(egui::RichText::new("Active sessions").strong());
+                ui.push_id((active, self.incarnation), |ui| {
+                    session.active_sessions_ui(ui)
+                });
+                ui.add_space(6.0);
+            }
+        } else if show_logout || show_sessions {
+            ui.weak("No live session for this account.");
+        }
+    }
+
+    /// Proxy & network: the proxy panel (list/ping/auto-switch/import) and network stats.
+    fn proxy_rows_ui(&mut self, ui: &mut egui::Ui) {
+        let active = self.registry.active();
+        let proxy_visible = self.settings_nav.entry_visible("proxy_list")
+            || self.settings_nav.entry_visible("ping_all")
+            || self.settings_nav.entry_visible("auto_switch_proxy")
+            || self.settings_nav.entry_visible("import_proxy_link");
+        if proxy_visible {
+            ui.label(egui::RichText::new("Proxy").strong());
+            if let Some(session) = self.sessions.get_mut(&active) {
+                egui::CollapsingHeader::new("Proxy list, pings & auto-switch")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.push_id((active, self.incarnation), |ui| session.proxy_ui(ui));
+                    });
+            } else {
+                ui.weak("No live session for this account.");
+            }
+            ui.add_space(6.0);
+        }
+        if self.settings_nav.entry_visible("network_stats") {
+            ui.label(egui::RichText::new("Network statistics").strong());
+            if let Some(session) = self.sessions.get_mut(&active) {
+                egui::CollapsingHeader::new("Network statistics")
+                    .default_open(false)
+                    .show(ui, |ui| session.network_stats_ui(ui));
+            } else {
+                ui.weak("No live session for this account.");
+            }
+            ui.add_space(6.0);
+        }
+    }
+
+    /// Advanced: export, import and presets.
+    fn advanced_rows_ui(&mut self, ui: &mut egui::Ui, theme_ids: &[&'static str]) {
+        if self.settings_nav.entry_visible("export_settings") {
+            ui.label(egui::RichText::new("Export settings").strong());
+            let json = settings_presets::export_json(&self.settings_snapshot());
+            ui.horizontal(|ui| {
+                ui.label("Path:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.export_path)
+                        .desired_width(250.0)
+                        .hint_text("fuzzygram-settings.json"),
+                );
+                if ui.button("Copy to clipboard").clicked() {
+                    self.copy_export(&json);
+                }
+                if ui.button("Save to file").clicked() {
+                    self.save_export(&json);
+                }
+            });
+            if self.export_path.is_empty() {
+                ui.weak("Set a path to save, or copy the JSON to the clipboard.");
+            }
+            ui.add_space(6.0);
+        }
+        if self.settings_nav.entry_visible("import_settings") {
+            ui.label(egui::RichText::new("Import settings").strong());
+            ui.add(
+                egui::TextEdit::multiline(&mut self.presets_ui.import_text)
+                    .desired_width(ui.available_width())
+                    .desired_rows(3)
+                    .hint_text("Paste exported settings JSON…"),
+            );
+            ui.horizontal(|ui| {
+                if ui.button("Preview import").clicked() {
+                    match settings_presets::parse_import(
+                        self.presets_ui.import_text.trim(),
+                        theme_ids,
+                    ) {
+                        Ok(snapshot) => {
+                            self.presets_ui.staged = Some(snapshot);
+                            self.presets_ui.error = None;
+                        }
+                        Err(err) => {
+                            self.presets_ui.staged = None;
+                            self.presets_ui.error = Some(err.to_string());
+                        }
+                    }
+                }
+                if ui.button("Clear").clicked() {
+                    self.presets_ui.import_text.clear();
+                    self.presets_ui.staged = None;
+                }
+            });
+            if let Some(error) = &self.presets_ui.error {
+                ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
+            }
+            self.staged_preview_ui(ui);
+            ui.add_space(6.0);
+        }
+        if self.settings_nav.entry_visible("presets") {
+            ui.label(egui::RichText::new("Presets").strong());
+            ui.weak("Apply a preset, then confirm the diff preview.");
+            for preset in settings_presets::builtin_presets() {
+                if ui.button(preset.name).clicked() {
+                    self.presets_ui.staged = Some(preset.snapshot.clone());
+                    self.presets_ui.error = None;
+                }
+            }
+            self.staged_preview_ui(ui);
+            ui.add_space(6.0);
+        }
+    }
+
+    /// The diff preview + confirm/cancel for a staged snapshot (import or preset).
+    /// Nothing is applied without an explicit Apply click.
+    fn staged_preview_ui(&mut self, ui: &mut egui::Ui) {
+        let Some(incoming) = self.presets_ui.staged.clone() else {
+            return;
+        };
+        let current = self.settings_snapshot();
+        ui.separator();
+        ui.label(egui::RichText::new("Changes").strong());
+        let changes = settings_presets::diff(&current, &incoming);
+        if changes.is_empty() {
+            ui.weak("No changes.");
+        } else {
+            for change in &changes {
+                ui.label(format!("{}: {} → {}", change.field, change.from, change.to));
+            }
+        }
+        ui.horizontal(|ui| {
+            if ui.button(egui::RichText::new("Apply").strong()).clicked() {
+                self.apply_settings_snapshot(&incoming, ui.ctx());
+                self.presets_ui.staged = None;
+                self.presets_ui.error = None;
+            }
+            if ui.button("Cancel").clicked() {
+                self.presets_ui.staged = None;
+            }
+        });
+    }
+
+    fn error_screen(&self, ctx: &egui::Context) {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.heading("Telegram connection");
+            ui.label(
+                egui::RichText::new(self.error.as_deref().unwrap_or("unknown error"))
+                    .color(self.theme.resolve(ctx.theme()).error),
+            );
+            ui.separator();
+            ui.label(format!("tdjson: {}", self.tdlib_path.display()));
+            ui.label(format!("session dir: {}", self.session_dir.display()));
+            ui.weak("Check the native library path, session directory, and required environment variables.");
+        });
+    }
+
+    /// Record the active session's last-opened folder/chat, but only when the user
+    /// opted in to reopening it and only after this incarnation's startup target has
+    /// been applied to that slot. This prevents the initial Main/no-chat state from
+    /// overwriting a saved position before startup actually runs. Cheap pointer-free
+    /// read; never writes to disk.
+    fn record_last_opened(&mut self) {
+        if !self.startup_prefs.remember_last_chat {
+            return;
+        }
+        let active = self.registry.active();
+        // The slot must have resolved its startup target this incarnation; otherwise
+        // `last_opened()` still reports the initial (Main, no chat) state. Also only
+        // record while authenticated.
+        if !self.startup_applied.contains(&active) {
+            return;
+        }
+        if let Some(session) = self.sessions.get(&active)
+            && session.is_authenticated()
+            && let Some(last) = session.last_opened()
+        {
+            self.last_opened_per_slot.insert(active, last);
+        }
+    }
+
+    /// Resolve and apply the startup target exactly once per session incarnation.
+    ///
+    /// [`Self::startup_applied`] is cleared when a session is (re)created, so a
+    /// fresh sign-in (or a removed/re-added slot) resolves its own startup once.
+    /// The resolver never returns a chat when `remember_last_chat` is off. `now` is
+    /// a single frame timestamp used by the session's bounded startup wait.
+    fn apply_startup(&mut self, now: Instant) {
+        let slots: Vec<u32> = self.sessions.keys().copied().collect();
+        for slot in slots {
+            if self.startup_applied.contains(&slot) {
+                continue;
+            }
+            // The session must be ready to serve a startup list; an unready session is
+            // retried on a later frame (never blocking on a missing folder set).
+            if !self
+                .sessions
+                .get(&slot)
+                .is_some_and(|s| s.startup_ready(now))
+            {
+                continue;
+            }
+            let last = self.last_opened_per_slot.get(&slot);
+            let available;
+            let (list, chat);
+            if let Some(session) = self.sessions.get_mut(&slot) {
+                available = session.available_lists();
+                (list, chat) = startup::resolve_startup(&self.startup_prefs, last, &available);
+                session.open_startup(list, chat);
+            }
+            self.startup_applied.insert(slot);
+        }
+    }
+
+    /// Drain per-session local pin/hide changes into the persisted store (saved
+    /// atomically) and per-chat wallpaper changes into the appearance prefs, then
+    /// re-seed each session from the store. Draining happens **before** seeding so a
+    /// user's in-flight change is captured rather than overwritten.
+    ///
+    /// A session is only ever seeded once per incarnation (on creation, or
+    /// immediately after a change removed it from the store), so a session's pins are
+    /// never re-cloned every frame. The wallpaper store is left to the session's own
+    /// `set_appearance` pointer-equality guard.
+    fn sync_local_chats(&mut self) {
+        let path = self.local_chats_path.clone();
+        for (slot, session) in self.sessions.iter_mut() {
+            let slot_str = slot.to_string();
+            if let Some(changed) = session.take_local_chats_changed() {
+                *self.local_chats.slot_mut(&slot_str) = changed;
+                let _ = self.local_chats.save(&path);
+            }
+            // Seed only newly-created sessions (and re-seed after a change cleared the
+            // entry below); otherwise leave the session's own local_chats untouched.
+            if self.local_chats_seeded.insert(*slot) || self.local_chats.slot(&slot_str).is_none() {
+                let seeded = self
+                    .local_chats
+                    .slot(&slot_str)
+                    .cloned()
+                    .unwrap_or_default();
+                session.set_local_chats(seeded);
+            }
+            if let Some((chat_id, wallpaper)) = session.take_chat_wallpaper_change() {
+                Arc::make_mut(&mut self.appearance).set_chat_wallpaper(
+                    &slot_str,
+                    &chat_id.to_string(),
+                    wallpaper,
+                );
+            }
+            if let Some((key, glyph)) = session.take_folder_icon_change() {
+                // The key is "<slot>:<list-id>"; split at the first ':' (an account slot
+                // string never contains ':'). Persist into the shared appearance prefs the
+                // same way the wallpaper drain does (stored, then saved on next save()).
+                if let Some((icon_slot, list_id)) = key.split_once(':') {
+                    Arc::make_mut(&mut self.appearance).set_folder_icon(
+                        icon_slot,
+                        list_id,
+                        glyph.as_deref(),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Start (once) and drive the system tray: attempt to start it when enabled,
+    /// update the unread badge, and dispatch any user events (show/hide/toggle/quit).
+    /// Fail closed — if the tray cannot start, `self.tray` stays `None` and the host
+    /// never hides the window where there is nothing to restore it from.
+    fn handle_tray(&mut self, ctx: &egui::Context) {
+        if !self.tray_attempted && self.tray_prefs.enabled && tray::tray_supported() {
+            self.tray_attempted = true;
+            let wake_ctx = ctx.clone();
+            let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wake_ctx.request_repaint());
+            match Tray::start(wake) {
+                Ok(tray) => self.tray = Some(tray),
+                Err(err) => self.prefs_notice = Some(err),
+            }
+        }
+        let unread = self.all_unread();
+        let events: Vec<TrayEvent> = {
+            let Some(tray) = self.tray.as_mut() else {
+                return;
+            };
+            tray.set_unread(unread);
+            let mut collected = Vec::new();
+            while let Some(event) = tray.try_recv() {
+                collected.push(event);
+            }
+            collected
+        };
+        for event in events {
+            match event {
+                TrayEvent::Show => self.show_window(ctx),
+                TrayEvent::Hide => self.hide_window(ctx),
+                TrayEvent::ToggleWindow => {
+                    if self.window_visible {
+                        self.hide_window(ctx);
+                    } else {
+                        self.show_window(ctx);
+                    }
+                }
+                // The watcher went offline: reveal the window (fail closed) so a hidden
+                // window is never left without a tray to restore it.
+                TrayEvent::Lost => self.show_window(ctx),
+                TrayEvent::Quit => {
+                    self.tray_quit_requested = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
+
+    /// The total unread across every live session (the tray badge), clamped to a
+    /// non-negative `u32`.
+    fn all_unread(&self) -> u32 {
+        self.sessions
+            .values()
+            .map(TelegramSession::total_unread)
+            .sum::<i64>()
+            .clamp(0, u32::MAX as i64) as u32
+    }
+
+    /// Whether hiding to the tray is safe right now. This is the single fail-closed
+    /// gate: the icon must be enabled, a tray must be present, and its watcher must
+    /// be available. Nothing hides to a tray that is not actually usable.
+    fn tray_active(&self) -> bool {
+        let present = self.tray.is_some();
+        let available = self.tray.as_ref().is_some_and(|tray| tray.is_available());
+        tray::tray_active(&self.tray_prefs, present, available)
+    }
+
+    /// Drop the tray (the user un-checked "Show tray icon") and ensure the window is
+    /// revealed. Resets the one-shot attempt flag so re-enabling retries a start.
+    fn disable_tray(&mut self, ctx: &egui::Context) {
+        self.tray = None;
+        self.tray_attempted = false;
+        self.show_window(ctx);
+    }
+
+    fn show_window(&mut self, ctx: &egui::Context) {
+        self.window_visible = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    fn hide_window(&mut self, ctx: &egui::Context) {
+        self.window_visible = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
+
+    /// Handle the one-shot start-minimized state, close-to-tray, and minimize-to-tray.
+    /// Every decision is fail-closed: only hiding to the tray when the tray is
+    /// actually running, available, and enabled (`tray_active`).
+    fn handle_window_commands(&mut self, ctx: &egui::Context) {
+        if !self.tray_visibility_applied {
+            self.tray_visibility_applied = true;
+            if self.tray_active() && self.tray_prefs.start_minimized {
+                self.hide_window(ctx);
+            }
+        }
+        // Fail closed: `close_action`/`minimize_action` only hide to tray when a tray
+        // is actually running, available, and the user enabled that behaviour.
+        let tray_running = self.tray_active();
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+        if close_requested
+            && !self.tray_quit_requested
+            && tray::close_action(&self.tray_prefs, tray_running) == CloseAction::HideToTray
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.hide_window(ctx);
+            return;
+        }
+        let minimized = ctx.input(|i| i.viewport().minimized).unwrap_or(false);
+        if minimized
+            && !self.was_minimized
+            && tray::minimize_action(&self.tray_prefs, tray_running) == CloseAction::HideToTray
+        {
+            self.hide_window(ctx);
+        }
+        self.was_minimized = minimized;
+    }
+
+    /// Compact account selector for the left rail. Reuses the same registry-backed
+    /// switch path as [`Self::account_switcher_ui`] (colour dot, switch, theme).
+    fn rail_account_switcher_ui(&mut self, ui: &mut egui::Ui) {
+        let active = self.registry.active();
+        let mut chosen = active;
+        ui.horizontal_wrapped(|ui| {
+            for slot in self.registry.slots().to_vec() {
+                let selected = slot.id == active;
+                let text = format!("● {}", self.account_label(slot.id));
+                let label = match self.registry.color_rgb(slot.id) {
+                    Some([r, g, b]) => {
+                        egui::RichText::new(text).color(egui::Color32::from_rgb(r, g, b))
+                    }
+                    None => egui::RichText::new(text),
+                };
+                if ui.selectable_label(selected, label).clicked() {
+                    chosen = slot.id;
+                }
+            }
+        });
+        if chosen != active {
+            self.switch_account(chosen);
+            self.install_theme(ui.ctx());
+        }
+    }
+}
+
+impl eframe::App for TelegramApp {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.persist_prefs_into(storage);
+    }
+
+    fn persist_egui_memory(&self) -> bool {
+        false
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // A single per-frame timestamp used by every bounded wait in this frame, so all
+        // sessions observe the same clock (startup resolution, etc.).
+        let now = Instant::now();
+        // Drain every connected account first so the switcher badges and the active
+        // chat view are never stale, and so background accounts keep correlating.
+        self.poll_accounts();
+        // Advance proxy auto-switch, run the notification policy over any incoming
+        // notices, and surface proxy settings if a proxy/socks link was just staged.
+        self.tick_proxy_all();
+        self.process_notifications(ctx);
+        self.check_open_proxy_settings();
+        // Startup resolution (once per incarnation) must run before last-opened is
+        // recorded, so `record_last_opened` only sees a slot whose startup target is
+        // already applied (and never records the initial Main/no-chat state).
+        self.apply_startup(now);
+        self.record_last_opened();
+        self.sync_local_chats();
+        self.handle_tray(ctx);
+        self.handle_window_commands(ctx);
+
+        let width = ctx.content_rect().width();
+        let narrow = width < 720.0;
+        // Below this width the drawer gets a full content pane instead of
+        // squeezing the composer between two sidebars.
+        let drawer_in_sidebar = width >= 900.0;
+        let palette = self.effective_theme().resolve(ctx.theme());
+        let toolbar = egui::Frame::side_top_panel(&ctx.style())
+            .fill(palette.panel)
+            .inner_margin(egui::Margin::symmetric(12, 8));
+        let active = self.registry.active();
+
+        // Ctrl/Cmd+1..3 account switching. Skipped while a text field is focused (or
+        // when the app wants keyboard input) so typing is never stolen. Position 0..2
+        // maps to the slot at that display order.
+        if !ctx.memory(|m| m.focused().is_some()) && !ctx.wants_keyboard_input() {
+            let mut pressed_digit: Option<u32> = None;
+            ctx.input(|input| {
+                if input.modifiers.command {
+                    for (digit, key) in [
+                        (1u32, egui::Key::Num1),
+                        (2, egui::Key::Num2),
+                        (3, egui::Key::Num3),
+                    ] {
+                        if input.key_pressed(key) {
+                            pressed_digit = Some(digit);
+                            break;
+                        }
+                    }
+                }
+            });
+            if let Some(digit) = pressed_digit
+                && let Some(position) = Self::shortcut_position(digit)
+            {
+                let target = self
+                    .registry
+                    .slot_at_position(position)
+                    .map(|slot| slot.id)
+                    .filter(|&id| id != active);
+                if let Some(id) = target {
+                    self.switch_account(id);
+                    // Apply the switched-to account's per-account theme (or its global
+                    // fallback) immediately through the single theme path.
+                    self.install_theme(ctx);
+                }
+            }
+        }
+
+        egui::TopBottomPanel::top("tg_status")
+            .frame(toolbar)
+            .show(ctx, |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if ui::toolbar::icon_button(
+                        ui,
+                        ui::toolbar::Icon::Settings,
+                        "Settings",
+                        true,
+                        self.settings_open,
+                    )
+                    .clicked()
+                    {
+                        self.settings_open = true;
+                    }
+                    if let Some(session) = self.sessions.get_mut(&active) {
+                        session.drawer_toggle_ui(ui);
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.label(egui::RichText::new("Fuzzygram").strong().size(16.0));
+                        self.account_switcher_ui(ui);
+                        if let Some(session) = self.sessions.get_mut(&active) {
+                            if let Some(delay) = session.next_repaint_after() {
+                                ctx.request_repaint_after(delay);
+                            }
+                            if narrow
+                                && session.state.auth.is_ready()
+                                && session.selected_chat.is_some()
+                                && !session.drawer.open
+                                && ui.button("← Chats").clicked()
+                            {
+                                session.close_selected_chat();
+                            }
+                            ui.separator();
+                            session.status_ui(ui);
+                        }
+                    });
+                });
+            });
+
+        // The switcher may have changed the active slot above; re-read it so this
+        // frame renders the account the user just selected. The palette must be
+        // resolved before the mutable session borrow so the per-account theme (which
+        // reads the registry) does not alias the session borrow.
+        let active = self.registry.active();
+        let palette = self.effective_theme().resolve(ctx.theme());
+        // Density metrics drive the rail and chat-list widths (classic layout).
+        let metrics = self.appearance.density.metrics();
+        // The slim left rail (account switcher + folder rail) is rendered before the
+        // session borrow so the switcher can re-borrow `self` without conflict.
+        let ready = self
+            .sessions
+            .get(&active)
+            .is_some_and(|s| s.is_authenticated());
+        // The rail's switcher can change the active slot; track it so a stale panel is
+        // never drawn for an account the user just left (see the repaint below).
+        let pre_rail_active = active;
+        let mut rail_switched = false;
+        if ready && !narrow {
+            egui::SidePanel::left("tg_rail")
+                .frame(egui::Frame::side_top_panel(&ctx.style()).fill(palette.panel))
+                .exact_width(metrics.rail_width)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.rail_account_switcher_ui(ui);
+                            ui.separator();
+                            // Re-resolve the active slot in case the rail switcher just
+                            // changed it, so the folder rail never draws a stale account.
+                            let now = self.registry.active();
+                            rail_switched = now != pre_rail_active;
+                            if let Some(session) = self.sessions.get_mut(&now) {
+                                session.set_palette(palette);
+                                session.set_appearance(self.appearance.clone(), &now.to_string());
+                                session.folder_rail_ui(ui);
+                            }
+                        });
+                });
+        }
+        if rail_switched {
+            // The rail changed accounts this frame: skip drawing the chat/list/thread so
+            // a panel for the previous account never flashes with the wrong palette. A
+            // repaint is already requested, so the next frame renders the new account.
+            ctx.request_repaint();
+        } else if let Some(session) = self.sessions.get_mut(&active) {
+            session.begin_chat_drop_frame();
+            // The chat UI reads the resolved palette each frame; never left stale.
+            session.set_palette(palette);
+            // Hand the shared appearance prefs (density, bubble shape, font, wallpaper)
+            // to the active session for this account slot; pointer-equality skip makes
+            // this a cheap no-op when the Arc is unchanged.
+            session.set_appearance(self.appearance.clone(), &active.to_string());
+            if session.state.auth.is_ready() && !narrow {
+                egui::SidePanel::left("tg_chats")
+                    .frame(egui::Frame::side_top_panel(&ctx.style()).fill(palette.panel))
+                    .default_width(metrics.list_width_default)
+                    .min_width(200.0)
+                    .resizable(true)
+                    .show(ctx, |ui| {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| session.chat_list_ui(ui));
+                    });
+            }
+            // On-demand connected media drawer: browse saved roots/folders, create
+            // nested folders, and accept drags. Only shown when the account catalog is
+            // available and the user toggled it open.
+            if session.state.auth.is_ready() && session.drawer.open && drawer_in_sidebar {
+                egui::SidePanel::right("tg_drawer")
+                    .frame(egui::Frame::side_top_panel(&ctx.style()).fill(palette.panel))
+                    .default_width(300.0)
+                    .resizable(true)
+                    .show(ctx, |ui| {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| session.drawer_ui(ui));
+                    });
+            }
+            let frame = egui::Frame::central_panel(&ctx.style()).fill(palette.timeline);
+            egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+                if session.state.auth.is_ready() {
+                    if session.drawer.open && !drawer_in_sidebar {
+                        egui::ScrollArea::vertical()
+                            .id_salt("tg_drawer_compact")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| session.drawer_ui(ui));
+                    } else if narrow && session.selected_chat.is_none() {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                // The folder rail is hidden below 720pt, so surface the
+                                // compact folder picker at the top of the chat list to
+                                // keep list switching reachable (matches the rail entries).
+                                session.list_picker_ui(ui);
+                                ui.separator();
+                                session.chat_list_ui(ui);
+                            });
+                    } else {
+                        session.chat_view_ui(ui);
+                    }
+                } else {
+                    ui.push_id((active, self.incarnation), |ui| {
+                        session.auth_ui(ui);
+                    });
+                }
+            });
+            session.finish_chat_drop_frame();
+        } else {
+            self.error_screen(ctx);
+        }
+        self.settings_ui(ctx);
+        self.remove_confirm_ui(ctx);
+    }
+}
+
+/// A short, path-free human label for a chat list (used by the startup picker).
+/// Never exposes a user path or secret.
+fn chat_list_label(list: &ChatListId) -> String {
+    match list {
+        ChatListId::Main => "Main chat list".to_string(),
+        ChatListId::Archive => "Archived chats".to_string(),
+        ChatListId::Folder(id) => format!("Folder {id}"),
+    }
+}
+
+/// Resolve a required path from the CLI or environment, and require it absolute
+/// (TDLib needs an explicit absolute tdjson path and a dedicated session dir).
+fn resolve_required_path(
+    cli: Option<PathBuf>,
+    env: &str,
+    flag: &str,
+) -> std::result::Result<PathBuf, String> {
+    let path = match cli {
+        Some(p) => p,
+        None => std::env::var(env)
+            .map(PathBuf::from)
+            .map_err(|_| format!("{flag} PATH or {env} is required"))?,
+    };
+    if !path.is_absolute() {
+        return Err(format!("{flag} path must be absolute: {}", path.display()));
+    }
+    Ok(path)
+}
+
+fn run_telegram(tdlib: Option<PathBuf>, session_dir: Option<PathBuf>) {
+    let tdlib = match resolve_required_path(tdlib, "FUZZYGRAM_TDLIB", "--tdlib") {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
+    if !tdlib.is_file() {
+        eprintln!("tdjson library not found at '{}'", tdlib.display());
+        std::process::exit(1);
+    }
+    let session_dir =
+        match resolve_required_path(session_dir, "FUZZYGRAM_SESSION_DIR", "--session-dir") {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        };
+
+    let Some(api_id) = std::env::var("FUZZYGRAM_API_ID")
+        .ok()
+        .and_then(|s| s.parse::<i32>().ok())
+        .filter(|&id| id > 0)
+    else {
+        eprintln!("FUZZYGRAM_API_ID is required (int32): set it in your environment.");
+        std::process::exit(1);
+    };
+    let api_hash = match std::env::var("FUZZYGRAM_API_HASH") {
+        Ok(h) if !h.trim().is_empty() => h,
+        _ => {
+            eprintln!("FUZZYGRAM_API_HASH is required: set it in your environment.");
+            std::process::exit(1);
+        }
+    };
+    let db_key = match std::env::var("FUZZYGRAM_TDLIB_DB_KEY") {
+        Ok(k) if !k.trim().is_empty() => k,
+        _ => {
+            eprintln!("FUZZYGRAM_TDLIB_DB_KEY is required (nonempty): set it in your environment.");
+            std::process::exit(1);
+        }
+    };
+
+    let config = TdConfig {
+        tdlib_path: tdlib,
+        session_dir,
+        api_id,
+        api_hash,
+        db_key,
+    };
+
+    let native_options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_app_id("fuzzygram-telegram")
+            .with_inner_size([1100.0, 700.0])
+            .with_icon(ui::app_icon::egui_icon_data(32)),
+        ..Default::default()
+    };
+    let result = eframe::run_native(
+        "fuzzygram",
+        native_options,
+        Box::new(move |cc| Ok(Box::new(TelegramApp::new(cc, config)))),
+    );
+    if let Err(err) = result {
+        eprintln!("could not start the window: {err}");
+        std::process::exit(1);
+    }
+}
+
+fn run_app(catalog: Catalog, title: String) {
+    let native_options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([1000.0, 640.0]),
+        persist_window: false,
+        ..Default::default()
+    };
+    let result = eframe::run_native(
+        "fuzzygram",
+        native_options,
+        Box::new(move |cc| Ok(Box::new(CatalogApp::new(cc, catalog, title)))),
+    );
+    if let Err(err) = result {
+        eprintln!("could not start the window: {err}");
+        // A failed startup is a real error, not a graceful shutdown.
+        std::process::exit(1);
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match parse_args(&args) {
+        Ok(Mode::Help) => print_usage(),
+        Ok(Mode::Demo) => {
+            let catalog = match Catalog::open_in_memory() {
+                Ok(catalog) => catalog,
+                Err(e) => {
+                    eprintln!("failed to open in-memory catalog: {e}");
+                    std::process::exit(1);
+                }
+            };
+            seed_demo(&catalog);
+            run_app(catalog, "Demo (seeded sample catalog)".to_string());
+        }
+        Ok(Mode::Db(path)) => {
+            let catalog = match Catalog::open(&path) {
+                Ok(catalog) => catalog,
+                Err(e) => {
+                    eprintln!("failed to open catalog at {}: {e}", path.display());
+                    std::process::exit(1);
+                }
+            };
+            run_app(catalog, format!("Local catalog: {}", path.display()));
+        }
+        Ok(Mode::Telegram { tdlib, session_dir }) => {
+            run_telegram(tdlib, session_dir);
+        }
+        Err(message) => {
+            eprintln!("error: {message}\n");
+            print_usage();
+            std::process::exit(1);
+        }
+    }
+}
+
+/// A fake TDLib client for hermetic account-management tests: it records the
+/// requests it was asked to send and lets tests inject events. Because the app
+/// never starts a real hub in tests, [`TelegramApp::make_test_session`] builds a
+/// session from this fake client so adding/removing accounts stays offline.
+#[cfg(test)]
+mod test_client {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use crate::telegram::client::TgClient;
+    use crate::telegram::model::TgEvent;
+
+    #[derive(Default)]
+    struct FakeShared {
+        events: VecDeque<TgEvent>,
+        sent: Vec<String>,
+        next_extra: AtomicU64,
+    }
+
+    /// A fake client that queues injected events and records outgoing requests
+    /// verbatim. State is shared behind an `Arc` so a test can hold a handle that
+    /// observes (and injects into) the same client the session owns.
+    #[derive(Clone)]
+    pub struct FakeClient {
+        shared: Arc<Mutex<FakeShared>>,
+    }
+
+    impl Default for FakeClient {
+        fn default() -> Self {
+            Self {
+                shared: Arc::new(Mutex::new(FakeShared::default())),
+            }
+        }
+    }
+
+    impl FakeClient {
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        /// Queue an event for the next `try_next` calls.
+        pub fn push(&self, event: TgEvent) {
+            self.shared.lock().unwrap().events.push_back(event);
+        }
+
+        /// A snapshot of every request this client was asked to send.
+        pub fn sent_requests(&self) -> Vec<String> {
+            self.shared.lock().unwrap().sent.clone()
+        }
+    }
+
+    impl TgClient for FakeClient {
+        fn send(&self, json: String) {
+            self.shared.lock().unwrap().sent.push(json);
+        }
+
+        fn fresh_extra(&self) -> String {
+            let n = self
+                .shared
+                .lock()
+                .unwrap()
+                .next_extra
+                .fetch_add(1, Ordering::Relaxed);
+            format!("fz:{n}")
+        }
+
+        fn try_next(&self) -> Option<TgEvent> {
+            self.shared.lock().unwrap().events.pop_front()
+        }
+    }
+}
+
+// ------------------------------------------------------------------ tests
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn saved_ui_scale_is_bounded() {
+        use super::TelegramApp;
+        for scale in ["75", "100", "200"] {
+            assert_eq!(TelegramApp::parse_scale(scale), scale.parse().ok());
+        }
+        for invalid in ["", "0", "74", "201", "NaN", "125.5"] {
+            assert_eq!(TelegramApp::parse_scale(invalid), None);
+        }
+    }
+    use super::*;
+    use crate::telegram::local_chats::LocalChats;
+    use crate::telegram::model::{AuthState, ContentKind, Message, TgEvent};
+    use crate::telegram::notifications::SoundPlayer;
+    use eframe::Storage;
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    #[test]
+    fn demo_seed_builds_expected_layout() {
+        let cat = Catalog::open_in_memory().unwrap();
+        seed_demo(&cat);
+
+        // GIF tree: two roots, nested branches.
+        let gif_roots = cat.list_root_folders(FolderKind::Gif).unwrap();
+        assert_eq!(gif_roots.len(), 2);
+        let memes = gif_roots.iter().find(|f| f.name == "Memes").unwrap();
+        let pokemon = &cat.children(memes.id).unwrap()[0];
+        assert_eq!(pokemon.name, "Pokémon");
+        let pikachu = &cat.children(pokemon.id).unwrap()[0];
+        assert_eq!(pikachu.name, "Pikachu");
+
+        // Same GIF filed in multiple folders.
+        assert!(
+            cat.gifs_in_folder(memes.id)
+                .unwrap()
+                .iter()
+                .any(|a| a.as_str() == "demo://gif/pikachu")
+        );
+        assert!(
+            cat.gifs_in_folder(pikachu.id)
+                .unwrap()
+                .iter()
+                .any(|a| a.as_str() == "demo://gif/pikachu")
+        );
+
+        // Source pack hides a sticker locally; the curated pack must not hide it.
+        let sfw = cat
+            .list_root_folders(FolderKind::Sticker)
+            .unwrap()
+            .into_iter()
+            .find(|f| f.name == "SFW")
+            .unwrap();
+        let packs = cat.packs_in_folder(sfw.id).unwrap();
+        let source = packs
+            .iter()
+            .find(|c| c.kind == CollectionKind::Source)
+            .unwrap();
+        assert!(
+            cat.sticker_hidden(source.id, &sticker("demo://sticker/pikachu"))
+                .unwrap()
+        );
+        let curated = packs
+            .iter()
+            .find(|c| c.kind == CollectionKind::Local)
+            .unwrap();
+        let members = cat.list_stickers(curated.id).unwrap();
+        // The curated pack pulls from two source packs (cross-source curation)
+        // and still shows the sticker that is hidden in its source pack.
+        assert_eq!(members.len(), 3);
+        assert!(
+            members
+                .iter()
+                .any(|e| e.sticker.as_str() == "demo://sticker/pikachu" && !e.hidden)
+        );
+        let curated_refs: Vec<&str> = members.iter().map(|e| e.sticker.as_str()).collect();
+        assert!(curated_refs.contains(&"demo://sticker/bulbasaur"));
+
+        // Gen 1 is source pack seeded with its own stickers, so a user can
+        // actually curate from it.
+        let gen1 = cat
+            .list_packs()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.name == "Gen 1")
+            .unwrap();
+        assert_eq!(cat.list_stickers(gen1.id).unwrap().len(), 2);
+
+        // The demo seeds the media drawer roots so they are never empty.
+        assert!(
+            cat.gifs_in_root()
+                .unwrap()
+                .iter()
+                .any(|a| a.as_str() == "demo://gif/pikachu")
+        );
+        assert!(
+            cat.stickers_in_root()
+                .unwrap()
+                .iter()
+                .any(|s| s.as_str() == "demo://sticker/raichu")
+        );
+    }
+
+    #[test]
+    fn cli_parses_demo_db_and_help() {
+        assert_eq!(parse_args(&["--help".into()]).unwrap(), Mode::Help);
+        assert!(parse_args(&["--telegram".into(), "--demo".into()]).is_err());
+        assert!(parse_args(&["--tdlib".into(), "file".into()]).is_err());
+        assert_eq!(parse_args(&["--demo".to_string()]).unwrap(), Mode::Demo);
+        let Mode::Db(path) = parse_args(&["--db".to_string(), "x.sqlite".to_string()]).unwrap()
+        else {
+            panic!("expected Db mode");
+        };
+        assert_eq!(path, PathBuf::from("x.sqlite"));
+        assert_eq!(parse_args(&[]).unwrap(), Mode::Help);
+        assert!(parse_args(&["--demo".to_string(), "--db".to_string(), "x".to_string()]).is_err());
+        assert!(parse_args(&["--unknown".to_string()]).is_err());
+    }
+
+    #[test]
+    fn cli_parses_telegram_paths() {
+        let Mode::Telegram { tdlib, session_dir } = parse_args(&[
+            "--telegram".to_string(),
+            "--tdlib".to_string(),
+            "/tmp/libtdjson.so".to_string(),
+            "--session-dir".to_string(),
+            "/tmp/fz-session".to_string(),
+        ])
+        .unwrap() else {
+            panic!("expected Telegram mode");
+        };
+        assert_eq!(tdlib, Some(PathBuf::from("/tmp/libtdjson.so")));
+        assert_eq!(session_dir, Some(PathBuf::from("/tmp/fz-session")));
+    }
+
+    fn base_config(root: &std::path::Path) -> TdConfig {
+        TdConfig {
+            tdlib_path: PathBuf::from("/tmp/no-such-tdjson.so"),
+            session_dir: root.to_path_buf(),
+            api_id: 1,
+            api_hash: "test-hash".to_string(),
+            db_key: "test-db-key".to_string(),
+        }
+    }
+
+    /// Build a hermetic app rooted at `temp` with the legacy slot 0 plus
+    /// `extra_slots` additional registered slots, each with its own offline
+    /// session. No native hub or library is involved. Returns the app plus a
+    /// handle to each slot's fake client so a test can inject events and inspect
+    /// the requests that slot's session sent.
+    fn test_app_with_slots(
+        temp: &tempfile::TempDir,
+        extra_slots: u32,
+    ) -> (TelegramApp, BTreeMap<u32, super::test_client::FakeClient>) {
+        let root = temp.path();
+        let mut registry = AccountRegistry::load(root).expect("load registry");
+        for _ in 0..extra_slots {
+            registry.add_slot().expect("add slot");
+        }
+        let cfg = base_config(root);
+        let mut sessions = BTreeMap::new();
+        let mut handles = BTreeMap::new();
+        for slot in registry.slots() {
+            let client = super::test_client::FakeClient::new();
+            handles.insert(slot.id, client.clone());
+            sessions.insert(slot.id, TelegramSession::new(Box::new(client), &cfg));
+        }
+        (TelegramApp::new_for_test(registry, sessions, cfg), handles)
+    }
+
+    #[test]
+    fn switching_accounts_leaves_other_sessions_untouched() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 2); // slots 0, 1, 2
+        app.sessions.get_mut(&0).unwrap().selected_chat = Some(5);
+        app.sessions.get_mut(&1).unwrap().selected_chat = Some(9);
+        app.switch_account(1);
+        assert_eq!(app.registry.active(), 1);
+        // Switching only changes the active slot: no other session is mutated.
+        assert_eq!(app.sessions.get(&0).unwrap().selected_chat, Some(5));
+        assert_eq!(app.sessions.get(&1).unwrap().selected_chat, Some(9));
+        assert_eq!(app.sessions.get(&2).unwrap().selected_chat, None);
+        assert_eq!(app.account_label(1), "Account 1");
+    }
+
+    #[test]
+    fn export_settings_json_never_leaks_secrets() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 0);
+        // Populate every field a snapshot carries (including account identity data
+        // and a proxy block) to ensure none of the secret-bearing internals leak.
+        let _ = app.registry.set_display_name(0, Some("Primary"));
+        let _ = app.registry.set_color(0, Some("#3366FF"));
+        let _ = app.registry.set_theme(0, Some("dark"), &app.theme_ids());
+        let _ = app.registry.set_notify_muted(0, true);
+        let _ = app.registry.set_sound(0, Some("chime"));
+        let json = settings_presets::export_json(&app.settings_snapshot());
+        for secret in [
+            "password",
+            "passwd",
+            "secret",
+            "token",
+            "api_hash",
+            "db_key",
+            "user_id",
+            "session_dir",
+            "\"dir\"",
+        ] {
+            assert!(
+                !json.contains(secret),
+                "export leaked {secret:?} in: {json}"
+            );
+        }
+        // The exported document must still carry the chosen per-account fields and
+        // the proxy block (which holds only the no-secret auto-switch flag).
+        assert!(json.contains("Primary"));
+        assert!(json.contains("auto_switch"));
+        assert!(json.contains("dark"));
+    }
+
+    #[test]
+    fn account_shortcut_mapping_is_exact() {
+        // Ctrl+1 → position 0, Ctrl+2 → position 1, Ctrl+3 → position 2.
+        assert_eq!(TelegramApp::shortcut_position(1), Some(0));
+        assert_eq!(TelegramApp::shortcut_position(2), Some(1));
+        assert_eq!(TelegramApp::shortcut_position(3), Some(2));
+        // Any other digit has no mapping (so it never steals a key).
+        assert_eq!(TelegramApp::shortcut_position(0), None);
+        assert_eq!(TelegramApp::shortcut_position(4), None);
+    }
+
+    #[test]
+    fn account_theme_fallback_uses_global_for_unknown_or_none() {
+        let global = Theme::Dark;
+        // No override and an unknown slug both fall back to the global theme.
+        assert_eq!(
+            TelegramApp::resolve_account_theme(None, global),
+            Theme::Dark
+        );
+        assert_eq!(
+            TelegramApp::resolve_account_theme(Some("bogus"), global),
+            Theme::Dark
+        );
+        // A known override is honored; the fallback never mutates the global.
+        assert_eq!(
+            TelegramApp::resolve_account_theme(Some("light"), global),
+            Theme::Light
+        );
+        assert_eq!(
+            TelegramApp::resolve_account_theme(Some("tokyo-night"), global),
+            Theme::TokyoNight
+        );
+        assert_eq!(global, Theme::Dark, "global must be unchanged");
+    }
+
+    /// A minimal [`Message`] for notification-policy tests. Carries no text beyond a
+    /// stub, so the checks never depend on message content.
+    fn test_message(chat_id: i64, is_outgoing: bool) -> Message {
+        Message {
+            id: 1,
+            chat_id,
+            is_outgoing,
+            date: 100,
+            text: "hi".to_string(),
+            plain_text: true,
+            reply_to: None,
+            sender: None,
+            sender_chat: None,
+            content_kind: ContentKind::Text,
+            media: None,
+            document: None,
+            media_album_id: 0,
+            content_file_id: None,
+            media_gate: Default::default(),
+            reactions: None,
+            poll: None,
+            custom_emoji: Vec::new(),
+            service_notice: None,
+            topic_id: None,
+            entities: Vec::new(),
+        }
+    }
+
+    /// A [`SoundPlayer`] that records the ids it was asked to play, shared through an
+    /// `Arc` so the test can inspect the fake after it is boxed into the app.
+    #[derive(Clone, Default)]
+    struct FakeSoundPlayer {
+        played: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl SoundPlayer for FakeSoundPlayer {
+        fn play(&mut self, sound: &str) -> String {
+            self.played.lock().unwrap().push(sound.to_string());
+            String::new()
+        }
+    }
+
+    /// Enqueue an incoming message for `slot` and run the host's notification lane.
+    fn deliver_notice(
+        app: &mut TelegramApp,
+        handles: &BTreeMap<u32, super::test_client::FakeClient>,
+        slot: u32,
+        chat_id: i64,
+        is_outgoing: bool,
+        ctx: &egui::Context,
+    ) {
+        handles[&slot].push(TgEvent::NewMessage(test_message(chat_id, is_outgoing)));
+        app.sessions.get_mut(&slot).unwrap().poll();
+        app.process_notifications(ctx);
+    }
+
+    #[test]
+    fn muted_account_notice_produces_no_badge_and_no_sound() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, handles) = test_app_with_slots(&temp, 1); // slots 0, 1
+        app.registry.set_notify_muted(1, true).unwrap();
+        app.registry.set_sound(1, Some("chime")).unwrap();
+        let player = FakeSoundPlayer::default();
+        let played = Arc::clone(&player.played);
+        app.sound_player = Some(Box::new(player));
+        let ctx = egui::Context::default();
+        // A muted account must suppress both the badge and the sound.
+        deliver_notice(&mut app, &handles, 1, 10, false, &ctx);
+        assert_eq!(app.notifier.pending(1), 0, "muted account must not badge");
+        assert!(
+            played.lock().unwrap().is_empty(),
+            "muted account must not sound"
+        );
+    }
+
+    #[test]
+    fn active_open_chat_notice_produces_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, handles) = test_app_with_slots(&temp, 0);
+        app.sessions.get_mut(&0).unwrap().selected_chat = Some(10);
+        let player = FakeSoundPlayer::default();
+        let played = Arc::clone(&player.played);
+        app.sound_player = Some(Box::new(player));
+        let ctx = egui::Context::default();
+        ctx.input_mut(|input| input.focused = true);
+        // A message in the chat that is currently open and focused is already visible:
+        // no badge and no sound.
+        deliver_notice(&mut app, &handles, 0, 10, false, &ctx);
+        assert_eq!(app.notifier.pending(0), 0, "open chat must not badge");
+        assert!(
+            played.lock().unwrap().is_empty(),
+            "open chat must not sound"
+        );
+    }
+
+    #[test]
+    fn inactive_account_notice_badges_then_clears_on_switch() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, handles) = test_app_with_slots(&temp, 1); // slots 0, 1
+        app.registry.set_notify_muted(0, true).unwrap(); // mute the active account so it stays silent
+        app.registry.set_sound(1, Some("chime")).unwrap();
+        let player = FakeSoundPlayer::default();
+        let played = Arc::clone(&player.played);
+        app.sound_player = Some(Box::new(player));
+        let ctx = egui::Context::default();
+        // An inactive account's message is not yet visible: it must badge and sound.
+        deliver_notice(&mut app, &handles, 1, 10, false, &ctx);
+        assert_eq!(app.notifier.pending(1), 1, "inactive account must badge");
+        assert_eq!(played.lock().unwrap().as_slice(), &["chime".to_string()]);
+        // Switching to that account views it, clearing its pending badge.
+        app.switch_account(1);
+        assert_eq!(app.registry.active(), 1);
+        assert_eq!(app.notifier.pending(1), 0, "switch must clear the badge");
+    }
+
+    /// A read-only snapshot that only sets the global theme (leaving account and
+    /// proxy fields omitted), used by the read-only-fallback tests.
+    fn theme_only_snapshot() -> settings_presets::SettingsSnapshot {
+        settings_presets::SettingsSnapshot {
+            version: settings_presets::SNAPSHOT_VERSION,
+            theme: Some("dark".to_string()),
+            ui_scale: None,
+            accounts: Vec::new(),
+            proxy: None,
+        }
+    }
+
+    #[test]
+    fn read_only_fallback_preserves_valid_multi_account_registry_on_apply() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        // A valid multi-account registry already exists on disk.
+        let mut real = AccountRegistry::load(root).expect("load");
+        real.add_slot().expect("add slot"); // slots 0, 1
+        real.save().expect("save");
+        let baseline = std::fs::read(root.join("accounts.json")).unwrap();
+        // A failed TDLib startup falls back to `AccountRegistry::anchored`, a
+        // read-only slot-0-only registry; it must not rewrite the real file.
+        let fallback = AccountRegistry::anchored(root);
+        let cfg = base_config(root);
+        let mut app = TelegramApp::new_for_test(fallback, BTreeMap::new(), cfg);
+        let ctx = egui::Context::default();
+        app.apply_settings_snapshot(&theme_only_snapshot(), &ctx);
+        assert_eq!(
+            app.theme,
+            Theme::Dark,
+            "theme must still be applied in memory"
+        );
+        assert_eq!(
+            std::fs::read(root.join("accounts.json")).unwrap(),
+            baseline,
+            "read-only fallback must not overwrite accounts.json"
+        );
+    }
+
+    #[test]
+    fn read_only_fallback_preserves_corrupt_registry_on_apply() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let corrupt = b"{ this is not valid json\n".to_vec();
+        std::fs::write(root.join("accounts.json"), &corrupt).unwrap();
+        // The registry cannot be loaded -> the app falls back to the read-only anchor.
+        assert!(AccountRegistry::load(root).is_err());
+        let fallback = AccountRegistry::anchored(root);
+        let cfg = base_config(root);
+        let mut app = TelegramApp::new_for_test(fallback, BTreeMap::new(), cfg);
+        let ctx = egui::Context::default();
+        app.apply_settings_snapshot(&theme_only_snapshot(), &ctx);
+        assert_eq!(
+            std::fs::read(root.join("accounts.json")).unwrap(),
+            corrupt,
+            "must not rewrite or discard a corrupt registry"
+        );
+    }
+
+    #[test]
+    fn account_edits_persist_across_reload() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 0); // slot 0
+        // Edit per-account fields through the single commit path.
+        app.registry.set_display_name(0, Some("Primary")).unwrap();
+        app.registry.set_color(0, Some("#3366FF")).unwrap();
+        app.registry.set_notify_muted(0, true).unwrap();
+        app.registry.set_sound(0, Some("chime")).unwrap();
+        app.commit_registry();
+        // Reload from disk and confirm every edit survived.
+        let reloaded = AccountRegistry::load(temp.path()).expect("reload");
+        let slot = reloaded
+            .slots()
+            .iter()
+            .find(|s| s.id == 0)
+            .expect("slot 0 present");
+        assert_eq!(slot.display_name.as_deref(), Some("Primary"));
+        assert_eq!(slot.color.as_deref(), Some("#3366FF"));
+        assert!(slot.notify_muted);
+        assert_eq!(slot.sound.as_deref(), Some("chime"));
+    }
+
+    #[test]
+    fn apply_partial_import_leaves_omitted_fields_unchanged() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 0);
+        app.registry.set_display_name(0, Some("Original")).unwrap();
+        app.registry.set_color(0, Some("#112233")).unwrap();
+        app.commit_registry();
+        let ctx = egui::Context::default();
+        // A partial import: only the name is set; color/theme/mute/sound are omitted.
+        let snapshot = settings_presets::SettingsSnapshot {
+            version: settings_presets::SNAPSHOT_VERSION,
+            theme: None,
+            ui_scale: None,
+            accounts: vec![settings_presets::AccountLook {
+                slot_id: 0,
+                name: Some("Renamed".to_string()),
+                color: None,
+                theme: None,
+                muted: None,
+                sound: None,
+            }],
+            proxy: None,
+        };
+        app.apply_settings_snapshot(&snapshot, &ctx);
+        assert_eq!(app.registry.display_label(0), "Renamed");
+        // Omitted fields are left untouched.
+        assert_eq!(app.registry.color_rgb(0), Some([0x11, 0x22, 0x33]));
+    }
+
+    #[test]
+    fn apply_import_with_unknown_slot_is_skipped_without_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 0);
+        let ctx = egui::Context::default();
+        // The import references a slot this install does not have.
+        let snapshot = settings_presets::SettingsSnapshot {
+            version: settings_presets::SNAPSHOT_VERSION,
+            theme: None,
+            ui_scale: None,
+            accounts: vec![settings_presets::AccountLook {
+                slot_id: 9,
+                name: Some("Zed".to_string()),
+                color: None,
+                theme: None,
+                muted: None,
+                sound: None,
+            }],
+            proxy: None,
+        };
+        // The preview shows the unknown slot as skipped.
+        let current = app.settings_snapshot();
+        let changes = settings_presets::diff(&current, &snapshot);
+        assert!(
+            changes
+                .iter()
+                .any(|c| c.field.contains("account 9 (skipped)")),
+            "unknown slot must be shown as skipped: {changes:?}"
+        );
+        // Apply neither errors nor adds a bogus slot.
+        app.apply_settings_snapshot(&snapshot, &ctx);
+        assert_eq!(app.registry.slots().len(), 1, "no phantom slot added");
+        assert!(app.account_notice.is_none(), "no setter error expected");
+    }
+
+    #[test]
+    fn silent_account_does_not_consume_sound_cooldown() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, handles) = test_app_with_slots(&temp, 1); // slots 0, 1
+        // Slot 0 (active) is silent; slot 1 is audible.
+        app.registry.set_sound(0, Some("none")).unwrap();
+        app.registry.set_sound(1, Some("chime")).unwrap();
+        let player = FakeSoundPlayer::default();
+        let played = Arc::clone(&player.played);
+        app.sound_player = Some(Box::new(player));
+        let ctx = egui::Context::default();
+        // The silent notice must not reserve the global cooldown, so the audible
+        // notice from the other account still plays immediately.
+        deliver_notice(&mut app, &handles, 0, 10, false, &ctx);
+        deliver_notice(&mut app, &handles, 1, 11, false, &ctx);
+        assert_eq!(
+            played.lock().unwrap().as_slice(),
+            &["chime".to_string()],
+            "the audible notice must play; the silent one must not consume the cooldown"
+        );
+    }
+
+    #[test]
+    fn effective_theme_prefers_override_and_never_installs_global_over_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 0);
+        // A per-account override must win over the global theme.
+        app.registry
+            .set_theme(0, Some("tokyo-night"), &app.theme_ids())
+            .unwrap();
+        app.theme = Theme::Dark;
+        assert_eq!(
+            app.effective_theme(),
+            Theme::TokyoNight,
+            "override must win"
+        );
+        // Installing through the single theme path does not install the global
+        // theme over an active override.
+        let ctx = egui::Context::default();
+        app.install_theme(&ctx);
+        assert_eq!(
+            app.effective_theme(),
+            Theme::TokyoNight,
+            "global theme must not override an active override"
+        );
+        // Clearing the override falls back to the global theme.
+        app.registry.set_theme(0, None, &app.theme_ids()).unwrap();
+        assert_eq!(
+            app.effective_theme(),
+            Theme::Dark,
+            "must fall back to global"
+        );
+    }
+
+    #[test]
+    fn add_account_honors_the_cap() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 0);
+        assert_eq!(app.add_account().unwrap(), 1);
+        assert_eq!(app.add_account().unwrap(), 2);
+        // The cap is reached: a fourth account is refused.
+        let err = app.add_account().unwrap_err();
+        assert!(err.contains("At most"), "unexpected error: {err}");
+        assert_eq!(app.registry.slots().len(), 3);
+        assert_eq!(app.sessions.len(), 3);
+    }
+
+    #[test]
+    fn remove_account_refuses_the_last_and_reassigns_active() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 0);
+        // The single remaining account (slot 0) can never be removed.
+        assert!(app.remove_account(0).is_err());
+        // Add a second account, then remove it: active must not dangle.
+        app.add_account().unwrap();
+        assert_eq!(app.registry.slots().len(), 2);
+        assert_eq!(app.sessions.len(), 2);
+        app.remove_account(1).unwrap();
+        assert_eq!(app.registry.slots().len(), 1);
+        assert_eq!(app.sessions.len(), 1);
+        assert!(!app.sessions.contains_key(&1));
+        assert_eq!(app.registry.active(), 0);
+        // Removing the *active* account falls back to slot 0.
+        app.add_account().unwrap();
+        app.switch_account(1);
+        assert_eq!(app.registry.active(), 1);
+        app.remove_account(1).unwrap();
+        assert_eq!(app.registry.active(), 0);
+        assert!(!app.sessions.contains_key(&1));
+    }
+
+    #[test]
+    fn logout_or_removal_clears_slot_local_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 1); // slots 0, 1
+        // Seed distinct local state for each slot.
+        let mut local0 = LocalChats::default();
+        local0.pin(42);
+        *app.local_chats.slot_mut("0") = local0;
+        app.last_opened_per_slot.insert(
+            0,
+            LastOpened {
+                list: ChatListId::Main,
+                chat_id: Some(42),
+            },
+        );
+        app.startup_applied.insert(0);
+        app.local_chats_seeded.insert(0);
+        Arc::make_mut(&mut app.appearance)
+            .chat_wallpapers
+            .insert("0:42".to_string(), Wallpaper::Theme);
+
+        let mut local1 = LocalChats::default();
+        local1.pin(7);
+        *app.local_chats.slot_mut("1") = local1;
+        app.last_opened_per_slot.insert(
+            1,
+            LastOpened {
+                list: ChatListId::Archive,
+                chat_id: None,
+            },
+        );
+        app.startup_applied.insert(1);
+        app.local_chats_seeded.insert(1);
+        Arc::make_mut(&mut app.appearance)
+            .chat_wallpapers
+            .insert("1:7".to_string(), Wallpaper::Theme);
+
+        // Logout slot 0 (recreate). A fresh sign-in must not inherit any of slot 0's
+        // local state, while slot 1's state is left completely intact.
+        app.recreate_session(0);
+
+        assert!(
+            !app.local_chats.slot("0").is_some_and(|l| l.is_pinned(42)),
+            "slot 0's pin must be cleared on logout"
+        );
+        assert!(!app.last_opened_per_slot.contains_key(&0));
+        assert!(!app.startup_applied.contains(&0));
+        assert!(!app.local_chats_seeded.contains(&0));
+        assert!(!app.appearance.chat_wallpapers.contains_key("0:42"));
+        // Slot 1 unaffected.
+        assert!(app.local_chats.slot("1").is_some_and(|l| l.is_pinned(7)));
+        assert!(app.last_opened_per_slot.contains_key(&1));
+        assert!(app.startup_applied.contains(&1));
+        assert!(app.local_chats_seeded.contains(&1));
+        assert!(app.appearance.chat_wallpapers.contains_key("1:7"));
+
+        // Removal path clears the removed slot too.
+        let (mut app2, _) = test_app_with_slots(&temp, 1); // slots 0, 1
+        let mut la = LocalChats::default();
+        la.pin(9);
+        *app2.local_chats.slot_mut("1") = la;
+        app2.startup_applied.insert(1);
+        app2.local_chats_seeded.insert(1);
+        app2.remove_account(1).unwrap();
+        assert!(!app2.local_chats.slot("1").is_some_and(|l| l.is_pinned(9)));
+        assert!(!app2.startup_applied.contains(&1));
+        assert!(!app2.local_chats_seeded.contains(&1));
+        assert!(
+            app2.registry.slots().iter().all(|s| s.id != 1),
+            "the removed slot must be unregistered"
+        );
+    }
+
+    #[test]
+    fn removing_an_account_logs_out_then_removes_after_closed() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, handles) = test_app_with_slots(&temp, 1); // slots 0, 1
+        // Arming + confirming sends logOut on that account only, and the slot and
+        // session both stay until a Closed state arrives (never optimistic).
+        app.begin_remove(1).unwrap();
+        assert_eq!(app.registry.slots().len(), 2, "slot must stay until closed");
+        assert!(
+            app.sessions.contains_key(&1),
+            "session must stay until closed"
+        );
+        assert!(app.removing.is_some(), "a sign-out must be in flight");
+        let sent = handles.get(&1).unwrap().sent_requests();
+        assert!(
+            sent.iter().any(|s| s.contains("\"@type\":\"logOut\"")),
+            "the removed account must receive a logOut: {sent:?}"
+        );
+        assert!(
+            handles
+                .get(&0)
+                .unwrap()
+                .sent_requests()
+                .iter()
+                .all(|s| !s.contains("\"@type\":\"logOut\"")),
+            "the unrelated account must not log out"
+        );
+        // The account is only forgotten once the server confirms the sign-out: the
+        // session first reaches LoggingOut (server accepted) and only then Closed.
+        // Fail closed: a mere Closed without LoggingOut must NOT remove.
+        handles
+            .get(&1)
+            .unwrap()
+            .push(TgEvent::auth(AuthState::LoggingOut));
+        handles
+            .get(&1)
+            .unwrap()
+            .push(TgEvent::auth(AuthState::Closed));
+        app.poll_accounts();
+        assert_eq!(app.registry.slots().len(), 1, "closed must trigger removal");
+        assert!(
+            !app.sessions.contains_key(&1),
+            "session dropped after closed"
+        );
+        assert!(app.removing.is_none(), "no sign-out left in flight");
+        assert!(
+            !temp.path().join("accounts/1").exists(),
+            "the slot directory must be removed after logout"
+        );
+    }
+
+    #[test]
+    fn logging_out_slot_zero_recreates_session_and_keeps_slot() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, handles) = test_app_with_slots(&temp, 0); // slot 0 only
+        // Log out is allowed for slot 0 (it never removes the root account).
+        app.begin_logout(0).unwrap();
+        assert!(app.logout.is_some(), "log-out must be in flight");
+        assert_eq!(app.registry.slots().len(), 1, "slot must stay registered");
+        assert!(
+            app.sessions.contains_key(&0),
+            "session must stay until closed"
+        );
+        // The server confirms the sign-out by reaching authorizationStateClosed.
+        handles
+            .get(&0)
+            .unwrap()
+            .push(TgEvent::auth(AuthState::Closed));
+        app.poll_accounts();
+        assert!(app.logout.is_none(), "log-out must clear after closed");
+        assert!(app.removing.is_none(), "log-out must not touch removal");
+        assert_eq!(app.registry.slots().len(), 1, "slot 0 is never removed");
+        let recreated = app.sessions.get(&0).expect("session must be recreated");
+        assert!(
+            !matches!(recreated.state.auth, AuthState::Closed),
+            "a fresh session must start the sign-in flow again"
+        );
+    }
+
+    #[test]
+    fn logging_out_slot_one_keeps_the_slot_and_clears_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, handles) = test_app_with_slots(&temp, 1); // slots 0, 1
+        app.registry.record_identity(1, 99, None).unwrap();
+        app.begin_logout(1).unwrap();
+        assert!(app.logout.is_some());
+        handles
+            .get(&1)
+            .unwrap()
+            .push(TgEvent::auth(AuthState::Closed));
+        app.poll_accounts();
+        assert!(app.logout.is_none());
+        assert!(app.removing.is_none());
+        assert_eq!(
+            app.registry.slots().len(),
+            2,
+            "slot 1 must stay registered after log-out"
+        );
+        assert!(app.sessions.contains_key(&1), "session 1 must be recreated");
+        let slot1 = app.registry.slots().iter().find(|s| s.id == 1).unwrap();
+        assert_eq!(slot1.user_id, None, "recorded identity must be cleared");
+    }
+
+    #[test]
+    fn remove_account_error_clears_removing() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, handles) = test_app_with_slots(&temp, 0);
+        // Slot 0 cannot be removed (its directory is the root). A Closed session must
+        // not loop forever trying to remove it.
+        app.removing = Some(PendingRemove {
+            slot: 0,
+            started: Instant::now(),
+            timeout_noted: false,
+        });
+        handles
+            .get(&0)
+            .unwrap()
+            .push(TgEvent::auth(AuthState::LoggingOut));
+        handles
+            .get(&0)
+            .unwrap()
+            .push(TgEvent::auth(AuthState::Closed));
+        app.poll_accounts();
+        assert!(
+            app.removing.is_none(),
+            "a failed removal must clear the pending state"
+        );
+        assert!(
+            app.account_notice.is_some(),
+            "the error must be surfaced as a notice"
+        );
+    }
+
+    #[test]
+    fn logout_second_slot_is_refused_while_one_is_pending() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 2); // slots 0, 1, 2
+        app.begin_logout(1).unwrap();
+        assert!(app.logout.is_some());
+        // A second log-out on a different slot is refused (single pending op).
+        let err = app.begin_logout(2).unwrap_err();
+        assert!(err.contains("in progress"), "unexpected error: {err}");
+        // Re-arming the SAME slot's log-out is allowed.
+        app.begin_logout(1).unwrap();
+        assert_eq!(app.logout.unwrap().slot, 1);
+    }
+
+    #[test]
+    fn remove_is_refused_while_logout_is_pending() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 2); // slots 0, 1, 2
+        app.begin_logout(1).unwrap();
+        // A removal while a log-out is pending is refused (no overlapping ops).
+        let err = app.begin_remove(2).unwrap_err();
+        assert!(err.contains("in progress"), "unexpected error: {err}");
+        assert!(app.removing.is_none(), "no removal may start");
+    }
+
+    #[test]
+    fn remove_is_refused_for_other_slot_while_one_removal_is_pending() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 2); // slots 0, 1, 2
+        app.begin_remove(1).unwrap();
+        assert!(app.removing.is_some());
+        // Removing a DIFFERENT slot while one removal is pending is refused.
+        let err = app.begin_remove(2).unwrap_err();
+        assert!(err.contains("in progress"), "unexpected error: {err}");
+        // Re-arming the SAME slot (a retry) stays allowed.
+        app.begin_remove(1).unwrap();
+        assert_eq!(app.removing.unwrap().slot, 1);
+    }
+
+    #[test]
+    fn crashed_closed_keeps_the_slot_until_forced() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, handles) = test_app_with_slots(&temp, 1); // slots 0, 1
+        app.begin_remove(1).unwrap();
+        // The session reaches Closed WITHOUT ever reaching LoggingOut (a crash): fail
+        // closed and keep the slot rather than deleting local data on a guess.
+        handles
+            .get(&1)
+            .unwrap()
+            .push(TgEvent::auth(AuthState::Closed));
+        app.poll_accounts();
+        assert_eq!(
+            app.registry.slots().len(),
+            2,
+            "a crashed Closed must keep the slot"
+        );
+        assert!(app.removing.is_some(), "the sign-out must stay in flight");
+        // The directory is still present (never deleted without a confirmed log-out).
+        assert!(temp.path().join("accounts/1").exists());
+    }
+
+    #[test]
+    fn timeout_arms_force_remove_and_still_keeps_slot() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 1); // slots 0, 1
+        app.begin_remove(1).unwrap();
+        // Simulate the sign-out stalling: the deadline has passed but no LoggingOut.
+        app.removing.as_mut().unwrap().started = Instant::now() - std::time::Duration::from_secs(6);
+        app.poll_accounts();
+        assert!(
+            app.removing.as_ref().unwrap().timeout_noted,
+            "the timeout must be noted so Force remove becomes available"
+        );
+        assert_eq!(
+            app.registry.slots().len(),
+            2,
+            "the slot is kept until the user force-removes"
+        );
+        // The force-remove confirmation is eligible exactly after the timeout.
+        assert!(app.removing.unwrap().timeout_noted);
+    }
+
+    #[test]
+    fn no_live_session_keeps_slot_until_retry_or_force() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 1); // slots 0, 1
+        // The slot's client failed to start: no live session exists for it.
+        app.sessions.remove(&1);
+        app.begin_remove(1).unwrap();
+        assert!(app.removing.is_some());
+        app.poll_accounts();
+        assert_eq!(
+            app.registry.slots().len(),
+            2,
+            "no live session -> keep the slot (fail closed)"
+        );
+        assert!(app.removing.is_some());
+        assert!(temp.path().join("accounts/1").exists());
+    }
+
+    /// An in-memory [`eframe::Storage`] so preference persistence can be exercised
+    /// without a real eframe app directory.
+    #[derive(Default)]
+    struct MemStorage(HashMap<String, String>);
+
+    impl eframe::Storage for MemStorage {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.to_string(), value);
+        }
+        fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn persisted_prefs_round_trip_through_storage_keys() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 0);
+        // Non-default values across every preference document.
+        Arc::make_mut(&mut app.appearance).font_size_pt = 18.0;
+        Arc::make_mut(&mut app.appearance).bubble_tail = false;
+        app.tray_prefs = TrayPrefs {
+            enabled: true,
+            minimize_to_tray: true,
+            close_to_tray: true,
+            start_minimized: false,
+        };
+        app.startup_prefs = StartupPrefs {
+            open_on_start: StartupTarget::Folder(ChatListId::Archive),
+            remember_last_chat: false,
+        };
+        app.last_opened_per_slot.insert(
+            0,
+            LastOpened {
+                list: ChatListId::Archive,
+                chat_id: Some(7),
+            },
+        );
+
+        let mut storage = MemStorage::default();
+        app.persist_prefs_into(&mut storage);
+
+        // A fresh app must load exactly the same values back.
+        let (mut app2, _) = test_app_with_slots(&temp, 0);
+        app2.load_persisted_prefs(Some(&storage));
+        assert_eq!(*app2.appearance, *app.appearance);
+        assert_eq!(app2.tray_prefs, app.tray_prefs);
+        assert_eq!(app2.startup_prefs, app.startup_prefs);
+        assert_eq!(app2.last_opened_per_slot, app.last_opened_per_slot);
+    }
+
+    #[test]
+    fn corrupt_prefs_json_fails_closed_to_defaults() {
+        let temp = tempfile::tempdir().unwrap();
+        // A valid local-chats file so the only notice comes from the corrupt
+        // appearance document rather than the filesystem-backed store.
+        std::fs::write(temp.path().join("local_chats.json"), b"{}").unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 0);
+        let mut storage = MemStorage::default();
+        storage.set_string(TelegramApp::APPEARANCE_KEY, "not json".to_string());
+        storage.set_string(TelegramApp::TRAY_KEY, "{".to_string());
+        storage.set_string(TelegramApp::STARTUP_KEY, "bogus".to_string());
+        storage.set_string(TelegramApp::LAST_OPENED_KEY, "[]".to_string());
+        app.load_persisted_prefs(Some(&storage));
+        assert_eq!(*app.appearance, AppearancePrefs::default());
+        assert_eq!(app.tray_prefs, TrayPrefs::default());
+        assert_eq!(app.startup_prefs, StartupPrefs::default());
+        assert!(app.last_opened_per_slot.is_empty());
+        let notice = app
+            .prefs_notice
+            .as_deref()
+            .expect("corrupt prefs must surface a notice");
+        assert!(
+            !notice.contains("telegram_appearance"),
+            "notice must not leak a storage key: {notice}"
+        );
+        assert!(
+            !notice.contains(temp.path().to_str().unwrap()),
+            "notice must not leak a path: {notice}"
+        );
+    }
+
+    #[test]
+    fn apply_startup_runs_once_per_incarnation_and_reruns_on_recreate() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 0);
+        app.startup_prefs.open_on_start = StartupTarget::Folder(ChatListId::Archive);
+
+        // 1. Not authenticated yet: the slot is retried, never marked applied.
+        app.apply_startup(Instant::now());
+        assert!(
+            app.startup_applied.is_empty(),
+            "an unready session must not be marked applied"
+        );
+
+        // 2. Once authenticated, the startup target is resolved and applied.
+        app.sessions.get_mut(&0).unwrap().state.auth = AuthState::Ready;
+        app.apply_startup(Instant::now());
+        assert!(app.startup_applied.contains(&0));
+        assert_eq!(
+            app.sessions.get(&0).unwrap().current_list(),
+            ChatListId::Archive
+        );
+
+        // 3. A preference change does not re-resolve an already-applied slot.
+        app.startup_prefs.open_on_start = StartupTarget::Folder(ChatListId::Main);
+        app.apply_startup(Instant::now());
+        assert_eq!(
+            app.sessions.get(&0).unwrap().current_list(),
+            ChatListId::Archive,
+            "an applied slot must not be re-resolved"
+        );
+
+        // 4. A fresh incarnation (slot cleared) re-resolves to the current target.
+        app.startup_applied.remove(&0);
+        app.apply_startup(Instant::now());
+        assert_eq!(
+            app.sessions.get(&0).unwrap().current_list(),
+            ChatListId::Main
+        );
+    }
+
+    #[test]
+    fn record_last_opened_respects_remember_last_chat() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 0);
+        app.startup_prefs.remember_last_chat = true;
+        // Startup must have resolved this slot this incarnation, and the session must
+        // be authenticated, before a position is recorded (never the initial state).
+        app.startup_applied.insert(0);
+        app.sessions.get_mut(&0).unwrap().state.auth = AuthState::Ready;
+        app.sessions.get_mut(&0).unwrap().selected_chat = Some(42);
+        app.record_last_opened();
+        let last = app
+            .last_opened_per_slot
+            .get(&0)
+            .expect("remembering must record when enabled");
+        assert_eq!(last.chat_id, Some(42));
+
+        let (mut app2, _) = test_app_with_slots(&temp, 0);
+        app2.startup_prefs.remember_last_chat = false;
+        app2.startup_applied.insert(0);
+        app2.sessions.get_mut(&0).unwrap().state.auth = AuthState::Ready;
+        app2.sessions.get_mut(&0).unwrap().selected_chat = Some(99);
+        app2.record_last_opened();
+        assert!(
+            app2.last_opened_per_slot.is_empty(),
+            "remembering must not record when disabled"
+        );
+    }
+
+    #[test]
+    fn record_last_opened_skips_unresolved_or_unauthenticated_slot() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 0);
+        app.startup_prefs.remember_last_chat = true;
+        // Not yet authenticated: must not record even though startup never ran.
+        app.sessions.get_mut(&0).unwrap().selected_chat = Some(42);
+        app.record_last_opened();
+        assert!(app.last_opened_per_slot.is_empty());
+
+        // Authenticated but startup not yet applied: still not recorded (the initial
+        // Main/no-chat state must never overwrite a saved position).
+        let (mut app2, _) = test_app_with_slots(&temp, 0);
+        app2.startup_prefs.remember_last_chat = true;
+        app2.sessions.get_mut(&0).unwrap().state.auth = AuthState::Ready;
+        app2.sessions.get_mut(&0).unwrap().selected_chat = Some(42);
+        app2.record_last_opened();
+        assert!(app2.last_opened_per_slot.is_empty());
+    }
+
+    #[test]
+    fn sync_local_chats_drains_and_saves_to_session_dir() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 0);
+        // Seed a local pin and mark it dirty, exactly as the options menu would.
+        let session = app.sessions.get_mut(&0).unwrap();
+        let mut local = LocalChats::default();
+        local.pin(42);
+        session.set_local_chats(local);
+        session.mark_local_chats_dirty();
+
+        app.sync_local_chats();
+
+        // The store must now hold the pin and the file must be written to disk.
+        assert!(
+            app.local_chats.slot("0").unwrap().is_pinned(42),
+            "the drained change must reach the store"
+        );
+        let on_disk = std::fs::read_to_string(&app.local_chats_path).expect("written file");
+        assert!(
+            on_disk.contains("42"),
+            "the saved file must contain the pin"
+        );
+    }
+
+    #[test]
+    fn corrupt_local_chats_json_loads_empty_without_path() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("local_chats.json"), b"not json").unwrap();
+        let mut registry = AccountRegistry::load(temp.path()).expect("load registry");
+        registry.add_slot().expect("add slot");
+        let cfg = base_config(temp.path());
+        let mut sessions = BTreeMap::new();
+        for slot in registry.slots() {
+            let client = super::test_client::FakeClient::new();
+            sessions.insert(slot.id, TelegramSession::new(Box::new(client), &cfg));
+        }
+        let app = TelegramApp::new_for_test(registry, sessions, cfg);
+        assert_eq!(
+            app.local_chats.len(),
+            0,
+            "a corrupt file must load as an empty store"
+        );
+        let notice = app
+            .prefs_notice
+            .as_deref()
+            .expect("a corrupt file must surface a notice");
+        assert!(
+            !notice.contains("local_chats.json"),
+            "notice must not leak a path: {notice}"
+        );
+        assert!(
+            !notice.contains(temp.path().to_str().unwrap()),
+            "notice must not leak a path: {notice}"
+        );
+    }
+
+    #[test]
+    fn close_request_without_tray_does_not_hide_window() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 0);
+        app.tray_prefs.close_to_tray = true;
+        app.window_visible = true;
+        let ctx = egui::Context::default();
+        // Synthesize a window manager close request on the root viewport.
+        ctx.input_mut(|i| {
+            i.raw
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .events
+                .push(egui::ViewportEvent::Close);
+        });
+        app.handle_window_commands(&ctx);
+        assert!(
+            app.window_visible,
+            "with no tray a close must not hide the window (it quits normally)"
+        );
+        assert!(!app.tray_quit_requested);
+    }
+
+    #[test]
+    fn disabling_the_tray_reveals_the_window() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 0);
+        app.tray_prefs.enabled = true;
+        app.window_visible = false;
+        let ctx = egui::Context::default();
+        app.disable_tray(&ctx);
+        assert!(
+            app.window_visible,
+            "un-checking the tray must never leave the window hidden"
+        );
+        assert!(app.tray.is_none());
+        assert!(
+            !app.tray_attempted,
+            "re-enabling the tray must retry a start"
+        );
+    }
+
+    #[test]
+    fn wallpaper_path_field_is_never_prefilled_from_storage() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 0);
+        Arc::make_mut(&mut app.appearance).wallpaper = Wallpaper::Image {
+            path: "/srv/media/photo.png".to_string(),
+        };
+        let mut storage = MemStorage::default();
+        app.persist_prefs_into(&mut storage);
+
+        let (mut app2, _) = test_app_with_slots(&temp, 0);
+        // Simulate a stale value from a previous frame; loading must clear it so a
+        // stored host path is never echoed into the picker text field.
+        app2.appearance_ui.wallpaper_image_path = "stale".to_string();
+        app2.load_persisted_prefs(Some(&storage));
+        assert!(matches!(app2.appearance.wallpaper, Wallpaper::Image { .. }));
+        assert!(
+            app2.appearance_ui.wallpaper_image_path.is_empty(),
+            "stored wallpaper paths must not be echoed into the text field"
+        );
+    }
+
+    #[test]
+    fn settings_rows_render_without_panicking() {
+        let temp = tempfile::tempdir().unwrap();
+        let (app, _) = test_app_with_slots(&temp, 0);
+        // `egui::__run_test_ui` requires an `Fn` closure, so drive the app through a
+        // `RefCell` instead of capturing a `&mut` (which would be `FnMut`).
+        let app = std::cell::RefCell::new(app);
+        egui::__run_test_ui(|ui| {
+            let mut app = app.borrow_mut();
+            app.appearance_rows_ui(ui);
+            app.tray_rows_ui(ui);
+            app.startup_rows_ui(ui);
+        });
+    }
+}

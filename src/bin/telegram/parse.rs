@@ -1,0 +1,3432 @@
+//! Parse the allowlisted TDLib JSON messages into typed events.
+//!
+//! TDLib serializes int64 fields as JSON strings and int32/int53 fields as JSON
+//! numbers. All integer extraction here accepts either representation, so the app
+//! does not depend on TDLib's choice for a given field.
+use crate::telegram::account_catalog::{parse_account_id, reply_extra};
+use crate::telegram::actions::is_action_extra;
+use crate::telegram::chat_folders::{
+    ChatListId, LOAD_CHATS_PREFIX, parse_chat_position, parse_update_chat_folders,
+};
+use crate::telegram::chat_members_panel::is_bulk_member_extra;
+use crate::telegram::chat_mute::ChatNotificationSettings;
+use crate::telegram::compose_media::is_compose_media_extra;
+use crate::telegram::document;
+use crate::telegram::document_transfer::is_document_transfer_extra;
+use crate::telegram::downloads::is_downloads_extra;
+use crate::telegram::drawer_source::is_drawer_source_extra;
+use crate::telegram::favorites::is_favorites_extra;
+use crate::telegram::favorites_write::is_favorites_write_extra;
+use crate::telegram::filing::is_filing_extra;
+use crate::telegram::forward::is_forward_extra;
+use crate::telegram::installed_packs::is_installed_packs_extra;
+use crate::telegram::join_requests::is_join_requests_extra;
+use crate::telegram::link_media;
+use crate::telegram::media;
+use crate::telegram::model::{
+    AuthState, ChatInfo, ChatKind, ChatPermissions, ChatUpdate, ConnectionState, ContentKind,
+    EmojiSpan, Message, RasterPreviewRef, ReplyRef, ReplyResult, TgEvent, TimelineMedia, UserInfo,
+    UserKind,
+};
+use crate::telegram::moderation::is_moderation_extra;
+use crate::telegram::network_stats::is_network_stats_extra;
+use crate::telegram::packs_write::is_packs_write_extra;
+use crate::telegram::pins::is_pins_extra;
+use crate::telegram::playback_source;
+use crate::telegram::polls;
+use crate::telegram::preview;
+use crate::telegram::raster;
+use crate::telegram::reactions;
+use crate::telegram::resend::is_resend_extra;
+use crate::telegram::rich;
+use crate::telegram::search::{is_search_extra, parse_search_reply};
+use crate::telegram::transfers::is_transfer_extra;
+use serde_json::Value;
+/// Parse one raw JSON string (update or reply) into an event. Returns `None` for
+/// messages the app does not consume.
+pub fn parse_update(raw: &str) -> Option<TgEvent> {
+    let v: Value = serde_json::from_str(raw).ok()?;
+    let kind = v.get("@type")?.as_str()?;
+    // Correlated `getMessage` / `getMessageProperties` replies (and their errors)
+    // carry a `fzg`-prefixed `@extra`; these need the raw object for the filing
+    // coordinator, so route them before the typed dispatch. Raw JSON is retained
+    // only for these tagged replies.
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(is_filing_extra)
+    {
+        return Some(TgEvent::Filing(raw.to_string()));
+    }
+    // `fzr`-prefixed replies belong to the resend coordinator, which likewise needs
+    // the raw `message` / `messageProperties` object to re-parse and re-verify.
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(is_resend_extra)
+    {
+        return Some(TgEvent::Resend(raw.to_string()));
+    }
+    // `fzf`-prefixed replies belong to the account-saved favorites coordinator; they
+    // carry a raw `animations` / `stickers` / `error` object that must be re-parsed.
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(is_favorites_extra)
+    {
+        return Some(TgEvent::Favorites(raw.to_string()));
+    }
+    // `fzw`-prefixed replies belong to the favorites-write coordinator (`ok` / `error`
+    // for `addFavoriteSticker` / `removeFavoriteSticker` / `addSavedAnimation` /
+    // `removeSavedAnimation`). Raw JSON is retained so the coordinator can
+    // exact-correlate by `@extra` and revalidate the mutation outcome.
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(is_favorites_write_extra)
+    {
+        return Some(TgEvent::FavoritesWrite(raw.to_string()));
+    }
+    // `fzq`-prefixed replies are in-chat message search results (`foundChatMessages`
+    // or a correlated `error`); parse them into a typed search reply.
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(is_search_extra)
+    {
+        return parse_search_reply(&v).map(TgEvent::Search);
+    }
+    // `fza`-prefixed replies belong to the message-action coordinator (reply/edit/delete).
+    // They carry a `messageProperties` permission reply, or the `message`/`ok`/`error`
+    // reply to an `editMessageText` / `deleteMessages` dispatch; raw JSON is retained.
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(is_action_extra)
+    {
+        return Some(TgEvent::Actions(raw.to_string()));
+    }
+    // `fzdt`-prefixed replies belong to the explicit document-download coordinator
+    // (getMessage / getMessageProperties / error). Raw JSON is retained so the
+    // coordinator can revalidate identity and exact can_be_saved.
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(is_document_transfer_extra)
+    {
+        return Some(TgEvent::Transfer(raw.to_string()));
+    }
+    // `fzpin`-prefixed replies belong to the pinned-message coordinator (getChatPinnedMessage /
+    // getMessageProperties / pin/unpin replies). Raw JSON is retained for revalidation.
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(is_pins_extra)
+    {
+        return Some(TgEvent::Pins(raw.to_string()));
+    }
+    // `fzds`-prefixed replies belong to the local drawer-source coordinator
+    // (getMessage / getMessageProperties / error). Raw JSON is retained so the
+    // coordinator can exact-correlate the live source and revalidate it.
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(is_drawer_source_extra)
+    {
+        return Some(TgEvent::DrawerSource(raw.to_string()));
+    }
+    // `fzip`-prefixed replies belong to the installed sticker-pack coordinator
+    // (getInstalledStickerSets / getStickerSet / error). Raw JSON is retained so the
+    // coordinator can exact-correlate the set-list/detail and revalidate it.
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(is_installed_packs_extra)
+    {
+        return Some(TgEvent::InstalledPacks(raw.to_string()));
+    }
+    // `fzx`-prefixed replies belong to the packs-write coordinator (`ok` / `error` for
+    // `changeStickerSet` / `reorderInstalledStickerSets`, or a `stickerSets` /
+    // `stickerSet` payload for the archived list / pack preview). Raw JSON is retained
+    // so the coordinator can exact-correlate and revalidate the mutation outcome.
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(is_packs_write_extra)
+    {
+        return Some(TgEvent::PacksWrite(raw.to_string()));
+    }
+    // `fzra`-prefixed replies belong to the reaction requests (`availableReactions` / `ok` /
+    // `error`). Raw JSON is retained so the session can re-parse with the exact reaction parser.
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(reactions::is_reactions_extra)
+    {
+        return Some(TgEvent::Reactions(raw.to_string()));
+    }
+    // `fzpo`-prefixed replies belong to the poll requests (`ok` / `pollVoters` / `error`). Raw
+    // JSON is retained so the session can re-parse and correlate.
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(polls::is_polls_extra)
+    {
+        return Some(TgEvent::Polls(raw.to_string()));
+    }
+    // `fzce`-prefixed replies belong to custom-emoji metadata requests
+    // (`getCustomEmojiStickers` -> `stickers`, or an `error`). Raw JSON is retained so the
+    // session can exact-correlate by `@extra` and decode the sticker metadata.
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(super::custom_emoji::is_custom_emoji_extra)
+    {
+        return Some(TgEvent::CustomEmoji(raw.to_string()));
+    }
+    if !kind.starts_with("update")
+        && v["@extra"]
+            .as_str()
+            .is_some_and(super::contact_profile::owns)
+    {
+        return Some(TgEvent::ContactProfile(raw.to_owned()));
+    }
+    if !kind.starts_with("update")
+        && v["@extra"]
+            .as_str()
+            .is_some_and(super::chat_discovery::is_chat_discovery_extra)
+    {
+        return super::chat_discovery::parse_chats_reply(&v).map(TgEvent::ChatDiscovery);
+    }
+    if !kind.starts_with("update")
+        && v["@extra"]
+            .as_str()
+            .is_some_and(super::archive::is_archive_extra)
+    {
+        return Some(TgEvent::Archive(raw.to_owned()));
+    }
+    if !kind.starts_with("update")
+        && v["@extra"]
+            .as_str()
+            .is_some_and(super::chat_mute::is_chat_mute_extra)
+    {
+        return Some(TgEvent::ChatMute(raw.to_owned()));
+    }
+    if !kind.starts_with("update")
+        && v["@extra"]
+            .as_str()
+            .is_some_and(super::participation::is_membership_extra)
+    {
+        return Some(TgEvent::Membership(raw.to_owned()));
+    }
+    if matches!(
+        kind,
+        "updateNewChatJoinRequest" | "updateChatPendingJoinRequests"
+    ) || (!kind.starts_with("update")
+        && v["@extra"]
+            .as_str()
+            .is_some_and(super::chat_invites::is_invites_extra))
+    {
+        return Some(TgEvent::Invites(raw.to_owned()));
+    }
+    if !kind.starts_with("update")
+        && v["@extra"]
+            .as_str()
+            .is_some_and(super::invite_link_admin::is_link_admin_extra)
+    {
+        return Some(TgEvent::InviteLinkAdmin(raw.to_owned()));
+    }
+    if kind == "updateChatIsMarkedAsUnread"
+        || (!kind.starts_with("update")
+            && v["@extra"]
+                .as_str()
+                .is_some_and(super::chat_flags::is_flags_extra))
+    {
+        return Some(TgEvent::ChatFlags(raw.to_owned()));
+    }
+    if !kind.starts_with("update")
+        && v["@extra"].as_str().is_some_and(|extra| {
+            extra
+                .strip_prefix(super::scheduled_queue::TOKEN_PREFIX)
+                .is_some_and(|id| !id.is_empty() && u64::from_str_radix(id, 16).is_ok())
+        })
+    {
+        return Some(TgEvent::ScheduledQueue(raw.to_owned()));
+    }
+    if !kind.starts_with("update")
+        && let Some(extra) = v["@extra"].as_str().filter(|extra| {
+            extra.strip_prefix("fzsm:fz:").is_some_and(|suffix| {
+                !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+        })
+    {
+        return Some(TgEvent::SavedMessagesReply {
+            extra: extra.to_owned(),
+            chat: (kind == "chat").then(|| chat_from(&v)).flatten(),
+        });
+    }
+    // `fzfw`-prefixed replies belong to the forward coordinator (`getMessageProperties` /
+    // `forwardMessages` / `error`). Raw JSON is retained so the coordinator can exact-correlate
+    // and revalidate the source permission and the dispatch outcome.
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(is_forward_extra)
+    {
+        return Some(TgEvent::Forward(raw.to_string()));
+    }
+    // `fzsp`-prefixed replies belong to the sponsored-message controller
+    // (`getChatSponsoredMessages` / `clickChatSponsoredMessage` /
+    // `reportChatSponsoredMessage` results). Raw JSON is retained so the controller
+    // can exact-correlate and fully decode them. The suffix must be non-empty hex
+    // (the controller's token counter), exactly like the scheduled / forum lanes, so
+    // a foreign `@extra` that merely starts with `fzsp` is not mis-claimed.
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(|extra| {
+                extra
+                    .strip_prefix(crate::telegram::sponsored_controller::TOKEN_PREFIX)
+                    .is_some_and(|id| !id.is_empty() && u64::from_str_radix(id, 16).is_ok())
+            })
+    {
+        return Some(TgEvent::Sponsored(raw.to_string()));
+    }
+    // `fzft`-prefixed replies belong to the forum-topics coordinator
+    // (`getForumTopics` / `getForumTopicHistory` / `sendMessage` results). Raw JSON
+    // is retained so the coordinator can exact-correlate and fully decode them.
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(|extra| {
+                extra
+                    .strip_prefix(super::forum_topics::TOKEN_PREFIX)
+                    .is_some_and(|id| !id.is_empty() && u64::from_str_radix(id, 16).is_ok())
+            })
+    {
+        return Some(TgEvent::ForumTopics(raw.to_string()));
+    }
+    // `fzib`-prefixed replies belong to the inline-bot coordinator
+    // (`searchPublicChat` / `getUser` / `getInlineQueryResults`). Raw JSON is
+    // retained so the coordinator can exact-correlate and decode the chat, user and
+    // results. The final `sendInlineQueryResultMessage` reply uses an ordinary
+    // outbox `@extra`, so it is acked by the normal send pipeline instead.
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(super::inline_bots::is_inline_bot_extra)
+    {
+        return Some(TgEvent::InlineBots(raw.to_string()));
+    }
+    if !kind.starts_with("update")
+        && v["@extra"]
+            .as_str()
+            .is_some_and(super::forum_admin::is_forum_admin_extra)
+    {
+        return Some(TgEvent::ForumAdmin(raw.to_owned()));
+    }
+    // `fzkb`-prefixed replies belong to the bot-keyboard lane
+    // (`getCallbackQueryAnswer` results / a correlated `error`). Raw JSON is
+    // retained so the keyboard controller can exact-correlate by `@extra` and
+    // revalidate the answer/error.
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(super::bot_keyboard::is_keyboard_extra)
+    {
+        return Some(TgEvent::BotKeyboardReply(raw.to_string()));
+    }
+    // `fzme`-prefixed replies belong to the members roster/admin lane
+    // (`getBasicGroupFullInfo` / `getSupergroupMembers` / `getChatAdministrators`
+    // / `setChatMemberStatus` / `getChatMember` results, or a correlated `error`).
+    // Raw JSON is retained so the members host can exact-correlate by `@extra` and
+    // revalidate the roster, admins and the mutation outcome.
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(super::chat_members::is_chat_members_extra)
+    {
+        return Some(TgEvent::Members(raw.to_string()));
+    }
+    // `fzns`-prefixed replies belong to the network-stats controller (getNetworkStatistics
+    // results and reset acknowledgements). Raw JSON is retained for exact correlation.
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(is_network_stats_extra)
+    {
+        return Some(TgEvent::NetworkStats(raw.to_string()));
+    }
+    // `fzmo`-prefixed replies belong to the moderation coordinator (multi-select bulk
+    // delete/forward, sender cleanup, restrict presets, slow mode). Raw JSON is retained.
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(is_moderation_extra)
+    {
+        return Some(TgEvent::Moderation(raw.to_string()));
+    }
+    // `fzjr`-prefixed replies belong to the join-request manager (approve/decline / all).
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(is_join_requests_extra)
+    {
+        return Some(TgEvent::JoinRequests(raw.to_string()));
+    }
+    // `fzmb`-prefixed replies belong to the bulk-member coordinator (bulk restrict/mute).
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(is_bulk_member_extra)
+    {
+        return Some(TgEvent::BulkMembers(raw.to_string()));
+    }
+    // `fzbm`-prefixed replies belong to the bot-menu lane (`getUserFullInfo`
+    // `userFullInfo` / a `getWebAppUrl` `webAppUrl` / a correlated `error`). Raw JSON is
+    // retained so the controller can exact-correlate by `@extra` and revalidate.
+    // `updateUserFullInfo` is an unsolicited push of the same shape and is routed here
+    // too (never to an ordinary user-info lane), so the menu stays current.
+    if kind == "updateUserFullInfo"
+        || (!kind.starts_with("update")
+            && v.get("@extra")
+                .and_then(Value::as_str)
+                .is_some_and(super::bot_menu::is_bot_menu_extra))
+    {
+        return Some(TgEvent::BotMenu(raw.to_string()));
+    }
+    // `fzbr`-prefixed replies belong to the two-way bridge lane (`customRequestResult`,
+    // an `ok`/`error`, or a `sendWebAppData`/`canBotSendMessages`/`allowBotToSendMessages`
+    // result). Raw JSON is retained for exact correlation and revalidation.
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(super::mini_app_bridge::is_bridge_extra)
+    {
+        return Some(TgEvent::Bridge(raw.to_string()));
+    }
+    // `fzcm`-prefixed replies belong to the composer-media controller (`sendMessage` /
+    // `sendMessageAlbum` results). Raw JSON is retained so the controller can
+    // exact-correlate the dispatch outcome.
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(is_compose_media_extra)
+    {
+        return Some(TgEvent::ComposeMedia(raw.to_string()));
+    }
+    // `fzup`-prefixed replies belong to the upload-transfer controller (`deleteMessages`
+    // cancellations). Raw JSON is retained for exact correlation.
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(is_transfer_extra)
+    {
+        return Some(TgEvent::Transfers(raw.to_string()));
+    }
+    // `fzdl`-prefixed replies belong to the download-manager controller
+    // (`foundFileDownloads` search results). Raw JSON is retained for exact correlation.
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(is_downloads_extra)
+    {
+        return Some(TgEvent::Downloads(raw.to_string()));
+    }
+    // `fzyt`-prefixed replies belong to the YouTube player lane. Raw JSON is retained.
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(|extra| extra.starts_with("fzyt"))
+    {
+        return Some(TgEvent::YouTube(raw.to_string()));
+    }
+    // `fzma`-prefixed replies belong to the guarded Mini App lane (`openWebApp`
+    // `webAppInfo` / a correlated `error`, or `closeWebApp` `ok`). Raw JSON is
+    // retained so the controller can exact-correlate by `@extra` and revalidate the
+    // launch (and decode a stale successful open so it cannot leak).
+    if kind == "updateWebAppMessageSent"
+        || (!kind.starts_with("update")
+            && v.get("@extra")
+                .and_then(Value::as_str)
+                .is_some_and(super::mini_apps::is_mini_app_extra))
+    {
+        return Some(TgEvent::MiniApps(raw.to_string()));
+    }
+    // `fzau`-prefixed replies belong to the sign-in flow (`setAuthenticationPhoneNumber` /
+    // `checkAuthenticationCode` / `resendAuthenticationCode` / `setAuthenticationEmailAddress`
+    // / `checkAuthenticationEmailCode` / `checkAuthenticationPassword` / `register` /
+    // `logOut` results, or a correlated `error`). Raw JSON is retained so the auth-flow
+    // coordinator can exact-correlate by `@extra` and revalidate the outcome.
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(super::auth_flow::is_auth_flow_extra)
+    {
+        return Some(TgEvent::AuthReply(raw.to_string()));
+    }
+    // `fzpx`-prefixed replies belong to the proxy controller (`getProxies` /
+    // `addProxy` / `editProxy` / `enableProxy` / `disableProxy` / `removeProxy` /
+    // `pingProxy` / `getInternalLinkType` results, or a correlated `error`). Raw JSON
+    // is retained so the controller can exact-correlate by `@extra`.
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(super::proxy::is_proxy_extra)
+    {
+        return Some(TgEvent::ProxyReply(raw.to_string()));
+    }
+    // `fzas`-prefixed replies belong to the active-sessions controller (`getActiveSessions`
+    // / `terminateSession` / `terminateAllSessions` / `setActiveSession` / `setInactiveSessionTtl`
+    // results, or a correlated `error`). Raw JSON is retained for exact correlation.
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(super::active_sessions::is_active_sessions_extra)
+    {
+        return Some(TgEvent::ActiveSessionsReply(raw.to_string()));
+    }
+    // `fzsc`-prefixed replies belong to the secret-chat controller (`createNewSecretChat` /
+    // `createSecretChat` / `getSecretChat` / `setChatMessageAutoDeleteTime` /
+    // `closeSecretChat` / `deleteChat` results, or a correlated `error`). Raw JSON is
+    // retained for exact correlation.
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(super::secret_chats::is_secret_chats_extra)
+    {
+        return Some(TgEvent::SecretChatReply(raw.to_string()));
+    }
+    // `fzhs`-prefixed replies belong to the global-search coordinator (`searchMessages`
+    // → `foundMessages` / a correlated `error`). Raw JSON is retained so the coordinator
+    // can exact-correlate by `@extra`.
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(super::global_search::is_global_search_extra)
+    {
+        return Some(TgEvent::GlobalSearch(raw.to_string()));
+    }
+    // `fzhm`-prefixed replies belong to the shared-media coordinator (`searchChatMessages`
+    // → `foundChatMessages`, or `chatMessageCounts` / a correlated `error`). Raw JSON is
+    // retained so the coordinator can exact-correlate by `@extra`.
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(super::shared_media::is_shared_media_extra)
+    {
+        return Some(TgEvent::SharedMedia(raw.to_string()));
+    }
+    // `fzfe`-prefixed replies belong to the chat-folder editor coordinator
+    // (`chatFolder` / `chatFolderInfo` / `ok` / `error` for load/create/edit/delete). Raw
+    // JSON is retained for exact correlation and revalidation.
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(super::folder_edit::is_folder_edit_extra)
+    {
+        return Some(TgEvent::FolderEdit(raw.to_string()));
+    }
+    match kind {
+        "updateAuthorizationState" => {
+            let state = v.get("authorization_state")?;
+            Some(TgEvent::Auth(auth_from(state), state.clone()))
+        }
+        // A `supergroupFullInfo` reply (no `@extra`) is routed so the session can capture
+        // the authoritative `slow_mode_delay` for the moderation slow-mode picker.
+        "supergroupFullInfo" => Some(TgEvent::SupergroupFullInfo {
+            supergroup_id: i64_at(&v, "supergroup_id")?,
+            slow_mode_delay: i32_at(&v, "slow_mode_delay").unwrap_or(0),
+        }),
+        "updateSecretChat" => Some(TgEvent::SecretChat(v.clone())),
+        "updateConnectionState" => {
+            let state = v.get("state")?;
+            Some(TgEvent::Connection(conn_from(state)))
+        }
+        "updateNewMessage" => {
+            let message = v.get("message")?;
+            let parsed = message_from(message)?;
+            // A scheduled message is handled by `updateMessageSendSucceeded`; it must not
+            // enter the timeline yet and needs no early tracking.
+            if message
+                .get("scheduling_state")
+                .is_some_and(|s| !s.is_null())
+            {
+                return None;
+            }
+            // A still-pending outgoing send carries a `sending_state`; bind media upload
+            // tracking early by the temporary id (never inserted into the timeline).
+            if message.get("sending_state").is_some_and(|s| !s.is_null()) {
+                return Some(TgEvent::OutgoingMessage(parsed));
+            }
+            // A message carrying an inline keyboard must also be observed by
+            // the bot-keyboard lane (per-message buttons); everything else is
+            // an ordinary timeline message.
+            let inline = message
+                .get("reply_markup")
+                .filter(|m| m["@type"] == "replyMarkupInlineKeyboard");
+            match inline {
+                Some(rm) => Some(TgEvent::MessageMarkup {
+                    message: Box::new(parsed),
+                    reply_markup: Box::new(rm.clone()),
+                }),
+                None => Some(TgEvent::NewMessage(parsed)),
+            }
+        }
+        "updateMessageSendSucceeded" => {
+            let raw_message = v.get("message")?;
+            if raw_message
+                .get("scheduling_state")
+                .is_some_and(|s| !s.is_null())
+            {
+                return Some(TgEvent::ScheduledMessageSucceeded {
+                    chat_id: i64_at(raw_message, "chat_id")?,
+                    old_message_id: i64_at(&v, "old_message_id")?,
+                });
+            }
+            let message = message_from(raw_message)?;
+            let old_message_id = i64_at(&v, "old_message_id").unwrap_or(0);
+            // The success update carries the permanent message; `old_message_id`
+            // is the temporary id we must replace.
+            Some(TgEvent::MessageSucceeded {
+                message,
+                old_message_id,
+            })
+        }
+        "updateMessageSendFailed" => {
+            let message = v.get("message")?;
+            let chat_id = i64_at(message, "chat_id")?;
+            let old_message_id = i64_at(&v, "old_message_id").unwrap_or(0);
+            // The cause is a nested `error` object, not a flat field.
+            let error = v
+                .get("error")
+                .and_then(|e| str_at(e, "message"))
+                .unwrap_or("send failed")
+                .to_string();
+            Some(TgEvent::MessageFailed {
+                chat_id,
+                old_message_id,
+                error,
+            })
+        }
+        "updateMessageContent" => {
+            let chat_id = i64_at(&v, "chat_id")?;
+            let message_id = i64_at(&v, "message_id")?;
+            let new_content = v.get("new_content")?;
+            let (text, content_kind) = content_text(new_content);
+            // Re-validate the new content against a synthetic message: attach media only
+            // if it parses cleanly, otherwise clear it (fail closed on edit).
+            let media = {
+                let synthetic = serde_json::json!({
+                    "@type": "message",
+                    "id": message_id,
+                    "chat_id": chat_id,
+                    "content": new_content,
+                });
+                timeline_media(&synthetic)
+            };
+            // Re-derive inline custom-emoji spans against the edited text. The stored
+            // `Message.custom_emoji` byte offsets are stale once the text changes, so they
+            // must never survive across an edit.
+            let custom_emoji = custom_emoji_spans(new_content, &text);
+            // Re-derive rich-text entities against the edited text. Like custom-emoji spans,
+            // the stored `Message.entities` UTF-16 offsets are stale once the text changes,
+            // so they must never survive across an edit.
+            let entities = formatted_entities(Some(new_content), &text);
+            Some(TgEvent::ContentUpdated {
+                chat_id,
+                message_id,
+                text,
+                content_kind,
+                plain_text: is_plain_text(new_content),
+                media,
+                poll: polls::parse_message_poll(new_content),
+                custom_emoji,
+                entities,
+            })
+        }
+        "updateDeleteMessages" => Some(TgEvent::DeleteMessages {
+            chat_id: i64_at(&v, "chat_id")?,
+            message_ids: extract_ids(&v["message_ids"]),
+        }),
+        "updateMessageInteractionInfo" => Some(TgEvent::ReactionsUpdated {
+            chat_id: i64_at(&v, "chat_id")?,
+            message_id: i64_at(&v, "message_id")?,
+            reactions: v
+                .pointer("/interaction_info/reactions")
+                .and_then(reactions::parse_message_reactions),
+        }),
+        // User sessions primarily get polls through `updateMessageContent`.
+        "updatePoll" => Some(TgEvent::PollUpdated(polls::Poll::parse(v.get("poll")?)?)),
+        "updateChatReadInbox" => Some(TgEvent::ChatReadInbox {
+            chat_id: i64_at(&v, "chat_id")?,
+            last_read_inbox_message_id: i64_at(&v, "last_read_inbox_message_id")?,
+            unread_count: i64_at(&v, "unread_count").unwrap_or(0),
+        }),
+        "updateNewChat" => Some(TgEvent::Chat(ChatUpdate::Full(chat_from(v.get("chat")?)?))),
+        "updateChatFolders" => Some(TgEvent::ChatFolders(parse_update_chat_folders(&v)?)),
+        "updateChatReplyMarkup" => {
+            let chat_id = i64_at(&v, "chat_id")?;
+            // The reply_markup_message is a full `message` object, or null when the
+            // chat has no default reply markup. Null/absent → None.
+            let reply_markup_message = v
+                .get("reply_markup_message")
+                .filter(|m| !m.is_null())
+                .cloned()
+                .map(Box::new);
+            Some(TgEvent::ChatReplyMarkup {
+                chat_id,
+                reply_markup_message,
+            })
+        }
+        "updateMessageEdited" => Some(TgEvent::EditedMessageMarkup {
+            chat_id: i64_at(&v, "chat_id")?,
+            message_id: i64_at(&v, "message_id")?,
+            reply_markup: v
+                .get("reply_markup")
+                .filter(|m| m["@type"] == "replyMarkupInlineKeyboard")
+                .cloned()
+                .map(Box::new),
+        }),
+        "updateChatTitle" => {
+            let chat_id = i64_at(&v, "chat_id")?;
+            let title = str_at(&v, "title").unwrap_or("").to_string();
+            Some(TgEvent::Chat(ChatUpdate::Title { chat_id, title }))
+        }
+        "updateChatPermissions" => {
+            let chat_id = i64_at(&v, "chat_id")?;
+            // A chat that loses `can_send_polls` must immediately stop offering polls.
+            // Missing/malformed plainly defaults to false (no accidental allowance).
+            let permissions = chat_permissions(v.get("permissions"));
+            Some(TgEvent::Chat(ChatUpdate::Permissions {
+                chat_id,
+                permissions,
+            }))
+        }
+        "updateChatMessageAutoDeleteTime" => {
+            let chat_id = i64_at(&v, "chat_id")?;
+            let seconds = i64_at(&v, "message_auto_delete_time")?;
+            Some(TgEvent::Chat(ChatUpdate::MessageAutoDeleteTime {
+                chat_id,
+                seconds,
+            }))
+        }
+        "updateChatNotificationSettings" => {
+            let chat_id = i64_at(&v, "chat_id")?;
+            let settings = ChatNotificationSettings::parse(v.get("notification_settings")?)?;
+            Some(TgEvent::Chat(ChatUpdate::NotificationSettings {
+                chat_id,
+                settings,
+            }))
+        }
+        "updateChatPosition" => {
+            let chat_id = i64_at(&v, "chat_id")?;
+            // `updateChatPosition` reports the new position for a single list, so the
+            // list identity is read from the position itself (never assumed main).
+            let (list, order, pinned) = parse_chat_position(v.get("position")?)?;
+            Some(TgEvent::Chat(ChatUpdate::Position {
+                chat_id,
+                list,
+                order,
+                pinned,
+            }))
+        }
+        "updateChatRemovedFromList" | "updateChatAddedToList" => {
+            // The list membership is carried directly in the update; there is no order.
+            // Removed -> the chat leaves `list`; added -> it enters at the bottom (order
+            // 0) as a placeholder until a real `updateChatPosition` fixes the order. Both
+            // route through the shared per-list index.
+            let chat_id = i64_at(&v, "chat_id")?;
+            let list = ChatListId::from_json(v.get("chat_list")?)?;
+            let order = if kind == "updateChatRemovedFromList" {
+                None
+            } else {
+                Some(0)
+            };
+            Some(TgEvent::Chat(ChatUpdate::Position {
+                chat_id,
+                list,
+                order,
+                pinned: false,
+            }))
+        }
+        "updateChatDraftMessage" => {
+            // A draft update also carries the chat's current positions; route every
+            // one of them (a chat removed from the main list — e.g. archived to the
+            // Archive list — has no main position and drops out of the sidebar).
+            let chat_id = i64_at(&v, "chat_id")?;
+            let positions = parse_positions(v.get("positions"));
+            Some(TgEvent::Chat(ChatUpdate::Positions { chat_id, positions }))
+        }
+        "updateChatLastMessage" => {
+            let chat_id = i64_at(&v, "chat_id")?;
+            let last_message = v
+                .get("last_message")
+                .and_then(|m| m.get("content"))
+                .map(content_label)
+                .filter(|s| !s.is_empty());
+            Some(TgEvent::Chat(ChatUpdate::LastMessage {
+                chat_id,
+                last_message,
+                order: v.get("positions").and_then(positions_order),
+                positions: parse_positions(v.get("positions")),
+            }))
+        }
+        "updateUser" => {
+            let user = v.get("user")?;
+            user_event(user)
+        }
+        // Reply-objects / object replies we consume directly.
+        "chat" => Some(TgEvent::Chat(ChatUpdate::Full(chat_from(&v)?))),
+        "user" => {
+            // A user object may be a correlated getMe reply (the account identity) or
+            // an ordinary getUser result (user info only). Only a reply that carries an
+            // @extra AND validates as a regular positive int53 user is the account; any
+            // other user object is just user info and never establishes identity.
+            if let Some(extra) = reply_extra(&v)
+                && let Ok(account) = parse_account_id(&v, extra)
+            {
+                Some(TgEvent::Me {
+                    account,
+                    extra: extra.to_string(),
+                    info: user_info(&v),
+                })
+            } else {
+                user_event(&v)
+            }
+        }
+        "chats" => {
+            // A `getChats` reply (never a `loadChats` reply, which is `ok`/`error`)
+            // enumerates chat ids. There is no `fzldr` correlation here.
+            Some(TgEvent::ChatIds(extract_ids(&v["chat_ids"])))
+        }
+        // A correlated `loadChats` reply for a folder list is an `ok` (loaded) or an
+        // `error` (404 = fully loaded; other codes are transient failures). It is
+        // correlated by the exact `fzldr`-prefixed `@extra`; the folder's chats arrive
+        // as position updates, never inside this reply. Non-`fzldr` `ok`/`error` replies
+        // fall through to the generic handlers below.
+        "ok" if v
+            .get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(|e| e.starts_with(LOAD_CHATS_PREFIX)) =>
+        {
+            Some(TgEvent::LoadChatsOk {
+                extra: v
+                    .get("@extra")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            })
+        }
+        "error"
+            if v.get("@extra")
+                .and_then(Value::as_str)
+                .is_some_and(|e| e.starts_with(LOAD_CHATS_PREFIX)) =>
+        {
+            Some(TgEvent::LoadChatsError {
+                extra: v
+                    .get("@extra")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                code: i64_at(&v, "code").unwrap_or(-1),
+            })
+        }
+        "messages" => {
+            // The history reply carries no chat id, so it is correlated by
+            // @extra (set on the getChatHistory request).
+            Some(TgEvent::Reply {
+                extra: v.get("@extra")?.as_str()?.to_string(),
+                result: v
+                    .get("messages")
+                    .and_then(extract_messages)
+                    .map_or(ReplyResult::Empty, ReplyResult::History),
+            })
+        }
+        "message" => Some(TgEvent::Reply {
+            extra: v.get("@extra")?.as_str()?.to_string(),
+            result: ReplyResult::Message(Box::new(message_from(&v)?)),
+        }),
+        "error" => Some(TgEvent::Reply {
+            extra: v.get("@extra")?.as_str()?.to_string(),
+            result: ReplyResult::Error {
+                code: i64_at(&v, "code").unwrap_or(-1),
+                message: str_at(&v, "message").unwrap_or("").to_string(),
+            },
+        }),
+        "file" => {
+            // A `downloadFile` reply: the requested file, correlated by @extra.
+            match (
+                v.get("@extra").and_then(Value::as_str),
+                preview::TdFile::from_value(&v),
+            ) {
+                (Some(extra), Some(file)) => Some(TgEvent::FileReply {
+                    extra: extra.to_string(),
+                    file,
+                }),
+                _ => None,
+            }
+        }
+        // Media-file and download-list updates are dispatched raw, because the transfer
+        // and download controllers consume the exact `@type`/file payload for exact
+        // correlation (no optimistic mutation). The session re-inspects the payload and
+        // forwards the raw JSON to the matching controllers while still driving the
+        // ordinary timeline/outbox path. (`updateMessageSendSucceeded` / `…Failed` /
+        // `updateDeleteMessages` are NOT here: they already have dedicated typed arms
+        // above that carry the parsed message/chat/message-ids.)
+        "updateFile"
+        | "updateFileDownloads"
+        | "updateFileAddedToDownloads"
+        | "updateFileDownload"
+        | "updateFileRemovedFromDownloads" => Some(TgEvent::RawUpdate(raw.to_string())),
+        "updateMessageIsPinned" => Some(TgEvent::PinnedChanged {
+            chat_id: i64_at(&v, "chat_id")?,
+            message_id: i64_at(&v, "message_id")?,
+            is_pinned: bool_at(&v, "is_pinned").unwrap_or(false),
+        }),
+        // The local UTC offset comes from TDLib's `updateOption` for `utc_time_offset`, an
+        // `optionValueInteger` in seconds. Anything malformed or beyond ±14h yields `None`
+        // (unknown), so the host never trusts a bad value. Other option names are ignored.
+        "updateOption" => {
+            if v.get("name").and_then(Value::as_str) == Some("utc_time_offset") {
+                let offset = v
+                    .get("value")
+                    .and_then(|value| value.get("value"))
+                    .and_then(Value::as_i64)
+                    .filter(|secs| *secs >= -14 * 3_600 && *secs <= 14 * 3_600);
+                Some(TgEvent::UtcTimeOffset(offset))
+            } else {
+                None
+            }
+        }
+        // Account-saved list changes (`updateSavedAnimations` / `updateFavoriteStickers`)
+        // carry no `@extra`; route them raw so the favorites coordinator can mark the
+        // matching list stale and request a refresh.
+        "updateSavedAnimations" | "updateFavoriteStickers" => {
+            Some(TgEvent::Favorites(raw.to_string()))
+        }
+        // Installed regular sticker-pack changes carry no `@extra`; route them raw so
+        // the installed-packs coordinator marks the cached list stale and re-requests.
+        "updateInstalledStickerSets" => Some(TgEvent::InstalledPacks(raw.to_string())),
+        _ => {
+            // Any reply carrying an @extra that we do not otherwise model.
+            v.get("@extra")
+                .and_then(Value::as_str)
+                .map(|extra| TgEvent::Reply {
+                    extra: extra.to_string(),
+                    result: ReplyResult::Empty,
+                })
+        }
+    }
+}
+fn auth_from(state: &Value) -> AuthState {
+    match str_at(state, "@type") {
+        Some("authorizationStateWaitTdlibParameters") => AuthState::WaitTdlibParameters,
+        Some("authorizationStateWaitPhoneNumber") => AuthState::WaitPhoneNumber,
+        Some("authorizationStateWaitCode") => AuthState::WaitCode,
+        Some("authorizationStateWaitEmailCode") => AuthState::WaitEmailCode,
+        Some("authorizationStateWaitPassword") => AuthState::WaitPassword,
+        Some("authorizationStateWaitEmailAddress") => AuthState::WaitEmailAddress,
+        Some("authorizationStateReady") => AuthState::Ready,
+        Some("authorizationStateLoggingOut") => AuthState::LoggingOut,
+        Some("authorizationStateClosing") => AuthState::Closing,
+        Some("authorizationStateClosed") => AuthState::Closed,
+        Some("authorizationStateFailed") => AuthState::Failed(
+            str_at(state, "message")
+                .unwrap_or("log in failed")
+                .to_string(),
+        ),
+        Some(other) => AuthState::Other(other.to_string()),
+        None => AuthState::Other("unknown authorization state".to_string()),
+    }
+}
+fn conn_from(state: &Value) -> ConnectionState {
+    match str_at(state, "@type") {
+        Some("connectionStateWaitingForNetwork") => ConnectionState::WaitingForNetwork,
+        Some("connectionStateConnecting") => ConnectionState::Connecting,
+        Some("connectionStateUpdating") => ConnectionState::Updating,
+        Some("connectionStateReady") => ConnectionState::Ready,
+        Some(other) => ConnectionState::Other(other.to_string()),
+        None => ConnectionState::Other("unknown connection state".to_string()),
+    }
+}
+fn chat_from(v: &Value) -> Option<ChatInfo> {
+    let id = i64_at(v, "id")?;
+    let title = str_at(v, "title").unwrap_or("").to_string();
+    let unread_count = i64_at(v, "unread_count").unwrap_or(0);
+    let last_message = v
+        .get("last_message")
+        .and_then(|m| m.get("content"))
+        .map(content_label)
+        .filter(|s| !s.is_empty());
+    let kind = v.get("type").map(chat_kind).unwrap_or(ChatKind::Unknown);
+    let user_id = match kind {
+        ChatKind::Private => v
+            .get("type")
+            .and_then(|t| t.get("user_id").and_then(val_i64)),
+        _ => None,
+    };
+    let order = v.get("positions").and_then(positions_order);
+    let positions = parse_positions(v.get("positions"));
+    let avatar = v.get("photo").and_then(raster::small_avatar_file);
+    let permissions = chat_permissions(v.get("permissions"));
+    // The authoritative auto-delete timer comes only from TDLib; `None` while unknown.
+    let message_auto_delete_time = i64_at(v, "message_auto_delete_time");
+    // The authoritative per-chat notification settings come only from TDLib; `None`
+    // while unknown (fail closed: never invent a mute state).
+    let notification_settings = v
+        .get("notification_settings")
+        .and_then(ChatNotificationSettings::parse);
+    Some(ChatInfo {
+        id,
+        title,
+        unread_count,
+        last_message,
+        order,
+        positions,
+        kind,
+        user_id,
+        avatar,
+        permissions,
+        message_auto_delete_time,
+        notification_settings,
+    })
+}
+/// Parse the `can_send_polls` permission and the derived `can_send_messages` from a
+/// `chatPermissions` object (present on a `chat` as `permissions`, or on an
+/// `updateChatPermissions` update). Missing or malformed defaults to `false` so a chat never
+/// accidentally allows sends without evidence.
+fn chat_permissions(v: Option<&Value>) -> ChatPermissions {
+    let Some(p) = v else {
+        return ChatPermissions::default();
+    };
+    let can_send_polls = bool_at(p, "can_send_polls").unwrap_or(false);
+    // A chat is writable if any send switch is positively true. The union deliberately treats a
+    // missing switch as `false` (fail closed) so an absent/partial permissions object never
+    // makes a chat look writable by accident.
+    const SEND_SWITCHES: &[&str] = &[
+        "can_send_basic_messages",
+        "can_send_other_messages",
+        "can_send_audios",
+        "can_send_documents",
+        "can_send_photos",
+        "can_send_videos",
+        "can_send_video_notes",
+        "can_send_voice_notes",
+        "can_send_polls",
+    ];
+    let can_send_messages = SEND_SWITCHES.iter().any(|k| bool_at(p, k).unwrap_or(false));
+    ChatPermissions {
+        can_send_polls,
+        can_send_documents: bool_at(p, "can_send_documents") == Some(true),
+        can_send_messages,
+    }
+}
+/// Find the main-list order from a `positions` array, if present.
+fn positions_order(v: &Value) -> Option<i64> {
+    v.as_array()?
+        .iter()
+        .find_map(position_order)
+        .filter(|n| *n != 0)
+}
+/// Parse a `positions` array into `(list, order, pinned)` tuples, dropping any
+/// malformed entry fail-closed (a bad entry is skipped rather than rejecting the
+/// whole array; the authoritative membership still comes from `updateChatPosition`).
+fn parse_positions(v: Option<&Value>) -> Vec<(ChatListId, Option<i64>, bool)> {
+    let Some(arr) = v.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter().filter_map(parse_chat_position).collect()
+}
+/// Extract the main-list `order` from a single `chatPosition` (only if the list is
+/// the chat list "Main").
+fn position_order(pos: &Value) -> Option<i64> {
+    let list_main = pos
+        .get("list")
+        .and_then(|l| l.get("@type"))
+        .and_then(Value::as_str)
+        == Some("chatListMain");
+    if list_main {
+        i64_at(pos, "order")
+    } else {
+        None
+    }
+}
+fn chat_kind(t: &Value) -> ChatKind {
+    match str_at(t, "@type") {
+        Some("chatTypePrivate") => ChatKind::Private,
+        Some("chatTypeBasicGroup") => ChatKind::BasicGroup,
+        Some("chatTypeSupergroup") => bool_at(t, "is_channel")
+            .map_or(ChatKind::Unknown, |is_channel| ChatKind::Supergroup {
+                is_channel,
+            }),
+        Some("chatTypeSecret") => ChatKind::Secret {
+            secret_chat_id: i32_at(t, "secret_chat_id").unwrap_or(0),
+            user_id: i64_at(t, "user_id").unwrap_or(0),
+        },
+        _ => ChatKind::Unknown,
+    }
+}
+/// Parse a TDLib `message` object into the app's [`Message`]. Public so the session can build a
+/// confirmed message from a `forwardMessages` reply (e.g. to insert a permanently-delivered
+/// forward into the timeline).
+pub(crate) fn message_from(v: &Value) -> Option<Message> {
+    let id = i64_at(v, "id")?;
+    let chat_id = i64_at(v, "chat_id")?;
+    let (text, content_kind) = v
+        .get("content")
+        .map(content_text)
+        .unwrap_or(("".to_string(), ContentKind::NonText));
+    let plain_text = v.get("content").is_some_and(is_plain_text);
+    let reply_to = v.get("reply_to").and_then(reply_ref_from);
+    // A plain `messageSenderUser` sender is a user id; a `messageSenderChat`
+    // sender is a distinct chat id (a channel/group posting into this chat), which
+    // is never looked up as a user.
+    let sender = v
+        .get("sender_id")
+        .and_then(|s| s.get("user_id").and_then(val_i64));
+    let sender_chat = v
+        .get("sender_id")
+        .and_then(|s| s.get("chat_id").and_then(val_i64));
+    let media = timeline_media(v);
+    let document = document_meta_from_content(v.get("content"));
+    // Reactions are server state from `interaction_info.reactions`; no optimism is applied.
+    let reactions = v
+        .get("interaction_info")
+        .and_then(|info| info.get("reactions"))
+        .and_then(reactions::parse_message_reactions);
+    // A poll is parsed strictly only when the content is `messagePoll`.
+    let poll = v.get("content").and_then(polls::parse_message_poll);
+    // Custom-emoji spans for inline rendering. Only a `messageText` (whose
+    // `content.text` is a `formattedText`) carries them; other content yields none.
+    let custom_emoji = v
+        .get("content")
+        .map(|c| custom_emoji_spans(c, &text))
+        .unwrap_or_default();
+    // Forum-topic membership: only a `messageTopicForum` topic ids the message into an
+    // actual topic. A `messageTopicThread` (general/thread area) and an absent topic are
+    // both `None`, so ordinary chats are never filtered out.
+    let topic_id = v.get("topic_id").and_then(|t| {
+        if t.get("@type").and_then(Value::as_str) == Some("messageTopicForum") {
+            t.get("forum_topic_id")
+                .and_then(Value::as_i64)
+                .and_then(|n| i32::try_from(n).ok())
+        } else {
+            None
+        }
+    });
+    // Rich-text entities, only when they describe exactly this message's text.
+    let entities = formatted_entities(v.get("content"), &text);
+    Some(Message {
+        id,
+        chat_id,
+        is_outgoing: bool_at(v, "is_outgoing").unwrap_or(false),
+        date: i64_at(v, "date").unwrap_or(0),
+        text,
+        plain_text,
+        reply_to,
+        sender,
+        sender_chat,
+        content_kind,
+        media,
+        document,
+        media_album_id: i64_at(v, "media_album_id").unwrap_or(0).max(0),
+        content_file_id: primary_content_file_id(v),
+        media_gate: media_gate_of(v),
+        reactions,
+        poll,
+        custom_emoji,
+        service_notice: service_notice_of(v.get("content")),
+        topic_id,
+        entities,
+    })
+}
+/// Resolve a centered service notice for a secret-chat content object (a screenshot taken
+/// or a self-destruct timer change). Returns `None` for ordinary message content. See
+/// [`crate::telegram::secret_chats::screenshot_notice`] / `timer_notice`.
+fn service_notice_of(content: Option<&Value>) -> Option<String> {
+    let content = content?;
+    crate::telegram::secret_chats::screenshot_notice(content)
+        .or_else(|| crate::telegram::secret_chats::timer_notice(content))
+}
+/// The primary content `file.id` (never a thumbnail) for a media/document message, by
+/// content type. `None` for text/unsupported content. This is the id a download/playback
+/// affordance must target; audio/voice-note/video-note carry no [`TimelineMedia`], so the
+/// id is only available here.
+fn primary_content_file_id(v: &Value) -> Option<i64> {
+    let content = v.get("content")?;
+    let file = match type_str(content)? {
+        // TDLib `photo` has `sizes[]`, each `photoSize.photo` being a file; there is no
+        // single `photo.photo` field. Pick the largest (highest-resolution) size.
+        "messagePhoto" => largest_photo_size_file(content),
+        "messageVideo" => content.pointer("/video/video/id").and_then(val_i64),
+        "messageAudio" => content.pointer("/audio/audio/id").and_then(val_i64),
+        "messageVoiceNote" => content
+            .pointer("/voice_note/voice_note/id")
+            .and_then(val_i64),
+        "messageVideoNote" => content
+            .pointer("/video_note/video_note/id")
+            .and_then(val_i64),
+        "messageDocument" => content.pointer("/document/document/id").and_then(val_i64),
+        "messageAnimation" => content.pointer("/animation/animation/id").and_then(val_i64),
+        "messageSticker" => content.pointer("/sticker/sticker/id").and_then(val_i64),
+        _ => None,
+    };
+    file.filter(|id| *id > 0)
+}
+
+/// The file id of the largest `photoSize` in a `messagePhoto` content object. TDLib stores photo
+/// renderings in `photo.sizes[]` (each `photoSize` has a `photo:file`); this fails closed on any
+/// malformed size and never returns a non-positive id.
+fn largest_photo_size_file(content: &Value) -> Option<i64> {
+    let sizes = content.get("photo")?.get("sizes")?.as_array()?;
+    sizes
+        .iter()
+        .filter_map(|s| {
+            let id = s.pointer("/photo/id").and_then(val_i64)?;
+            if id <= 0 {
+                return None;
+            }
+            let w = s.get("width").and_then(Value::as_u64).unwrap_or(0);
+            let h = s.get("height").and_then(Value::as_u64).unwrap_or(0);
+            Some((w, h, id))
+        })
+        .max_by_key(|(w, h, _)| w * h)
+        .map(|(_, _, id)| id)
+}
+/// Fail-closed message-level gates for media playback/export. Mirrors the save/reuse
+/// semantics: unknown protection flags are treated as protected, and an unreadable
+/// message is never plain-playable.
+fn media_gate_of(v: &Value) -> crate::telegram::model::MediaGate {
+    let signals = super::media::parse_save_signals(v);
+    crate::telegram::model::MediaGate {
+        can_be_saved: signals.can_be_saved,
+        protected_content: bool_at(v, "has_protected_content").unwrap_or(true),
+        expiring: signals.expiring,
+        ephemeral: signals.ephemeral,
+    }
+}
+/// Rich-text entities for the message text, parsed from the content's `formattedText`
+/// (a `messageText`'s `text`, or a media caption). Entities are only accepted when they
+/// describe exactly the same string as the already-extracted `Message.text` (so UTF-16
+/// offsets line up); anything else yields nothing.
+fn formatted_entities(
+    content: Option<&Value>,
+    text: &str,
+) -> Vec<crate::telegram::rich_text::TextEntity> {
+    let Some(content) = content else {
+        return Vec::new();
+    };
+    for key in ["text", "caption"] {
+        let Some(ft) = content
+            .get(key)
+            .and_then(crate::telegram::rich_text::parse_formatted_text)
+        else {
+            continue;
+        };
+        if ft.text == text && !ft.entities.is_empty() {
+            return ft.entities;
+        }
+    }
+    Vec::new()
+}
+/// Extract custom-emoji byte spans from a `messageText` content object, slicing against
+/// the already-extracted plain `text` (which equals `content.text.text` for a
+/// `messageText`). Non-`messageText` content, or malformed spans, yield nothing.
+fn custom_emoji_spans(content: &Value, text: &str) -> Vec<EmojiSpan> {
+    // `content.text` is the `formattedText` object for a `messageText`; any other
+    // content kind (richtext, media caption) has no flat `text` member to match.
+    let Some(formatted) = content.get("text") else {
+        return Vec::new();
+    };
+    super::custom_emoji::emoji_byte_spans(text, formatted)
+        .into_iter()
+        .map(|(range, id)| EmojiSpan {
+            start: range.start,
+            end: range.end,
+            custom_emoji_id: id,
+        })
+        .collect()
+}
+/// If the message content is a `messageDocument`, parse its `DocumentMeta`. Other content
+/// kinds (including unsupported) yield `None`. This is display/enablement only: the export
+/// still revalidates identity and `can_be_saved` via the document-transfer coordinator.
+fn document_meta_from_content(content: Option<&Value>) -> Option<document::DocumentMeta> {
+    let content = content?;
+    if type_str(content) != Some("messageDocument") {
+        return None;
+    }
+    document::DocumentMeta::parse(content.get("document")?)
+}
+/// Parse a `messageReplyToMessage` reference, capturing only the int53 chat/message ids.
+/// Any other `reply_to` type (e.g. a story) yields `None`; the sender origin is never
+/// exposed here.
+fn reply_ref_from(v: &Value) -> Option<ReplyRef> {
+    if type_str(v) != Some("messageReplyToMessage") {
+        return None;
+    }
+    const MAX: i64 = (1_i64 << 53) - 1;
+    let chat_id = v
+        .get("chat_id")?
+        .as_i64()
+        .filter(|id| *id != 0 && (-MAX..=MAX).contains(id))?;
+    let message_id = v
+        .get("message_id")?
+        .as_i64()
+        .filter(|id| (1..=MAX).contains(id))?;
+    Some(ReplyRef {
+        chat_id,
+        message_id,
+    })
+}
+fn is_plain_text(content: &Value) -> bool {
+    type_str(content) == Some("messageText")
+        && content.get("text").is_some_and(|t| {
+            type_str(t) == Some("formattedText")
+                && t.get("text").is_some_and(Value::is_string)
+                && t.get("entities")
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty)
+        })
+}
+/// Attaches a minimal typed media marker for a saveable GIF/sticker message. Only a
+/// message whose content parses cleanly as an animation or sticker yields a marker;
+/// anything else (text, unsupported, malformed) is `None`. The durable unique id is
+/// carried when already known, and `save_eligible` reflects whether the message-level
+/// gates say a save is worth offering. Saving is confirmed by the two-step filing flow.
+///
+/// Display-only inline rasters (photos, covers) are attached only when the outer
+/// message is confirmed non-secret / non-spoiler / non-expiring; gated media leaves
+/// `media` as `None` (a friendly label only).
+fn timeline_media(v: &Value) -> Option<TimelineMedia> {
+    match media::parse_media(v) {
+        media::MediaParse::Media(m) => {
+            let signals = media::parse_save_signals(v);
+            let eligible =
+                signals.message_eligible() && !m.is_secret() && m.file_ref().is_durable();
+            match m.kind() {
+                media::MediaKind::Animation => Some(TimelineMedia::Animation {
+                    unique_id: m.file_ref().unique_id.clone(),
+                    save_eligible: eligible,
+                    cover: raster_cover(v),
+                    autoplay: playback_source::inline_source(v),
+                }),
+                media::MediaKind::Sticker => {
+                    let (is_static_webp, file_id, format) = match &m {
+                        media::Media::Sticker(s) => (
+                            s.format == media::StickerFormat::Webp,
+                            s.file.file_id,
+                            Some(s.format.clone()),
+                        ),
+                        _ => (false, None, None),
+                    };
+                    // A preview is offered only for a positively identified static WebP
+                    // sticker that is not secret and whose message is not expiring or
+                    // ephemeral. It never requires a durable unique id (unlike saving).
+                    let file_id = file_id.and_then(|id| i32::try_from(id).ok());
+                    let preview_eligible = is_static_webp
+                        && !signals.expiring
+                        && !signals.ephemeral
+                        && !m.is_secret()
+                        && file_id.is_some();
+                    // An animated WebM sticker becomes a looping inline autoplay source
+                    // (played by the shared FFmpeg player with alpha preserved), so the row
+                    // animates in place rather than showing a static thumbnail. It obeys the
+                    // same lifecycle gates as the static WebP preview and the GIF/MP4
+                    // autoplay: no auto-download for a secret, expiring, or ephemeral
+                    // (self-destruct) message — the media can vanish before it is worth
+                    // decoding, and the static cover is enough.
+                    let autoplay = if signals.ephemeral || signals.expiring || m.is_secret() {
+                        None
+                    } else {
+                        match &m {
+                            media::Media::Sticker(s) if s.format == media::StickerFormat::Webm => {
+                                let w = u32::try_from(s.width.max(0)).ok();
+                                let h = u32::try_from(s.height.max(0)).ok();
+                                let file_id = i32::try_from(s.file.file_id.unwrap_or(0))
+                                    .ok()
+                                    .filter(|id| *id > 0);
+                                match (w, h, file_id) {
+                                    (Some(w), Some(h), Some(fid))
+                                        if (1..=raster::MAX_DIM).contains(&w)
+                                            && (1..=raster::MAX_DIM).contains(&h) =>
+                                    {
+                                        Some(playback_source::InlineSource {
+                                            file_id: fid,
+                                            format: playback_source::InlineFormat::Webm,
+                                            width: w,
+                                            height: h,
+                                            looping: true,
+                                        })
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        }
+                    };
+                    Some(TimelineMedia::Sticker {
+                        unique_id: m.file_ref().unique_id.clone(),
+                        save_eligible: eligible,
+                        file_id,
+                        format,
+                        preview_eligible,
+                        autoplay,
+                        cover: (|| {
+                            if !preview_eligible {
+                                return None;
+                            }
+                            let sticker = v.pointer("/content/sticker")?;
+                            Some(RasterPreviewRef {
+                                file_id: file_id?,
+                                width: sticker.get("width")?.as_u64()?.try_into().ok()?,
+                                height: sticker.get("height")?.as_u64()?.try_into().ok()?,
+                            })
+                            .filter(|r| {
+                                (1..=raster::MAX_DIM).contains(&r.width)
+                                    && (1..=raster::MAX_DIM).contains(&r.height)
+                            })
+                        })()
+                        .or_else(|| raster_cover(v)),
+                    })
+                }
+            }
+        }
+        _ => display_media(v).or_else(|| link_preview_media(v)),
+    }
+}
+/// The static raster cover (thumbnail) for a media content object, when it is a
+/// JPEG/PNG/WebP thumbnail we can display as a still.
+///
+/// A cover is only attached when the outer message is confirmed non-spoiler/non-secret
+/// (`raster::content_reveal`) and not expiring/ephemeral (`parse_save_signals`), so a
+/// display-only still never leaks an auto-destroying or gated message.
+fn raster_cover(v: &Value) -> Option<RasterPreviewRef> {
+    let content = v.get("content")?;
+    let gates = media::parse_save_signals(v);
+    let not_expiring = !gates.expiring && !gates.ephemeral;
+    if !not_expiring || !raster::content_reveal(content) {
+        return None;
+    }
+    let thumb = raster::raster_thumbnail(content).or_else(|| raster::native_gif_cover(content))?;
+    Some(RasterPreviewRef {
+        file_id: thumb.file_id,
+        width: thumb.width,
+        height: thumb.height,
+    })
+}
+/// Build a **display-only** inline raster marker for content `media::parse_media`
+/// does not model for saving (photos, videos). Attached only when the outer message
+/// is confirmed non-secret / non-spoiler / non-expiring; otherwise returns `None`
+/// (a friendly content label only).
+fn display_media(v: &Value) -> Option<TimelineMedia> {
+    let content = v.get("content")?;
+    // Fail-closed: require positive evidence the media is unprotected before requesting or
+    // painting a still. An absent `can_be_saved`, a set `has_protected_content`, or an active
+    // expiring/ephemeral timer all hide the raster (a label tile only). We never infer safety.
+    if !media_gate_of(v).plain_playable() {
+        return None;
+    }
+    match content.get("@type").and_then(Value::as_str)? {
+        "messagePhoto" => {
+            let photo = raster::message_photo(content)?;
+            // Auto-reveal only for a confirmed non-spoiler/non-secret photo that is
+            // not expiring/ephemeral. A gated photo renders as a label only.
+            if !photo.reveal() {
+                return None;
+            }
+            let thumb = photo.thumb.map(|t| RasterPreviewRef {
+                file_id: t.file_id,
+                width: t.width,
+                height: t.height,
+            });
+            Some(TimelineMedia::Photo { thumb })
+        }
+        "messageVideo" => {
+            if !raster::content_reveal(content) {
+                return None;
+            }
+            let cover = raster::raster_thumbnail(content).map(|thumb| RasterPreviewRef {
+                file_id: thumb.file_id,
+                width: thumb.width,
+                height: thumb.height,
+            });
+            let autoplay = playback_source::inline_source(v);
+            if cover.is_none() && autoplay.is_none() {
+                return None;
+            }
+            Some(TimelineMedia::Video { cover, autoplay })
+        }
+        _ => None,
+    }
+}
+/// Static preview + text attribution for a TDLib-provided link preview (`messageText.link_preview`).
+/// It never fetches the third-party URL — it only uses what TDLib already resolved. Returns
+/// `None` unless there is something renderable (a bounded thumbnail/autoplay source) or
+/// non-empty attribution.
+fn link_preview_media(v: &Value) -> Option<TimelineMedia> {
+    let link = link_media::parse_link_preview(v)?;
+    let attribution = link.attribution();
+    let thumb = link
+        .media
+        .as_ref()
+        .and_then(link_media::LinkMediaKind::static_photo)
+        .and_then(|photo| link_raster_ref(&photo));
+    let autoplay = link
+        .youtube
+        .is_none()
+        .then(|| link_autoplay_source(&link))
+        .flatten();
+    let youtube = link.youtube;
+    if youtube.is_none() && thumb.is_none() && autoplay.is_none() && attribution.is_empty() {
+        return None;
+    }
+    Some(TimelineMedia::Link {
+        youtube,
+        thumb,
+        autoplay,
+        attribution,
+    })
+}
+/// Convert a link-preview `PhotoRef` into a bounded [`RasterPreviewRef`] the raster pipeline
+/// can decode (positive file id, dimensions within [`raster::MAX_DIM`]).
+fn link_raster_ref(photo: &link_media::PhotoRef) -> Option<RasterPreviewRef> {
+    let width = u32::try_from(photo.width).ok()?;
+    let height = u32::try_from(photo.height).ok()?;
+    if !(1..=raster::MAX_DIM).contains(&width) || !(1..=raster::MAX_DIM).contains(&height) {
+        return None;
+    }
+    let file_id = i32::try_from(photo.file_id).ok()?;
+    (file_id > 0).then_some(RasterPreviewRef {
+        file_id,
+        width,
+        height,
+    })
+}
+/// Reuse the bounded inline-playback eligibility rules for a link video/animation: only a
+/// positive file id, sane dimensions and a finite size strictly under the autoplay cap qualify.
+fn link_autoplay_source(link: &link_media::LinkMedia) -> Option<playback_source::InlineSource> {
+    let (file_id, width, height, size, format, looping) = match link.media.as_ref()? {
+        link_media::LinkMediaKind::Video(v) if v.is_mp4 => (
+            v.file_id,
+            v.width,
+            v.height,
+            v.size,
+            playback_source::InlineFormat::Mp4,
+            false,
+        ),
+        link_media::LinkMediaKind::Animation(a) => {
+            (a.file_id, a.width, a.height, a.size, a.format?, true)
+        }
+        _ => return None,
+    };
+    if !(1..playback_source::AUTOPLAY_MAX_BYTES).contains(&size) {
+        return None;
+    }
+    let file_id = i32::try_from(file_id).ok()?;
+    if file_id <= 0 {
+        return None;
+    }
+    let width = u32::try_from(width).ok()?;
+    let height = u32::try_from(height).ok()?;
+    if !(1..=raster::MAX_DIM).contains(&width) || !(1..=raster::MAX_DIM).contains(&height) {
+        return None;
+    }
+    Some(playback_source::InlineSource {
+        file_id,
+        format,
+        width,
+        height,
+        looping,
+    })
+}
+fn user_event(u: &Value) -> Option<TgEvent> {
+    Some(TgEvent::User {
+        user_id: i64_at(u, "id")?,
+        info: user_info(u),
+    })
+}
+/// Build a [`UserInfo`] from a raw `user` object. Used both for ordinary user events and
+/// for the account's own identity (`getMe`). Never errors: missing fields degrade to
+/// `Unknown`/empty rather than dropping the record.
+fn user_info(u: &Value) -> UserInfo {
+    let avatar = u.get("profile_photo").and_then(raster::small_avatar_file);
+    let mut kind = user_kind(u.get("type"));
+    if kind == UserKind::Bot && (!u["restriction_info"].is_null() || u["have_access"] == false) {
+        kind = UserKind::RestrictedBot;
+    }
+    UserInfo {
+        kind,
+        name: user_name(u),
+        avatar,
+        username: active_username(u),
+    }
+}
+/// The user's first active `@username` (without the leading `@`), if any. Used to label
+/// an account's own identity; never secrets, never a path.
+fn active_username(u: &Value) -> Option<String> {
+    u.get("usernames")
+        .and_then(|n| n.get("active_usernames"))
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(Value::as_str)
+        .map(|s| s.to_string())
+}
+fn user_kind(t: Option<&Value>) -> UserKind {
+    match t.and_then(|t| t.get("@type")).and_then(Value::as_str) {
+        Some("userTypeRegular") => UserKind::Regular,
+        Some("userTypeBot") => UserKind::Bot,
+        Some("userTypeDeleted") => UserKind::Deleted,
+        _ => UserKind::Unknown,
+    }
+}
+fn user_name(u: &Value) -> String {
+    let first = str_at(u, "first_name").unwrap_or("");
+    let last = str_at(u, "last_name").unwrap_or("");
+    if last.is_empty() {
+        first.to_string()
+    } else {
+        format!("{} {}", first, last).trim().to_string()
+    }
+}
+/// Classify a `MessageContent` into a display label and a kind. Only
+/// `messageText` and `messageRichMessage` keep real readable text; every other content
+/// kind renders a label and never retains stale plaintext.
+fn content_text(content: &Value) -> (String, ContentKind) {
+    match str_at(content, "@type") {
+        Some("messageText") => {
+            let text = content
+                .get("text")
+                .and_then(|t| t.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            (text, ContentKind::Text)
+        }
+        Some("messageRichMessage") => {
+            // A rich message carries no flat `text`; it is a list of `PageBlock`s. Extract
+            // the plaintext (block boundaries become newlines) so the timeline/search/sidebar
+            // never show a raw `@type` tag. We do not execute HTML or open any URL.
+            let text = content
+                .get("message")
+                .and_then(rich::RichDocument::parse_rich_message)
+                .map(|doc| doc.plain_text())
+                .filter(|text| !text.trim().is_empty())
+                .unwrap_or_else(|| "Rich message preview unavailable".to_owned());
+            (text, ContentKind::Text)
+        }
+        Some("messagePoll") => {
+            // A poll is rendered as a typed poll UI from `Message.poll`; the plaintext label is
+            // only a fallback (e.g. for the chat-list preview).
+            ("Poll".to_string(), ContentKind::NonText)
+        }
+        Some(_) if media_caption(content).is_some() => {
+            // Media with a non-empty caption: expose the caption as the message text so it is
+            // rendered (and is entity-rich editable) rather than a bare media-kind label.
+            (
+                media_caption(content).unwrap_or_default().0,
+                ContentKind::Text,
+            )
+        }
+        Some(other) => (other.to_string(), ContentKind::NonText),
+        None => (String::new(), ContentKind::NonText),
+    }
+}
+/// The non-empty caption `formattedText` of a media message, if any; `None` for text-only and
+/// for media without a caption.
+fn media_caption(content: &Value) -> Option<(String, &Value)> {
+    let caption = content.get("caption")?;
+    let text = caption.get("text").and_then(Value::as_str)?;
+    if text.is_empty() {
+        return None;
+    }
+    Some((text.to_string(), caption))
+}
+fn content_label(content: &Value) -> String {
+    // Rich messages have no flat text; extract a bounded, single-line preview for the
+    // chat list / sidebar so the raw `@type` tag is never shown. Timeline rows use the
+    // full newline-preserving plaintext (via `content_text`).
+    if str_at(content, "@type") == Some("messageRichMessage") {
+        return content
+            .get("message")
+            .and_then(rich::RichDocument::parse_rich_message)
+            .map(|doc| doc.summarize(120))
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or_else(|| "Rich message".to_owned());
+    }
+    content_text(content).0
+}
+fn extract_messages(value: &Value) -> Option<Vec<Message>> {
+    value.as_array()?.iter().map(message_from).collect()
+}
+#[cfg(test)]
+#[test]
+fn unavailable_rich_content_is_not_a_blank_message() {
+    let content = serde_json::json!({
+        "@type": "messageRichMessage",
+        "message": {"@type": "richMessage", "blocks": []}
+    });
+    assert_eq!(content_text(&content).0, "Rich message preview unavailable");
+    assert_eq!(content_label(&content), "Rich message");
+}
+#[cfg(test)]
+#[test]
+fn screenshot_and_timer_service_notices_are_resolved() {
+    let shot = serde_json::json!({
+        "@type": "message",
+        "id": 1,
+        "chat_id": 5,
+        "date": 1,
+        "content": {"@type": "messageScreenshotTaken"},
+    });
+    let m = message_from(&shot).expect("screenshot message must parse");
+    assert_eq!(m.service_notice.as_deref(), Some("took a screenshot!"));
+    let timer = serde_json::json!({
+        "@type": "message",
+        "id": 2,
+        "chat_id": 5,
+        "date": 1,
+        "content": {"@type": "messageChatSetMessageAutoDeleteTime", "message_auto_delete_time": 60},
+    });
+    let m = message_from(&timer).expect("timer message must parse");
+    assert_eq!(
+        m.service_notice.as_deref(),
+        Some("set the self-destruct timer to 1 minute")
+    );
+    // An ordinary text message carries no service notice.
+    let text = serde_json::json!({
+        "@type": "message",
+        "id": 3,
+        "chat_id": 5,
+        "date": 1,
+        "content": {"@type": "messageText", "text": {"@type": "formattedText", "text": "hi"}},
+    });
+    let m = message_from(&text).expect("text message must parse");
+    assert!(m.service_notice.is_none());
+}
+#[cfg(test)]
+#[test]
+fn malformed_history_is_not_an_empty_page() {
+    for payload in ["null", "{}", "[{}]"] {
+        let raw = format!(r#"{{"@type":"messages","@extra":"history","messages":{payload}}}"#);
+        assert!(matches!(
+            parse_update(&raw),
+            Some(TgEvent::Reply {
+                result: ReplyResult::Empty,
+                ..
+            })
+        ));
+    }
+}
+#[cfg(test)]
+#[test]
+fn confirmed_remote_outgoing_updates_are_not_local_send_attempts() {
+    let raw = |state: &str| {
+        format!(
+            r#"{{"@type":"updateNewMessage","message":{{"id":1,"chat_id":2,"is_outgoing":true,"sending_state":{state}}}}}"#
+        )
+    };
+    assert!(matches!(
+        parse_update(&raw("null")),
+        Some(TgEvent::NewMessage(m)) if m.is_outgoing
+    ));
+    assert!(
+        parse_update(&raw(r#"{"@type":"messageSendingStatePending"}"#))
+            .is_some_and(|ev| { matches!(ev, TgEvent::OutgoingMessage(_)) }),
+        "a pending local send attempt surfaces as an early OutgoingMessage (not a NewMessage)"
+    );
+}
+fn extract_ids(value: &Value) -> Vec<i64> {
+    value
+        .as_array()
+        .map(|arr| arr.iter().filter_map(val_i64).collect())
+        .unwrap_or_default()
+}
+// ---------------------------------------------------- int64 / int53 handling
+/// Accepts an int64 either as a JSON number or as a JSON string, as TDLib may
+/// emit either.
+fn val_i64(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.parse().ok(),
+        _ => None,
+    }
+}
+fn i64_at(v: &Value, key: &str) -> Option<i64> {
+    val_i64(v.get(key)?)
+}
+fn i32_at(v: &Value, key: &str) -> Option<i32> {
+    val_i64(v.get(key)?).map(|n| n as i32)
+}
+fn str_at<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get(key)?.as_str()
+}
+fn type_str(v: &Value) -> Option<&str> {
+    v.get("@type")?.as_str()
+}
+fn bool_at(v: &Value, key: &str) -> Option<bool> {
+    v.get(key)?.as_bool()
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn forum_topic_replies_are_not_claimed_by_favorites_or_filing() {
+        for kind in ["forumTopics", "ok", "error"] {
+            let raw = serde_json::json!({"@type":kind, "@extra":"fzft1a"}).to_string();
+            assert!(
+                matches!(super::parse_update(&raw), Some(super::TgEvent::ForumTopics(r)) if r == raw)
+            );
+        }
+    }
+
+    #[test]
+    fn reaction_replies_are_not_claimed_by_resend() {
+        for kind in ["availableReactions", "ok", "error"] {
+            let raw = serde_json::json!({"@type":kind, "@extra":"fzra1"}).to_string();
+            assert!(
+                matches!(super::parse_update(&raw), Some(super::TgEvent::Reactions(r)) if r == raw)
+            );
+        }
+    }
+    /// The `utc_time_offset` option drives the scheduled-queue reschedule form. A valid integer
+    /// within ±14h is parsed; a malformed / out-of-range value yields `None` (unknown).
+    #[test]
+    fn parses_utc_time_offset_option() {
+        let raw = serde_json::json!({
+            "@type":"updateOption",
+            "name":"utc_time_offset",
+            "value":{"@type":"optionValueInteger","value":3600},
+        })
+        .to_string();
+        assert!(matches!(
+            super::parse_update(&raw),
+            Some(super::TgEvent::UtcTimeOffset(Some(3600)))
+        ));
+        // Negative offsets are valid (west of UTC).
+        let west = serde_json::json!({
+            "@type":"updateOption",
+            "name":"utc_time_offset",
+            "value":{"@type":"optionValueInteger","value":-5 * 3600},
+        })
+        .to_string();
+        assert!(matches!(
+            super::parse_update(&west),
+            Some(super::TgEvent::UtcTimeOffset(Some(-18_000)))
+        ));
+        // A different option name is ignored (not an event).
+        let other = serde_json::json!({
+            "@type":"updateOption",
+            "name":"notification_settings",
+            "value":{"@type":"optionValueInteger","value":3600},
+        })
+        .to_string();
+        assert!(super::parse_update(&other).is_none());
+    }
+    #[test]
+    fn utc_time_offset_rejects_malformed_and_out_of_range() {
+        // Out of range: beyond ±14h.
+        let too_far = serde_json::json!({
+            "@type":"updateOption",
+            "name":"utc_time_offset",
+            "value":{"@type":"optionValueInteger","value":15 * 3600},
+        })
+        .to_string();
+        assert!(matches!(
+            super::parse_update(&too_far),
+            Some(super::TgEvent::UtcTimeOffset(None))
+        ));
+        // Malformed: missing the integer value.
+        let missing = serde_json::json!({
+            "@type":"updateOption",
+            "name":"utc_time_offset",
+            "value":{"@type":"optionValueInteger"},
+        })
+        .to_string();
+        assert!(matches!(
+            super::parse_update(&missing),
+            Some(super::TgEvent::UtcTimeOffset(None))
+        ));
+        // Malformed: not an optionValueInteger.
+        let wrong = serde_json::json!({
+            "@type":"updateOption",
+            "name":"utc_time_offset",
+            "value":{"@type":"optionValueString","value":"3600"},
+        })
+        .to_string();
+        assert!(matches!(
+            super::parse_update(&wrong),
+            Some(super::TgEvent::UtcTimeOffset(None))
+        ));
+    }
+    /// The generic `fz:` prefix is emitted by `TdClient::fresh_extra`; every `fz…` lane
+    /// tag must be NEITHER a prefix of, NOR prefixed by, `fz:` (or they would steal each
+    /// other's replies). Also assert `fzbm`/`fzbr` do not collide with any sibling lane.
+    #[test]
+    fn fzbm_and_fzbr_do_not_collide_with_existing_prefixes() {
+        let lane_tags: &[&str] = &[
+            "fzs", "fzr", "fzi", "fzf", "fzip", "fzdp", "fzds", "fzpg", "fzsv", "fzsp", "fzgp",
+            "fzci", "fzli", "fzft", "fzfa", "fzme", "fzib", "fzkb", "fzma", "fzcl", "fzcm", "fzcf",
+            "fzsq", "fzq", "fzsm", "fzfw", "fzcp", "fzw", "fzx", "fzce", "fztg", "fzra", "fzbm",
+            "fzbr", "fzbot",
+        ];
+        // The generic `fz:` prefix must never be prefixed by, nor prefix, any lane tag.
+        for &tag in lane_tags {
+            assert!(
+                !tag.starts_with("fz:") && !"fz:".starts_with(tag),
+                "`fz:` collides with lane tag {tag}"
+            );
+        }
+        // The two new Mini App tags must not collide with any sibling lane tag.
+        let others: Vec<&str> = lane_tags
+            .iter()
+            .copied()
+            .filter(|t| *t != "fzbm" && *t != "fzbr")
+            .collect();
+        for new in ["fzbm", "fzbr"] {
+            for &k in &others {
+                assert!(
+                    !k.starts_with(new) && !new.starts_with(k),
+                    "{new} collides with existing lane tag {k}"
+                );
+            }
+        }
+    }
+    /// The media-lane prefixes must route raw replies to their exact controllers and never
+    /// be claimed by the generic text/mini-app lanes.
+    #[test]
+    fn media_prefixes_route_to_their_controllers() {
+        type LaneCtor = fn(String) -> super::TgEvent;
+        let lanes: [(&str, &str, LaneCtor); 4] = [
+            ("fzmd0", "ComposeMedia", super::TgEvent::ComposeMedia),
+            ("fzup1", "Transfers", super::TgEvent::Transfers),
+            ("fzdl2", "Downloads", super::TgEvent::Downloads),
+            ("fzyt3", "YouTube", super::TgEvent::YouTube),
+        ];
+        for (extra, name, ctor) in lanes {
+            let raw = serde_json::json!({"@type": "ok", "@extra": extra}).to_string();
+            let ev = super::parse_update(&raw)
+                .unwrap_or_else(|| panic!("`{extra}` ({name}) must parse"));
+            let expected = ctor(raw.clone());
+            assert_eq!(
+                std::mem::discriminant(&ev),
+                std::mem::discriminant(&expected),
+                "prefix `{extra}` must route to {name}"
+            );
+        }
+    }
+    /// The `fzau` sign-in lane must claim only its own canonical-hex tokens, and never be
+    /// stolen by — or steal from — a sibling/successor prefix (resend) or a non-canonical
+    /// near-miss.
+    #[test]
+    fn auth_prefix_is_exact_and_does_not_steal_or_get_stolen() {
+        // A genuine `fzau` + hex token routes only to the sign-in lane.
+        let raw = serde_json::json!({"@type":"ok", "@extra":"fzau0"}).to_string();
+        assert!(matches!(
+            super::parse_update(&raw),
+            Some(super::TgEvent::AuthReply(r)) if r == raw
+        ));
+        // A base-`fzau` (no hex tail), a non-hex tail, and the sibling resend prefix must
+        // NOT be claimed as a sign-in reply, and must instead fall to the generic Reply
+        // lane. (`fzsc`/`fzas`/`fzpx` are claimed by their own dedicated lanes, so they
+        // are covered by `proxy_and_active_sessions_prefixes_are_exact` and
+        // `secret_chat_prefix_is_exact_and_does_not_steal_or_get_stolen`.)
+        for extra in [
+            "fzau",  // no tail
+            "fzaug", // non-hex tail
+            "fzs0",  // resend/scheduled reservoir
+        ] {
+            let raw = serde_json::json!({"@type":"ok", "@extra": extra}).to_string();
+            let ev = super::parse_update(&raw).unwrap_or_else(|| panic!("`{extra}` must parse"));
+            assert!(
+                !matches!(ev, super::TgEvent::AuthReply(_)),
+                "`{extra}` must not be claimed by the sign-in lane"
+            );
+            assert!(
+                matches!(ev, super::TgEvent::Reply { extra: ref e, .. } if e == extra),
+                "`{extra}` must route to the generic Reply lane"
+            );
+        }
+    }
+    /// The `fzpx`/`fzas` lanes must claim only their canonical-hex tokens and never be
+    /// stolen by — or steal from — a sibling prefix (resend `fzs`, the `fza` family, or
+    /// a non-canonical near-miss).
+    #[test]
+    fn proxy_and_active_sessions_prefixes_are_exact() {
+        // Genuine tokens route to their dedicated controller lanes.
+        let proxy_raw = serde_json::json!({"@type":"ok","@extra":"fzpx0"}).to_string();
+        assert!(matches!(
+            super::parse_update(&proxy_raw),
+            Some(super::TgEvent::ProxyReply(r)) if r == proxy_raw
+        ));
+        let sessions_raw = serde_json::json!({"@type":"ok","@extra":"fzas0"}).to_string();
+        assert!(matches!(
+            super::parse_update(&sessions_raw),
+            Some(super::TgEvent::ActiveSessionsReply(r)) if r == sessions_raw
+        ));
+        // Near-misses and sibling prefixes must not be claimed by either controller lane.
+        // `fza0` belongs to the message-action lane (`is_action_extra`), and `fzau0` to
+        // the sign-in lane, so both are asserted separately below.
+        for extra in ["fzpx", "fzpxz", "fzp0", "fzs0", "fzas", "fzasz"] {
+            let raw = serde_json::json!({"@type":"ok","@extra": extra}).to_string();
+            let ev = super::parse_update(&raw).unwrap_or_else(|| panic!("`{extra}` must parse"));
+            assert!(
+                !matches!(ev, super::TgEvent::ProxyReply(_))
+                    && !matches!(ev, super::TgEvent::ActiveSessionsReply(_)),
+                "`{extra}` must not be claimed by proxy/active-sessions lanes"
+            );
+            assert!(
+                matches!(ev, super::TgEvent::Reply { extra: ref e, .. } if e == extra),
+                "`{extra}` must route to the generic Reply lane"
+            );
+        }
+        // The `fza` family must never be claimed by the proxy/active-sessions lanes: the
+        // sign-in sibling `fzau` stays on the sign-in lane, and a bare `fza0` action token
+        // stays on the message-action lane.
+        let au_raw = serde_json::json!({"@type":"ok","@extra":"fzau0"}).to_string();
+        assert!(matches!(
+            super::parse_update(&au_raw),
+            Some(super::TgEvent::AuthReply(_))
+        ));
+        let action_raw = serde_json::json!({"@type":"ok","@extra":"fza0"}).to_string();
+        let ev = super::parse_update(&action_raw).unwrap();
+        assert!(
+            matches!(ev, super::TgEvent::Actions(_)),
+            "`fza0` must route to the message-action lane, not proxy/active-sessions"
+        );
+    }
+    /// The `fzsc` secret-chat lane must claim only its canonical-hex tokens and never be
+    /// stolen by — or steal from — a sibling prefix (resend `fzs`, sign-in `fzau`,
+    /// active sessions `fzas`, or a non-canonical near-miss).
+    #[test]
+    fn secret_chat_prefix_is_exact_and_does_not_steal_or_get_stolen() {
+        // A genuine `fzsc` + hex token routes only to the secret-chat lane.
+        let raw = serde_json::json!({"@type":"ok", "@extra":"fzsc0"}).to_string();
+        assert!(matches!(
+            super::parse_update(&raw),
+            Some(super::TgEvent::SecretChatReply(r)) if r == raw
+        ));
+        // Near-misses and sibling prefixes must not be claimed by the secret-chat lane.
+        for extra in ["fzsc", "fzscz", "fzs0", "fzau0", "fzas0"] {
+            let raw = serde_json::json!({"@type":"ok","@extra": extra}).to_string();
+            let ev = super::parse_update(&raw).unwrap_or_else(|| panic!("`{extra}` must parse"));
+            assert!(
+                !matches!(ev, super::TgEvent::SecretChatReply(_)),
+                "`{extra}` must not be claimed by the secret-chat lane"
+            );
+            let expected = match extra {
+                "fzau0" => Some(super::TgEvent::AuthReply(extra.to_string())),
+                "fzas0" => Some(super::TgEvent::ActiveSessionsReply(extra.to_string())),
+                _ => None,
+            };
+            if let Some(exp) = expected {
+                assert_eq!(
+                    std::mem::discriminant(&ev),
+                    std::mem::discriminant(&exp),
+                    "`{extra}` must route to its own lane"
+                );
+            } else {
+                assert!(
+                    matches!(ev, super::TgEvent::Reply { extra: ref e, .. } if e == extra),
+                    "`{extra}` must route to the generic Reply lane"
+                );
+            }
+        }
+        // A genuine `updateSecretChat` update routes to the secret-chat update variant.
+        let update = serde_json::json!({
+            "@type": "updateSecretChat",
+            "secret_chat": {"@type": "secretChat", "id": 42, "user_id": 7},
+        })
+        .to_string();
+        let ev = super::parse_update(&update).expect("updateSecretChat must parse");
+        assert!(matches!(ev, super::TgEvent::SecretChat(_)));
+    }
+    #[test]
+    fn media_album_id_is_parsed_and_zero_when_absent() {
+        let with_album = serde_json::json!({
+            "@type": "message",
+            "id": 1,
+            "chat_id": 5,
+            "date": 1,
+            "media_album_id": "1234567890123456",
+            "content": {"@type": "messageText", "text": {"@type": "formattedText", "text": "hi"}},
+        });
+        let msg = super::message_from(&with_album).unwrap();
+        assert_eq!(msg.media_album_id, 1234567890123456);
+        let without = serde_json::json!({
+            "@type": "message",
+            "id": 2,
+            "chat_id": 5,
+            "date": 1,
+            "content": {"@type": "messageText", "text": {"@type": "formattedText", "text": "hi"}},
+        });
+        let msg = super::message_from(&without).unwrap();
+        assert_eq!(msg.media_album_id, 0);
+    }
+    #[test]
+    fn fzbm_replies_and_user_full_info_route_to_bot_menu() {
+        // A correlated reply (any kind) carrying an fzbm token routes raw to BotMenu.
+        for kind in ["userFullInfo", "webAppUrl", "error"] {
+            let raw = serde_json::json!({"@type":kind, "@extra":"fzbm42"}).to_string();
+            assert!(
+                matches!(super::parse_update(&raw), Some(super::TgEvent::BotMenu(r)) if r == raw),
+                "{kind} must route to BotMenu"
+            );
+        }
+        // An unsolicited updateUserFullInfo push routes to BotMenu even without a token.
+        let raw = serde_json::json!({"@type":"updateUserFullInfo", "user_id":7,
+            "user_full_info": {"@type":"userFullInfo", "bot_info":{"menu_button":{"text":"Menu","url":"https://b.example"}}}})
+            .to_string();
+        assert!(matches!(
+            super::parse_update(&raw),
+            Some(super::TgEvent::BotMenu(_))
+        ));
+    }
+    #[test]
+    fn fzbr_replies_route_to_bridge() {
+        for kind in ["ok", "error", "customRequestResult", "webAppDataSend"] {
+            let raw = serde_json::json!({"@type":kind, "@extra":"fzbr7"}).to_string();
+            assert!(
+                matches!(super::parse_update(&raw), Some(super::TgEvent::Bridge(r)) if r == raw),
+                "{kind} must route to Bridge"
+            );
+        }
+        // A foreign prefix must never be claimed as a bridge reply.
+        let m = serde_json::json!({"@type":"ok", "@extra":"fzbm42"}).to_string();
+        assert!(matches!(
+            super::parse_update(&m),
+            Some(super::TgEvent::BotMenu(_))
+        ));
+    }
+    #[test]
+    fn custom_emoji_replies_route_raw_to_the_coordinator() {
+        // Both the success (`stickers`) and the failure (`error`) reply kinds for a
+        // custom-emoji metadata request must route raw to the coordinator.
+        for kind in ["stickers", "error"] {
+            let raw = serde_json::json!({"@type":kind, "@extra":"fzce9"}).to_string();
+            assert!(
+                matches!(super::parse_update(&raw), Some(super::TgEvent::CustomEmoji(r)) if r == raw),
+                "{kind} must route to CustomEmoji"
+            );
+        }
+        // A foreign prefix is never claimed as custom-emoji (reaction replies still route
+        // to Reactions, not CustomEmoji).
+        let reaction = serde_json::json!({"@type":"ok", "@extra":"fzra1"}).to_string();
+        assert!(matches!(
+            super::parse_update(&reaction),
+            Some(super::TgEvent::Reactions(_))
+        ));
+    }
+    #[test]
+    fn custom_emoji_byte_ranges_are_utf16_to_utf8_correct() {
+        let msg = serde_json::json!({
+            "@type":"message", "id":1, "chat_id":5, "date":100, "is_outgoing":false,
+            "content":{
+                "@type":"messageText",
+                "text":{
+                    "@type":"formattedText",
+                    "text":"Hi 😀 there",
+                    "entities":[
+                        {"@type":"textEntity","offset":3,"length":2,"type":{
+                            "@type":"textEntityTypeCustomEmoji","custom_emoji_id":123
+                        }}
+                    ]
+                }
+            }
+        });
+        let m = super::message_from(&msg).expect("message should parse");
+        assert_eq!(m.custom_emoji.len(), 1);
+        let span = &m.custom_emoji[0];
+        assert_eq!(span.custom_emoji_id, 123);
+        // The span byte range must slice exactly the custom-emoji scalar from `Message.text`,
+        // converting the TDLib UTF-16 offset/length to UTF-8 byte indices.
+        assert_eq!(&m.text[span.start..span.end], "😀");
+    }
+    #[test]
+    fn content_edit_recomputes_custom_emoji_spans_against_new_text() {
+        // A long text with a custom-emoji span at the multi-byte scalar 😀 (byte range [3,7)).
+        let raw = r#"{
+            "@type":"updateMessageContent",
+            "chat_id":"5",
+            "message_id":"10",
+            "new_content":{
+                "@type":"messageText",
+                "text":{
+                    "@type":"formattedText",
+                    "text":"Hi 😀 there",
+                    "entities":[
+                        {"@type":"textEntity","offset":3,"length":2,"type":{
+                            "@type":"textEntityTypeCustomEmoji","custom_emoji_id":123
+                        }}
+                    ]
+                }
+            }
+        }"#;
+        let ev = parse_update(raw).unwrap();
+        match ev {
+            TgEvent::ContentUpdated {
+                text, custom_emoji, ..
+            } => {
+                assert_eq!(text, "Hi 😀 there");
+                assert_eq!(custom_emoji.len(), 1);
+                assert_eq!(&text[custom_emoji[0].start..custom_emoji[0].end], "😀");
+            }
+            other => panic!("expected ContentUpdated, got {other:?}"),
+        }
+        // Edit to a shorter multi-byte text with no custom emoji: the old span must be replaced
+        // (never retained against the stale text, which would slice out of bounds).
+        let short = r#"{
+            "@type":"updateMessageContent",
+            "chat_id":"5",
+            "message_id":"10",
+            "new_content":{"@type":"messageText","text":{"@type":"formattedText","text":"yé","entities":[]}}
+        }"#;
+        let ev2 = parse_update(short).unwrap();
+        match ev2 {
+            TgEvent::ContentUpdated {
+                text, custom_emoji, ..
+            } => {
+                assert_eq!(text, "yé");
+                assert!(
+                    custom_emoji.is_empty(),
+                    "no custom emoji in the edited text, so no stale spans may survive"
+                );
+            }
+            other => panic!("expected ContentUpdated, got {other:?}"),
+        }
+    }
+    /// A `messageText` carrying formatted-text entities must expose them on `Message.entities`
+    /// (bold, a link, and a spoiler), and the plain text must stay readable (no markup injected).
+    #[test]
+    fn message_from_parses_entities_for_text() {
+        let raw = serde_json::json!({
+            "@type": "message",
+            "id": 1,
+            "chat_id": -10,
+            "date": 1_752_000_000,
+            "is_outgoing": false,
+            "content": {
+                "@type": "messageText",
+                "text": {
+                    "@type": "formattedText",
+                    "text": "hello https://example.com",
+                    "entities": [
+                        {"@type":"textEntity","offset":0,"length":5,"type":{"@type":"textEntityTypeBold"}},
+                        {"@type":"textEntity","offset":6,"length":19,"type":{"@type":"textEntityTypeTextUrl","url":"https://example.com"}},
+                    ],
+                },
+            },
+        });
+        let m = super::message_from(&raw).expect("message must parse");
+        assert_eq!(m.text, "hello https://example.com");
+        assert_eq!(m.entities.len(), 2);
+        // The bold span covers the first word; the URL span covers the web address.
+        assert_eq!(m.entities[0].offset_utf16, 0);
+        assert_eq!(m.entities[0].length_utf16, 5);
+        assert_eq!(m.entities[1].offset_utf16, 6);
+        assert_eq!(m.entities[1].length_utf16, 19);
+    }
+    /// A media caption exposed as message text must carry its entities too (offset/length are in
+    /// the caption's UTF-16 code space, matching `Message.text`).
+    #[test]
+    fn message_from_parses_entities_for_caption() {
+        let raw = serde_json::json!({
+            "@type": "message",
+            "id": 2,
+            "chat_id": -11,
+            "date": 1_752_000_000,
+            "is_outgoing": false,
+            "content": {
+                "@type": "messagePhoto",
+                "photo": {"@type":"photo"},
+                "caption": {
+                    "@type": "formattedText",
+                    "text": "a bold caption",
+                    "entities": [
+                        {"@type":"textEntity","offset":2,"length":4,"type":{"@type":"textEntityTypeBold"}},
+                    ],
+                },
+            },
+        });
+        let m = super::message_from(&raw).expect("message must parse");
+        assert_eq!(m.text, "a bold caption");
+        assert_eq!(m.entities.len(), 1);
+        assert_eq!(m.entities[0].offset_utf16, 2);
+        assert_eq!(m.entities[0].length_utf16, 4);
+    }
+    /// `messagePhoto` content exposes its renderings via `photo.sizes[]`, so
+    /// `primary_content_file_id` must pick the largest size's file id, never the (nonexistent)
+    /// `/photo/photo/id` pointer.
+    #[test]
+    fn primary_content_file_id_uses_largest_photo_size() {
+        let raw = serde_json::json!({
+            "@type": "message",
+            "id": 3,
+            "chat_id": -12,
+            "date": 1_752_000_000,
+            "is_outgoing": false,
+            "content": {
+                "@type": "messagePhoto",
+                "photo": {"@type": "photo", "sizes": [
+                    {"@type": "photoSize", "type": "t", "width": 32, "height": 32,
+                     "photo": {"@type": "file", "id": 11}},
+                    {"@type": "photoSize", "type": "m", "width": 256, "height": 256,
+                     "photo": {"@type": "file", "id": 22}},
+                    {"@type": "photoSize", "type": "w", "width": 800, "height": 600,
+                     "photo": {"@type": "file", "id": 33}},
+                ]},
+            },
+        });
+        let m = super::message_from(&raw).expect("message must parse");
+        assert_eq!(
+            m.content_file_id,
+            Some(33),
+            "the largest photo size must be used"
+        );
+    }
+    #[test]
+    fn drawer_source_replies_route_raw_to_the_local_coordinator() {
+        // A `fzds`-tagged getMessage/properties reply routes raw to the local drawer-
+        // source coordinator, so it can exact-correlate and revalidate the live source.
+        let raw = serde_json::json!({
+            "@type":"message","@extra":"fzds7","chat_id":5,"message_id":100,
+            "content":{"@type":"messageAnimation"}
+        })
+        .to_string();
+        assert!(
+            matches!(super::parse_update(&raw), Some(super::TgEvent::DrawerSource(r)) if r == raw)
+        );
+        // Foreign coordinator prefixes are never claimed by drawer-source routing.
+        let filing = serde_json::json!({"@type":"message","@extra":"fzg0"}).to_string();
+        assert!(matches!(
+            super::parse_update(&filing),
+            Some(super::TgEvent::Filing(_))
+        ));
+        let fav = serde_json::json!({"@type":"message","@extra":"fzf0"}).to_string();
+        assert!(matches!(
+            super::parse_update(&fav),
+            Some(super::TgEvent::Favorites(_))
+        ));
+    }
+    #[test]
+    fn user_reaction_snapshot_routes_counts_and_selected_state() {
+        let update = serde_json::json!({
+            "@type":"updateMessageInteractionInfo", "chat_id":1, "message_id":2,
+            "interaction_info":{"@type":"messageInteractionInfo","reactions":{
+                "@type":"messageReactions","reactions":[{
+                    "@type":"messageReaction","type":{"@type":"reactionTypeEmoji","emoji":"👍"},
+                    "total_count":4,"is_chosen":true
+                }]
+            }}
+        });
+        let Some(TgEvent::ReactionsUpdated {
+            chat_id: 1,
+            message_id: 2,
+            reactions: Some(snapshot),
+        }) = parse_update(&update.to_string())
+        else {
+            panic!("reaction snapshot missing")
+        };
+        assert_eq!(snapshot.reactions.len(), 1);
+        assert_eq!(snapshot.reactions[0].total_count, 4);
+        assert!(snapshot.reactions[0].is_chosen);
+    }
+    use super::*;
+    #[test]
+    fn installed_packs_replies_and_updates_route_raw() {
+        // A `fzip`-tagged stickerSets/stickerSet/error reply routes raw to the
+        // installed-packs coordinator, so it can exact-correlate and revalidate.
+        for kind in ["stickerSets", "stickerSet", "error"] {
+            let raw = serde_json::json!({"@type":kind, "@extra":"fzip:12"}).to_string();
+            assert!(matches!(parse_update(&raw), Some(TgEvent::InstalledPacks(r)) if r == raw));
+        }
+        // A no-`@extra` installed-set change routes raw as a staleness signal.
+        let update = serde_json::json!({
+            "@type":"updateInstalledStickerSets",
+            "sticker_type":{"@type":"stickerTypeRegular"},
+            "sticker_set_ids":["-5","7"],
+        })
+        .to_string();
+        assert!(matches!(parse_update(&update), Some(TgEvent::InstalledPacks(r)) if r == update));
+        // Foreign prefixes are never claimed by installed-packs routing.
+        let fav = serde_json::json!({"@type":"message","@extra":"fzf0"}).to_string();
+        assert!(matches!(parse_update(&fav), Some(TgEvent::Favorites(_))));
+        let ds = serde_json::json!({"@type":"message","@extra":"fzds0"}).to_string();
+        assert!(matches!(parse_update(&ds), Some(TgEvent::DrawerSource(_))));
+    }
+    #[test]
+    fn static_webp_sticker_without_thumbnail_has_inline_raster() {
+        let mut message = serde_json::json!({
+            "@type":"message", "id":42, "chat_id":10,
+            "self_destruct_in":0.0, "auto_delete_in":0.0, "ephemeral_message_id":0,
+            "can_be_saved":false,
+            "content":{"@type":"messageSticker", "sticker":{
+                "@type":"sticker", "id":"12", "set_id":"34",
+                "width":512, "height":384,
+                "format":{"@type":"stickerFormatWebp"},
+                "sticker":{"@type":"file", "id":42}
+            }}
+        });
+        let media = timeline_media(&message).expect("sticker media");
+        assert!(!media.save_eligible());
+        assert_eq!(media.auto_raster().map(|r| r.file_id), Some(42));
+        message["ephemeral_message_id"] = 12.into();
+        assert!(timeline_media(&message).unwrap().auto_raster().is_none());
+    }
+    #[test]
+    fn webm_sticker_yields_looping_autoplay_source() {
+        // An animated WebM sticker must produce a looping inline autoplay source (played by
+        // the shared FFmpeg player with alpha preserved), not None, so the row animates.
+        let mut message = serde_json::json!({
+            "@type":"message", "id":43, "chat_id":11,
+            "self_destruct_in":0.0, "auto_delete_in":0.0, "ephemeral_message_id":0,
+            "can_be_saved":false,
+            "content":{"@type":"messageSticker", "sticker":{
+                "@type":"sticker", "id":"12", "set_id":"34",
+                "width":512, "height":384,
+                "format":{"@type":"stickerFormatWebm"},
+                "sticker":{"@type":"file", "id":43}
+            }}
+        });
+        let media = timeline_media(&message).expect("sticker media");
+        let src = media
+            .autoplay_source()
+            .expect("a WebM sticker must be autoplayable");
+        assert_eq!(src.format, playback_source::InlineFormat::Webm);
+        assert!(src.looping, "an animated sticker always loops");
+        assert_eq!(src.width, 512);
+        assert_eq!(src.height, 384);
+        assert_eq!(src.file_id, 43);
+        // A static WebP sticker of the same shape is not autoplayable (None), so it stays a
+        // static raster (we never spawn an FFmpeg child for it).
+        message["content"]["sticker"]["format"] = serde_json::json!({"@type":"stickerFormatWebp"});
+        let media = timeline_media(&message).expect("sticker media");
+        assert!(media.autoplay_source().is_none());
+    }
+    #[test]
+    fn webm_sticker_honors_expiring_and_ephemeral_gates() {
+        // A WebM sticker in a self-destruct/expiring or ephemeral message must produce no
+        // looping autoplay source, exactly like the GIF/MP4 inline autoplay and the static
+        // WebP preview — otherwise the row would auto-download (decode) media that may
+        // vanish before it is worth playing.
+        let base = serde_json::json!({
+            "@type":"message", "id":44, "chat_id":12,
+            "self_destruct_in":0.0, "auto_delete_in":0.0, "ephemeral_message_id":0,
+            "can_be_saved":false,
+            "content":{"@type":"messageSticker", "sticker":{
+                "@type":"sticker", "id":"12", "set_id":"34",
+                "width":512, "height":384,
+                "format":{"@type":"stickerFormatWebm"},
+                "sticker":{"@type":"file", "id":44}
+            }}
+        });
+        // Baseline: a normal (non-gated) message is autoplayable.
+        assert!(timeline_media(&base).unwrap().autoplay_source().is_some());
+        // Expiring (self-destruct countdown started / auto-delete timed): no autoplay.
+        let mut expiring = base.clone();
+        expiring["self_destruct_in"] = serde_json::json!(10.0);
+        assert!(
+            timeline_media(&expiring)
+                .unwrap()
+                .autoplay_source()
+                .is_none(),
+            "an expiring WebM sticker must not auto-play"
+        );
+        // Ephemeral (the message is tied to an ephemeral id): no autoplay.
+        let mut ephemeral = base.clone();
+        ephemeral["ephemeral_message_id"] = serde_json::json!(55);
+        assert!(
+            timeline_media(&ephemeral)
+                .unwrap()
+                .autoplay_source()
+                .is_none(),
+            "an ephemeral WebM sticker must not auto-play"
+        );
+    }
+    /// A `messageText` message carrying a server-resolved link preview (no third-party
+    /// fetch — TDLib already resolved it). `can_be_saved:false` proves link display never
+    /// requires save permission.
+    fn link_message(preview: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "@type":"message", "id":1, "chat_id":5,
+            "self_destruct_in":0.0, "auto_delete_in":0.0, "ephemeral_message_id":0,
+            "can_be_saved":false,
+            "content":{
+                "@type":"messageText",
+                "text":{"@type":"formattedText","text":"https://fixupx.example/post"},
+                "link_preview":preview,
+            },
+        })
+    }
+    #[test]
+    fn link_photo_preview_becomes_bounded_static_link_media() {
+        let msg = link_message(serde_json::json!({
+            "@type":"linkPreview",
+            "url":"https://www.instagram.com/p/abc",
+            "display_url":"instagram.com/p/abc",
+            "site_name":"Instagram", "title":"A post", "description":null, "author":"",
+            "type":{"@type":"linkPreviewTypePhoto","photo":{
+                "@type":"photo","sizes":[
+                    {"@type":"photoSize","type":"m","width":256,"height":256,
+                     "photo":{"@type":"file","id":100}},
+                    {"@type":"photoSize","type":"x","width":4096,"height":4096,
+                     "photo":{"@type":"file","id":200}},
+                ]
+            }},
+        }));
+        let media = timeline_media(&msg).expect("link preview media");
+        let TimelineMedia::Link {
+            thumb,
+            autoplay,
+            attribution,
+            ..
+        } = media
+        else {
+            panic!("expected TimelineMedia::Link");
+        };
+        assert!(autoplay.is_none(), "a photo link never autoplays");
+        let r = thumb.expect("photo link must carry a bounded static thumb");
+        assert_eq!(
+            r.file_id, 100,
+            "must pick the near-inline 256px, not the 4096 original"
+        );
+        assert!(
+            r.width <= raster::MAX_DIM && r.height <= raster::MAX_DIM,
+            "thumbnail must stay within the raster decode bound"
+        );
+        assert!(attribution.contains("Instagram") || attribution.contains("A post"));
+    }
+    #[test]
+    fn youtube_preview_has_no_autoplay_even_if_tdlib_attaches_video() {
+        let mut msg = link_message(serde_json::json!({
+            "@type":"linkPreview", "url":"https://youtu.be/abcDEF012-_?autoplay=1",
+            "type":{"@type":"linkPreviewTypeEmbeddedVideoPlayer",
+                "video":{"@type":"video","mime_type":"video/mp4","width":640,"height":360,"duration":5,
+                         "video":{"@type":"file","id":7,"size":1_000_000}},
+                "thumbnail":{"@type":"photo","sizes":[
+                    {"@type":"photoSize","type":"m","width":128,"height":128,
+                     "photo":{"@type":"file","id":8}}]}}
+        }));
+        assert!(matches!(
+            timeline_media(&msg),
+            Some(TimelineMedia::Link {
+                youtube: Some(_),
+                autoplay: None,
+                thumb: Some(_),
+                ..
+            })
+        ));
+        msg["content"]["link_preview"]["url"] = "https://example.com/redirect".into();
+        msg["content"]["link_preview"]["type"]["url"] =
+            "https://www.youtube.com/embed/abcDEF012-_".into();
+        assert!(matches!(
+            timeline_media(&msg),
+            Some(TimelineMedia::Link {
+                youtube: Some(_),
+                autoplay: None,
+                ..
+            })
+        ));
+    }
+    #[test]
+    fn link_video_autoplay_is_gated_by_size_and_still_shows_cover() {
+        // A kkinstagram host, under the autoplay cap: both a static cover and an autoplay source.
+        let small = link_message(serde_json::json!({
+            "@type":"linkPreview",
+            "url":"https://kkinstagram.example/v", "display_url":"kkinstagram.example/v",
+            "site_name":"KK", "title":"Clip", "description":null, "author":"",
+            "type":{"@type":"linkPreviewTypeEmbeddedVideoPlayer",
+                "video":{"@type":"video","mime_type":"video/mp4","width":640,"height":360,"duration":5,
+                         "video":{"@type":"file","id":7,"size":1_000_000}},
+                "thumbnail":{"@type":"photo","sizes":[
+                    {"@type":"photoSize","type":"m","width":128,"height":128,
+                     "photo":{"@type":"file","id":8}}]}}
+        }));
+        let TimelineMedia::Link {
+            thumb,
+            autoplay: Some(_),
+            ..
+        } = timeline_media(&small).unwrap()
+        else {
+            panic!("expected a cover + autoplay source");
+        };
+        assert!(thumb.is_some(), "the cover thumbnail must still be present");
+        // Over the autoplay cap: the cover remains, autoplay is suppressed.
+        let big = link_message(serde_json::json!({
+            "@type":"linkPreview",
+            "url":"https://kkinstagram.example/big", "display_url":"kkinstagram.example/big",
+            "site_name":"KK", "title":"Big", "description":null, "author":"",
+            "type":{"@type":"linkPreviewTypeVideo",
+                "video":{"@type":"video","mime_type":"video/mp4","width":640,"height":360,"duration":8,
+                         "video":{"@type":"file","id":9,"size":30_000_000}},
+                "cover":{"@type":"photo","sizes":[
+                    {"@type":"photoSize","type":"m","width":128,"height":128,
+                     "photo":{"@type":"file","id":10}}]}}
+        }));
+        let TimelineMedia::Link { autoplay, .. } = timeline_media(&big).unwrap() else {
+            panic!("expected Link");
+        };
+        assert!(autoplay.is_none(), "oversize must suppress autoplay");
+    }
+    #[test]
+    fn link_animation_uses_actual_format_and_nested_cover() {
+        let mut message = link_message(serde_json::json!({
+            "@type":"linkPreview", "url":"https://fixupx.example/post",
+            "type":{"@type":"linkPreviewTypeAnimation","animation":{
+                "@type":"animation","mime_type":"video/mp4","width":128,"height":96,
+                "animation":{"@type":"file","id":7,"size":5000},
+                "thumbnail":{"@type":"thumbnail","format":{"@type":"thumbnailFormatJpeg"},
+                             "width":128,"height":96,"file":{"@type":"file","id":8}}
+            }}
+        }));
+        let Some(TimelineMedia::Link {
+            thumb: Some(thumb),
+            autoplay: Some(source),
+            ..
+        }) = timeline_media(&message)
+        else {
+            panic!("expected animation with a static thumbnail");
+        };
+        assert_eq!(thumb.file_id, 8);
+        assert_eq!(source.format, playback_source::InlineFormat::Mp4);
+        assert!(source.looping);
+        message["content"]["link_preview"]["type"]["animation"]["mime_type"] =
+            serde_json::json!("video/webm");
+        assert!(matches!(
+            timeline_media(&message),
+            Some(TimelineMedia::Link {
+                thumb: Some(_),
+                autoplay: None,
+                ..
+            })
+        ));
+    }
+    #[test]
+    fn link_preview_without_media_still_attributes() {
+        // An unsupported preview type yields friendly attribution only (no static thumb).
+        let msg = link_message(serde_json::json!({
+            "@type":"linkPreview","url":"https://t.me/somechat","display_url":"t.me/somechat",
+            "site_name":"Telegram","title":"Some chat",
+            "description":{"@type":"formattedText","text":"A chat."},
+            "author":"","type":{"@type":"linkPreviewTypeMessage"},
+        }));
+        let TimelineMedia::Link {
+            thumb,
+            autoplay,
+            attribution,
+            ..
+        } = timeline_media(&msg).unwrap()
+        else {
+            panic!("expected TimelineMedia::Link");
+        };
+        assert!(thumb.is_none());
+        assert!(autoplay.is_none());
+        assert!(!attribution.is_empty());
+    }
+    #[test]
+    fn link_preview_gates_on_expiring_or_changeable_messages() {
+        let msg = link_message(serde_json::json!({
+            "@type":"linkPreview","url":"https://x","display_url":"x",
+            "site_name":"S","title":"","description":null,"author":"",
+            "type":{"@type":"linkPreviewTypePhoto","photo":{
+                "@type":"photo","sizes":[
+                    {"@type":"photoSize","type":"m","width":128,"height":128,
+                     "photo":{"@type":"file","id":5}}]}},
+        }));
+        assert!(
+            timeline_media(&msg).is_some(),
+            "a clean message carries the link"
+        );
+        let mut exp = msg.clone();
+        exp["self_destruct_in"] = serde_json::json!(10.0);
+        assert!(
+            timeline_media(&exp).is_none(),
+            "an expiring message must hide the link preview"
+        );
+    }
+    #[test]
+    fn chat_position_updates_route_every_list() {
+        use crate::telegram::chat_folders::ChatListId;
+        // An archive-list position is no longer dropped: it parses with its list.
+        let archived = r#"{"@type":"updateChatPosition","chat_id":42,"position":{
+            "@type":"chatPosition","list":{"@type":"chatListArchive"},"order":"10"
+        }}"#;
+        assert!(matches!(
+            parse_update(archived),
+            Some(TgEvent::Chat(ChatUpdate::Position {
+                chat_id: 42,
+                list: ChatListId::Archive,
+                order: Some(10),
+                pinned: false
+            }))
+        ));
+        // A chat removed from the main list parses as `order: None` (not a position).
+        let removed = archived
+            .replace("chatListArchive", "chatListMain")
+            .replace("\"10\"", "\"0\"");
+        assert!(matches!(
+            parse_update(&removed),
+            Some(TgEvent::Chat(ChatUpdate::Position {
+                chat_id: 42,
+                list: ChatListId::Main,
+                order: None,
+                pinned: false
+            }))
+        ));
+        // A folder-list position parses with its folder id.
+        let folder = r#"{"@type":"updateChatPosition","chat_id":42,"position":{
+            "@type":"chatPosition","list":{"@type":"chatListFolder","chat_folder_id":7},"order":"12"
+        }}"#;
+        assert!(matches!(
+            parse_update(folder),
+            Some(TgEvent::Chat(ChatUpdate::Position {
+                chat_id: 42,
+                list: ChatListId::Folder(7),
+                order: Some(12),
+                ..
+            }))
+        ));
+    }
+    use crate::telegram::model::{AuthState, ChatUpdate, ContentKind, ReplyResult, UserKind};
+    #[test]
+    fn new_message_text_and_int64_string_ids() {
+        let raw = r#"{
+            "@type":"updateNewMessage",
+            "message": {
+                "id":"9007199254740993",
+                "chat_id":"123456789012345",
+                "date":1699999999,
+                "is_outgoing":false,
+                "sender_id":{"@type":"messageSenderUser","user_id":"555"},
+                "content":{"@type":"messageText","text":{"@type":"formattedText","text":"hi there","entities":[]}}
+            }
+        }"#;
+        let ev = parse_update(raw).unwrap();
+        match ev {
+            TgEvent::NewMessage(m) => {
+                assert_eq!(m.id, 9007199254740993);
+                assert_eq!(m.chat_id, 123456789012345);
+                assert_eq!(m.text, "hi there");
+                assert_eq!(m.sender, Some(555));
+                assert_eq!(m.content_kind, ContentKind::Text);
+                assert!(!m.is_outgoing);
+            }
+            other => panic!("expected NewMessage, got {other:?}"),
+        }
+    }
+    fn gif_update_raw(can_be_saved: bool) -> String {
+        format!(
+            r#"{{
+                "@type":"updateNewMessage",
+                "message":{{
+                    "@type":"message","id":1,"chat_id":5,"date":1,"is_outgoing":false,
+                    "can_be_saved":{can_be_saved},"self_destruct_in":0.0,"auto_delete_in":0.0,"ephemeral_message_id":0,
+                    "content":{{
+                        "@type":"messageAnimation",
+                        "animation":{{"@type":"animation","duration":1,"width":10,"height":10,"mime_type":"image/gif","file_name":"a.gif",
+                            "animation":{{"@type":"file","id":1,"size":1,"local":{{"@type":"localFile","path":"/tmp/a"}},"remote":{{"@type":"remoteFile","id":"r","unique_id":"u1"}}}}}},
+                        "is_secret":false
+                    }}
+                }}
+            }}"#
+        )
+    }
+    #[test]
+    fn save_affordance_follows_message_level_gates() {
+        // can_be_saved == true -> eligible for a save offer.
+        let ev = parse_update(&gif_update_raw(true)).unwrap();
+        match ev {
+            TgEvent::NewMessage(m) => {
+                let media = m.media.expect("gif marker parsed");
+                assert!(media.unique_id().is_some());
+                assert!(media.save_eligible(), "can_be_saved true must offer save");
+            }
+            other => panic!("expected NewMessage, got {other:?}"),
+        }
+        // can_be_saved == false -> still a GIF marker, but no save affordance.
+        let ev = parse_update(&gif_update_raw(false)).unwrap();
+        match ev {
+            TgEvent::NewMessage(m) => {
+                let media = m.media.expect("gif marker parsed");
+                assert!(
+                    !media.save_eligible(),
+                    "gated media must not offer a save affordance"
+                );
+            }
+            other => panic!("expected NewMessage, got {other:?}"),
+        }
+    }
+    #[test]
+    fn int64_accepted_as_number_too() {
+        // TDLib may emit int64 as a JSON number; the parser accepts both.
+        let raw = r#"{
+            "@type":"chat",
+            "id":42,
+            "title":"Chat",
+            "type":{"@type":"chatTypePrivate","user_id":7},
+            "positions":[{"@type":"chatPosition","list":{"@type":"chatListMain"},"order":100}]
+        }"#;
+        let ev = parse_update(raw).unwrap();
+        match ev {
+            TgEvent::Chat(ChatUpdate::Full(c)) => {
+                assert_eq!(c.id, 42);
+                assert_eq!(c.user_id, Some(7));
+                assert_eq!(c.order, Some(100));
+                assert_eq!(c.kind, ChatKind::Private);
+            }
+            other => panic!("expected full Chat, got {other:?}"),
+        }
+    }
+    #[test]
+    fn new_chat_update_parses_as_full() {
+        let raw = r#"{
+            "@type":"updateNewChat",
+            "chat":{"id":"7","title":"Status","type":{"@type":"chatTypeSupergroup","is_channel":true}}
+        }"#;
+        let ev = parse_update(raw).unwrap();
+        match ev {
+            TgEvent::Chat(ChatUpdate::Full(c)) => {
+                assert_eq!(c.id, 7);
+                assert_eq!(c.title, "Status");
+            }
+            other => panic!("expected full Chat from updateNewChat, got {other:?}"),
+        }
+    }
+    #[test]
+    fn chat_object_carries_authoritative_auto_delete_time() {
+        // The chat object reports the authoritative message auto-delete timer; the host must
+        // never invent it, so a missing field stays `None` (Unknown) and a present `0` is "off".
+        let without = r#"{
+            "@type":"chat",
+            "id":42,
+            "title":"Chat",
+            "type":{"@type":"chatTypePrivate","user_id":7}
+        }"#;
+        match parse_update(without).unwrap() {
+            TgEvent::Chat(ChatUpdate::Full(c)) => {
+                assert_eq!(
+                    c.message_auto_delete_time, None,
+                    "unknown until TDLib reports it"
+                );
+            }
+            other => panic!("expected full Chat, got {other:?}"),
+        }
+        let with_on = r#"{
+            "@type":"chat",
+            "id":42,
+            "title":"Chat",
+            "message_auto_delete_time":0,
+            "type":{"@type":"chatTypePrivate","user_id":7}
+        }"#;
+        match parse_update(with_on).unwrap() {
+            TgEvent::Chat(ChatUpdate::Full(c)) => {
+                assert_eq!(
+                    c.message_auto_delete_time,
+                    Some(0),
+                    "0 means auto-delete off"
+                );
+            }
+            other => panic!("expected full Chat, got {other:?}"),
+        }
+        let with_timer = r#"{
+            "@type":"chat",
+            "id":42,
+            "title":"Chat",
+            "message_auto_delete_time":60,
+            "type":{"@type":"chatTypePrivate","user_id":7}
+        }"#;
+        match parse_update(with_timer).unwrap() {
+            TgEvent::Chat(ChatUpdate::Full(c)) => {
+                assert_eq!(c.message_auto_delete_time, Some(60));
+            }
+            other => panic!("expected full Chat, got {other:?}"),
+        }
+    }
+    #[test]
+    fn auto_delete_time_update_routes_to_chat_update() {
+        let raw = r#"{
+            "@type":"updateChatMessageAutoDeleteTime",
+            "chat_id":42,
+            "message_auto_delete_time":300
+        }"#;
+        match parse_update(raw).unwrap() {
+            TgEvent::Chat(ChatUpdate::MessageAutoDeleteTime { chat_id, seconds }) => {
+                assert_eq!(chat_id, 42);
+                assert_eq!(seconds, 300);
+            }
+            other => panic!("expected MessageAutoDeleteTime update, got {other:?}"),
+        }
+    }
+    #[test]
+    fn user_classification_is_conservative() {
+        let regular =
+            r#"{"@type":"user","id":1,"first_name":"A","type":{"@type":"userTypeRegular"}}"#;
+        let bot = r#"{"@type":"user","id":2,"first_name":"B","type":{"@type":"userTypeBot"}}"#;
+        let unknown = r#"{"@type":"user","id":3,"first_name":"C"}"#;
+        let classify = |raw: &str| match parse_update(raw).unwrap() {
+            TgEvent::User { info, .. } => info.kind,
+            other => panic!("expected User, got {other:?}"),
+        };
+        assert_eq!(classify(regular), UserKind::Regular);
+        assert_eq!(classify(bot), UserKind::Bot);
+        // No type field: gate rather than assume a human.
+        assert_eq!(classify(unknown), UserKind::Unknown);
+    }
+    #[test]
+    fn correlated_user_reply_becomes_me_not_user_info() {
+        // A getMe reply is a `user` object carrying a correlation @extra and a valid
+        // regular identity; it must surface as the account, not ordinary user info.
+        let raw = r#"{
+            "@type":"user","@extra":"fz1","id":7,
+            "first_name":"A","type":{"@type":"userTypeRegular"}
+        }"#;
+        match parse_update(raw).unwrap() {
+            TgEvent::Me {
+                account,
+                extra,
+                info,
+            } => {
+                assert_eq!(account.as_i64(), 7);
+                assert_eq!(extra, "fz1");
+                // The own-user profile is carried for a self-label.
+                assert_eq!(info.name, "A");
+                assert_eq!(info.username, None);
+            }
+            other => panic!("expected Me, got {other:?}"),
+        }
+    }
+    #[test]
+    fn invalid_identity_user_reply_is_user_info_not_me() {
+        // An invalid id (non-positive) carrying an @extra is still not the account:
+        // it falls back to ordinary user info so identity is never badly established.
+        let raw = r#"{
+            "@type":"user","@extra":"fz1","id":-5,
+            "first_name":"A","type":{"@type":"userTypeRegular"}
+        }"#;
+        match parse_update(raw).unwrap() {
+            TgEvent::User { user_id, .. } => assert_eq!(user_id, -5),
+            other => panic!("invalid identity must stay User info, got {other:?}"),
+        }
+    }
+    #[test]
+    fn message_send_failed_uses_nested_error() {
+        let raw = r#"{
+            "@type":"updateMessageSendFailed",
+            "old_message_id":"3",
+            "message":{
+                "id":"3",
+                "chat_id":"1",
+                "date":1,
+                "is_outgoing":true,
+                "content":{"@type":"messageText","text":{"@type":"formattedText","text":"x","entities":[]}}
+            },
+            "error":{"@type":"error","code":400,"message":"Bad value"}
+        }"#;
+        let ev = parse_update(raw).unwrap();
+        match ev {
+            TgEvent::MessageFailed {
+                chat_id,
+                old_message_id,
+                error,
+            } => {
+                assert_eq!(chat_id, 1);
+                assert_eq!(old_message_id, 3);
+                assert_eq!(error, "Bad value");
+            }
+            other => panic!("expected MessageFailed, got {other:?}"),
+        }
+    }
+    #[test]
+    fn message_send_succeeded_carries_old_id_and_message() {
+        let raw = r#"{
+            "@type":"updateMessageSendSucceeded",
+            "old_message_id":"3",
+            "message":{
+                "id":"9",
+                "chat_id":"1",
+                "date":2,
+                "is_outgoing":true,
+                "content":{"@type":"messageText","text":{"@type":"formattedText","text":"x","entities":[]}}
+            }
+        }"#;
+        let ev = parse_update(raw).unwrap();
+        match ev {
+            TgEvent::MessageSucceeded {
+                message,
+                old_message_id,
+            } => {
+                assert_eq!(old_message_id, 3);
+                assert_eq!(message.id, 9);
+                assert_eq!(message.chat_id, 1);
+                assert_eq!(message.content_kind, ContentKind::Text);
+            }
+            other => panic!("expected MessageSucceeded, got {other:?}"),
+        }
+    }
+    #[test]
+    fn delete_messages_parses_ids() {
+        let raw = r#"{"@type":"updateDeleteMessages","chat_id":"1","message_ids":[1,2,3],"is_permanent":false,"from_cache":true}"#;
+        let ev = parse_update(raw).unwrap();
+        match ev {
+            TgEvent::DeleteMessages {
+                chat_id,
+                message_ids,
+            } => {
+                assert_eq!(chat_id, 1);
+                assert_eq!(message_ids, vec![1, 2, 3]);
+            }
+            other => panic!("expected DeleteMessages, got {other:?}"),
+        }
+    }
+    #[test]
+    fn message_content_update_clears_stale_plaintext() {
+        // A text message becomes a poll: plaintext must not be kept.
+        let raw = r#"{
+            "@type":"updateMessageContent",
+            "chat_id":"1",
+            "message_id":"9",
+            "new_content":{"@type":"messagePoll","poll":{"@type":"poll"}}
+        }"#;
+        let ev = parse_update(raw).unwrap();
+        match ev {
+            TgEvent::ContentUpdated {
+                chat_id,
+                message_id,
+                text,
+                content_kind,
+                media,
+                ..
+            } => {
+                assert_eq!(chat_id, 1);
+                assert_eq!(message_id, 9);
+                assert_eq!(text, "Poll");
+                assert_eq!(content_kind, ContentKind::NonText);
+                // A poll content edit clears any stale media/save affordance.
+                assert!(media.is_none());
+            }
+            other => panic!("expected ContentUpdated, got {other:?}"),
+        }
+    }
+    #[test]
+    fn update_user_parses_kind() {
+        let raw = r#"{
+            "@type":"updateUser",
+            "user":{"id":7,"first_name":"AlexBot","type":{"@type":"userTypeBot"}}
+        }"#;
+        let ev = parse_update(raw).unwrap();
+        match ev {
+            TgEvent::User { user_id, info } => {
+                assert_eq!(user_id, 7);
+                assert_eq!(info.kind, UserKind::Bot);
+                assert_eq!(info.name, "AlexBot");
+            }
+            other => panic!("expected User, got {other:?}"),
+        }
+    }
+    #[test]
+    fn reply_message_correlates_via_extra() {
+        let raw = r#"{
+            "@type":"message",
+            "@extra":"fz1",
+            "id":"9",
+            "chat_id":"1",
+            "date":2,
+            "is_outgoing":true,
+            "content":{"@type":"messageText","text":{"@type":"formattedText","text":"ok","entities":[]}}
+        }"#;
+        let ev = parse_update(raw).unwrap();
+        match ev {
+            TgEvent::Reply { extra, result } => {
+                assert_eq!(extra, "fz1");
+                match result {
+                    ReplyResult::Message(m) => assert_eq!(m.id, 9),
+                    other => panic!("expected ReplyResult::Message, got {other:?}"),
+                }
+            }
+            other => panic!("expected Reply, got {other:?}"),
+        }
+    }
+    #[test]
+    fn authorization_state_closed_parses() {
+        let raw = r#"{"@type":"updateAuthorizationState","authorization_state":{"@type":"authorizationStateClosed"}}"#;
+        let ev = parse_update(raw).unwrap();
+        match ev {
+            TgEvent::Auth(AuthState::Closed, _) => {}
+            other => panic!("expected Auth(Closed), got {other:?}"),
+        }
+    }
+    #[test]
+    fn non_text_media_reports_content_kind_label() {
+        let raw = r#"{
+            "@type":"updateNewMessage",
+            "message":{
+                "id":"1",
+                "chat_id":"1",
+                "date":1,
+                "is_outgoing":false,
+                "sender_id":{"@type":"messageSenderUser","user_id":"5"},
+                "content":{"@type":"messagePhoto"}
+            }
+        }"#;
+        let ev = parse_update(raw).unwrap();
+        match ev {
+            TgEvent::NewMessage(m) => {
+                assert_eq!(m.text, "messagePhoto");
+                assert_eq!(m.content_kind, ContentKind::NonText);
+            }
+            other => panic!("expected NewMessage, got {other:?}"),
+        }
+    }
+    #[test]
+    fn wait_email_address_is_a_distinct_state_from_wait_email_code() {
+        let addr = r#"{"@type":"updateAuthorizationState","authorization_state":{"@type":"authorizationStateWaitEmailAddress","allow_apple_id":false,"allow_google_id":false}}"#;
+        let ev = parse_update(addr).unwrap();
+        assert!(
+            matches!(ev, TgEvent::Auth(AuthState::WaitEmailAddress, _)),
+            "address state must be distinct"
+        );
+        let code = r#"{"@type":"updateAuthorizationState","authorization_state":{"@type":"authorizationStateWaitEmailCode","allow_apple_id":false,"allow_google_id":false,"code_info":{"@type":"emailAddressAuthenticationCodeInfo","email_address_pattern":"a***@b.com","length":6},"email_address_reset_state":null}}"#;
+        let ev = parse_update(code).unwrap();
+        assert!(
+            matches!(ev, TgEvent::Auth(AuthState::WaitEmailCode, _)),
+            "code state must be distinct"
+        );
+    }
+    #[test]
+    fn update_chat_draft_message_routes_all_positions() {
+        use crate::telegram::chat_folders::ChatListId;
+        // A draft update carries the chat's full positions set; every entry is routed.
+        let raw = r#"{
+            "@type":"updateChatDraftMessage",
+            "chat_id":9,
+            "draft_message":{"@type":"draftMessage","date":0,"input_message_text":{"@type":"inputMessageText","text":{"@type":"formattedText","text":"hi","entities":[]}}},
+            "positions":[{"@type":"chatPosition","list":{"@type":"chatListMain"},"order":300}]
+        }"#;
+        match parse_update(raw).unwrap() {
+            TgEvent::Chat(ChatUpdate::Positions { chat_id, positions }) => {
+                assert_eq!(chat_id, 9);
+                assert_eq!(positions, vec![(ChatListId::Main, Some(300), false)]);
+            }
+            other => panic!("expected Positions, got {other:?}"),
+        }
+        // Archiving: only an Archive-list position routes that list.
+        let archived = r#"{
+            "@type":"updateChatDraftMessage",
+            "chat_id":9,
+            "draft_message":{"@type":"draftMessage","date":0,"input_message_text":{"@type":"inputMessageText","text":{"@type":"formattedText","text":"hi","entities":[]}}},
+            "positions":[{"@type":"chatPosition","list":{"@type":"chatListArchive"},"order":300}]
+        }"#;
+        match parse_update(archived).unwrap() {
+            TgEvent::Chat(ChatUpdate::Positions { positions, .. }) => {
+                assert_eq!(positions, vec![(ChatListId::Archive, Some(300), false)]);
+            }
+            other => panic!("expected Positions, got {other:?}"),
+        }
+        // Empty positions array -> no positions.
+        let none = raw.replace(
+            "\"positions\":[{\"@type\":\"chatPosition\",\"list\":{\"@type\":\"chatListMain\"},\"order\":300}]",
+            "\"positions\":[]",
+        );
+        match parse_update(&none).unwrap() {
+            TgEvent::Chat(ChatUpdate::Positions { positions, .. }) => {
+                assert!(positions.is_empty());
+            }
+            other => panic!("expected Positions, got {other:?}"),
+        }
+    }
+    #[test]
+    fn rich_message_initial_history_is_text_not_raw_tag() {
+        // A `messageRichMessage` in the initial history must yield a typed Text message
+        // whose `text` is the extracted plaintext (block boundaries -> newlines), never the
+        // raw `@type` tag. `plain_text` is false so it is never offered for plain-text edit.
+        let raw = r#"{
+            "@type":"messages",
+            "@extra":"hist",
+            "messages":[{
+                "id":"1","chat_id":"2","date":3,"is_outgoing":false,
+                "content":{
+                    "@type":"messageRichMessage",
+                    "message":{
+                        "blocks":[
+                            {"@type":"pageBlockParagraph","text":{"@type":"richTextPlain","text":"Hello "}},
+                            {"@type":"pageBlockParagraph","text":{
+                                "@type":"richTextBold",
+                                "text":{"@type":"richTextPlain","text":"world"}
+                            }}
+                        ]
+                    }
+                }
+            }]
+        }"#;
+        let ev = parse_update(raw).unwrap();
+        match ev {
+            TgEvent::Reply { result, .. } => match result {
+                ReplyResult::History(mut messages) => {
+                    assert_eq!(messages.len(), 1);
+                    let m = messages.remove(0);
+                    assert_eq!(m.content_kind, ContentKind::Text);
+                    assert_eq!(m.text, "Hello \nworld");
+                    assert!(!m.plain_text, "a rich message is never plain-text editable");
+                }
+                other => panic!("expected History, got {other:?}"),
+            },
+            other => panic!("expected Reply, got {other:?}"),
+        }
+    }
+    #[test]
+    fn rich_message_content_update_extracts_text() {
+        // `updateMessageContent` switching a message to a rich message carries the extracted
+        // text as a Text kind (no stale plaintext, never treated as plain-text editable).
+        let raw = r#"{
+            "@type":"updateMessageContent",
+            "chat_id":"1",
+            "message_id":"9",
+            "new_content":{
+                "@type":"messageRichMessage",
+                "message":{
+                    "blocks":[
+                        {"@type":"pageBlockSectionHeading","text":{"@type":"richTextPlain","text":"Title"},"size":1},
+                        {"@type":"pageBlockParagraph","text":{"@type":"richTextPlain","text":"Body"}}
+                    ]
+                }
+            }
+        }"#;
+        let ev = parse_update(raw).unwrap();
+        match ev {
+            TgEvent::ContentUpdated {
+                text,
+                content_kind,
+                plain_text,
+                ..
+            } => {
+                assert_eq!(content_kind, ContentKind::Text);
+                assert_eq!(text, "Title\nBody");
+                assert!(!plain_text);
+            }
+            other => panic!("expected ContentUpdated, got {other:?}"),
+        }
+    }
+    #[test]
+    fn chat_last_message_label_never_shows_rich_tag() {
+        // The sidebar/chat-list preview comes from `updateChatLastMessage`; a rich last
+        // message must yield the extracted text, not `messageRichMessage`.
+        let raw = r#"{
+            "@type":"updateChatLastMessage",
+            "chat_id":"1",
+            "last_message":{
+                "content":{
+                    "@type":"messageRichMessage",
+                    "message":{"blocks":[
+                        {"@type":"pageBlockParagraph","text":{"@type":"richTextPlain","text":"last text"}}
+                    ]}
+                }
+            },
+            "positions":[{"@type":"chatPosition","list":{"@type":"chatListMain"},"order":1}]
+        }"#;
+        match parse_update(raw).unwrap() {
+            TgEvent::Chat(ChatUpdate::LastMessage { last_message, .. }) => {
+                assert_eq!(last_message.as_deref(), Some("last text"));
+            }
+            other => panic!("expected Chat LastMessage, got {other:?}"),
+        }
+    }
+    #[test]
+    fn favorites_write_replies_route_raw_and_are_never_claimed_by_favorites() {
+        // A `fzw`-tagged `ok`/`error` must route to FavoritesWrite, not to Favorites.
+        for kind in ["ok", "error"] {
+            let raw = serde_json::json!({"@type":kind,"@extra":"fzw1"}).to_string();
+            assert!(
+                matches!(super::parse_update(&raw), Some(super::TgEvent::FavoritesWrite(r)) if r == raw),
+                "{kind} with fzw @extra must route to FavoritesWrite"
+            );
+        }
+        // `fzf` still routes to the read-only favorites coordinator and never to the
+        // write lane, so the two never cross.
+        let fav = serde_json::json!({"@type":"animations","@extra":"fzf7"}).to_string();
+        assert!(matches!(
+            super::parse_update(&fav),
+            Some(super::TgEvent::Favorites(_))
+        ));
+    }
+    #[test]
+    fn packs_write_replies_route_raw_and_are_never_claimed_by_installed_packs() {
+        // A `fzx`-tagged `ok`/`stickerSets`/`stickerSet` must route to PacksWrite, never
+        // to the read-only installed-packs coordinator.
+        for (kind, extra) in [
+            ("ok", "fzx1"),
+            ("stickerSets", "fzx2"),
+            ("stickerSet", "fzx3"),
+        ] {
+            let raw = serde_json::json!({"@type":kind,"@extra":extra}).to_string();
+            assert!(
+                matches!(super::parse_update(&raw), Some(super::TgEvent::PacksWrite(r)) if r == raw),
+                "{kind} with {extra} must route to PacksWrite"
+            );
+        }
+        // `fzip` still routes to installed_packs.
+        let installed = serde_json::json!({"@type":"stickerSets","@extra":"fzip:0"}).to_string();
+        assert!(matches!(
+            super::parse_update(&installed),
+            Some(super::TgEvent::InstalledPacks(_))
+        ));
+    }
+    #[test]
+    fn sponsored_replies_require_a_hex_suffix_and_do_not_claim_colliders() {
+        // Genuine sponsored tokens (`fzsp` + hex, as the controller's token counter
+        // emits) route to the sponsored lane with the raw JSON retained.
+        for extra in ["fzsp0", "fzsp1", "fzspf", "fzsp1a2b"] {
+            let raw = serde_json::json!({"@type":"sponsoredMessages","@extra": extra}).to_string();
+            assert!(
+                matches!(super::parse_update(&raw), Some(super::TgEvent::Sponsored(r)) if r == raw),
+                "{extra} must route to Sponsored"
+            );
+        }
+        // A prefix collision or a non-hex / empty suffix must NOT be claimed by the
+        // sponsored lane (strict suffix validation, along the lines of the scheduled /
+        // forum lanes), so a foreign `@extra` is never mis-routed.
+        for extra in ["fzsp", "fzsp-wrong", "fzspX", "fzsp:x", "fzspp"] {
+            let raw = serde_json::json!({"@type":"ok","@extra": extra}).to_string();
+            assert!(
+                !matches!(
+                    super::parse_update(&raw),
+                    Some(super::TgEvent::Sponsored(_))
+                ),
+                "{extra} must not route to Sponsored"
+            );
+        }
+    }
+    #[test]
+    fn global_search_shared_media_folder_edit_replies_route_strictly() {
+        // Genuine tokens route to their own event, raw JSON retained.
+        let cases = [
+            ("fzhs0", "foundMessages", "GlobalSearch"),
+            ("fzhs1a2b", "foundMessages", "GlobalSearch"),
+            ("fzhm0", "foundChatMessages", "SharedMedia"),
+            ("fzhm1a2b", "chatMessageCounts", "SharedMedia"),
+            ("fzfe0", "chatFolder", "FolderEdit"),
+            ("fzfe1a2b", "ok", "FolderEdit"),
+        ];
+        for (extra, ty, variant) in cases {
+            let raw = serde_json::json!({"@type": ty, "@extra": extra}).to_string();
+            let parsed = super::parse_update(&raw);
+            let ok = match variant {
+                "GlobalSearch" => {
+                    matches!(parsed, Some(super::TgEvent::GlobalSearch(r)) if r == raw)
+                }
+                "SharedMedia" => matches!(parsed, Some(super::TgEvent::SharedMedia(r)) if r == raw),
+                _ => matches!(parsed, Some(super::TgEvent::FolderEdit(r)) if r == raw),
+            };
+            assert!(ok, "token {extra} must route to {variant}");
+        }
+        // An empty or non-hex suffix is never claimed by these lanes, and a neighbouring
+        // prefix (fzf / fzg / fzr) is never stolen by them.
+        for extra in ["fzhs", "fzhs-x", "fzhsX", "fzhm", "fzhm:x", "fzfe", "fzfeX"] {
+            let raw = serde_json::json!({"@type":"ok","@extra": extra}).to_string();
+            assert!(
+                !matches!(
+                    super::parse_update(&raw),
+                    Some(super::TgEvent::GlobalSearch(_))
+                        | Some(super::TgEvent::SharedMedia(_))
+                        | Some(super::TgEvent::FolderEdit(_))
+                ),
+                "{extra} must not route to any global/media/folder lane"
+            );
+        }
+        for extra in ["fzf0", "fzg0", "fzr0", "fzq0"] {
+            let raw = serde_json::json!({"@type":"ok","@extra": extra}).to_string();
+            assert!(
+                !matches!(
+                    super::parse_update(&raw),
+                    Some(super::TgEvent::GlobalSearch(_))
+                        | Some(super::TgEvent::SharedMedia(_))
+                        | Some(super::TgEvent::FolderEdit(_))
+                ),
+                "{extra} must not be stolen by global/media/folder lanes"
+            );
+        }
+    }
+    /// Every `@extra` prefix already claimed by another lane, so we can assert the two new
+    /// write-lane prefixes never collide (are never a prefix of, nor prefixed by, any).
+    const KNOWN_PREFIXES: &[&str] = &[
+        "fzs",
+        "fzr",
+        "fzi",
+        "fzf",
+        "fzip",
+        "fzdp",
+        "fzds",
+        "fzpg",
+        "fzsv",
+        "fzsp",
+        "fzgp",
+        "fzci",
+        "fzli",
+        "fzft",
+        "fzfa",
+        "fzme",
+        "fzmo",
+        "fzns",
+        "fzjr",
+        "fzmb",
+        "fzib",
+        "fzkb",
+        "fzma",
+        "fzcl",
+        "fzcm",
+        "fzcf",
+        "fzldr",
+        "fzsq",
+        "fzq",
+        "fzsm",
+        "fzfw",
+        "fzcp",
+        "fzg",
+        "fzdt",
+        "fzpin",
+        "fzcd",
+        "fzra",
+        "fza",
+        "fzpreview",
+        "fzce",
+        "fztg",
+        "fzbm",
+        "fzbr",
+        "fzbot",
+        "fzhs",
+        "fzhm",
+        "fzfe",
+    ];
+    #[test]
+    fn write_lane_prefixes_never_collide_with_existing_lanes() {
+        let candidates = ["fzw", "fzx"];
+        for cand in candidates {
+            for known in KNOWN_PREFIXES {
+                let cand_prefix_of_known = known.starts_with(cand);
+                let known_prefix_of_cand = cand.starts_with(known);
+                assert!(
+                    !cand_prefix_of_known && !known_prefix_of_cand,
+                    "{cand:?} and {known:?} are not prefix-disjoint"
+                );
+            }
+        }
+    }
+    #[test]
+    fn new_settings_and_moderation_prefixes_never_steal_each_other() {
+        // fzns / fzmo / fzjr / fzmb / fzme must be mutually prefix-disjoint so none of
+        // them mis-claims another lane's reply. Any pair must not share a prefix.
+        let lanes = ["fzns", "fzmo", "fzjr", "fzmb", "fzme"];
+        for a in lanes {
+            for b in lanes {
+                if a != b {
+                    assert!(
+                        !a.starts_with(b),
+                        "{a:?} is a prefix of {b:?} (would steal replies)"
+                    );
+                    assert!(
+                        !b.starts_with(a),
+                        "{b:?} is a prefix of {a:?} (would steal replies)"
+                    );
+                }
+            }
+        }
+    }
+}

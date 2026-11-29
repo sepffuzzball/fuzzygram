@@ -1,0 +1,89 @@
+name: Desktop CI
+
+# Credential-free desktop checks across primary and secondary platforms.
+# These checks don't exercise a live Telegram account or launch the GUI.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+# Read-only: CI only reads the repository and runs cargo. No publish/upload.
+permissions:
+  contents: read
+
+# Cancel superseded runs on the same ref to save CI minutes.
+concurrency:
+  group: desktop-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+  checks:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    # Only the Arch Linux entry uses a container; the other matrix entries
+    # leave this value empty so the job runs directly on the hosted runner.
+    container: ${{ matrix.container }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Windows
+            os: windows-latest
+          - platform: Ubuntu
+            os: ubuntu-latest
+          - platform: macOS
+            os: macos-latest
+          - platform: Arch Linux
+            os: ubuntu-latest
+            container: archlinux:latest
+    steps:
+      # Install before checkout on Arch so git is available in the container.
+      - name: Install native build dependencies (Ubuntu)
+        if: matrix.platform == 'Ubuntu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config \
+            libx11-dev libxcb1-dev libxext-dev libxrandr-dev libxi-dev \
+            libxinerama-dev libxcursor-dev libxkbcommon-dev libwayland-dev \
+            libgl1-mesa-dev libegl1-mesa-dev
+      - name: Install native build dependencies and Rust (Arch Linux)
+        if: matrix.platform == 'Arch Linux'
+        run: |
+          # Official rolling Arch base image: full system-upgrade first to
+          # avoid partial-upgrade resolution problems, then the build deps.
+          pacman -Syu --noconfirm --needed \
+            base-devel git curl \
+            libx11 libxcb libxext libxrandr libxi libxinerama \
+            libxcursor libxkbcommon wayland libglvnd
+          # Hosted runners come with Rust; the Arch base image does not.
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+          . "$HOME/.cargo/env"
+          rustup component add clippy rustfmt
+          # Make the rustup bin directory available to later steps.
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Clippy (deny warnings, desktop)
+        run: cargo clippy --locked --features desktop --all-targets -- -D warnings
+      - name: Tests (locked, desktop)
+        run: cargo test --locked --features desktop
+      - name: Build desktop binary
+        run: cargo build --locked --features desktop --bin fuzzygram --release

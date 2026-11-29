@@ -1,0 +1,10 @@
+# Rust build artifacts
+/target
+
+# SQLite catalog files created during manual runs
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# Stray local build output (not source)
+/archive
