@@ -28,6 +28,7 @@ desktop = [
     "dep:qrcode",
     "dep:ksni",
     "dep:ab_glyph",
+    "dep:zbus",
 ]
 
 [[bin]]
@@ -90,6 +91,16 @@ ab_glyph = { version = "0.2.32", optional = true }
 # Accounts and security: QR-code login renders the tg://login link as a QR matrix
 # drawn with egui; only the core encoder is needed (no image/svg renderers).
 qrcode = { version = "0.15", optional = true, default-features = false, features = ["std"] }
+
+# Desktop OS toast popups: freedesktop `org.freedesktop.Notifications` over D-Bus,
+# driven from a background worker so the UI thread never blocks. zbus 5.19.0 is
+# already in the dependency tree transitively (via ksni's tray service), so this
+# direct optional dependency only enables the blocking API (and the async-io
+# runtime it already has) on that shared build; no new zbus version is added and
+# the lockfile gains only the root dependency edge. Optional and gated by the
+# `desktop` feature; a missing notification daemon fails quietly (the worker
+# logs once and drops further requests).
+zbus = { version = "5", optional = true, default-features = false, features = ["blocking-api", "async-io"] }
 
 # Linux system tray (StatusNotifierItem over D-Bus). ksni 0.3.x requires one of
 # its `tokio`/`async-io` runtime features; the default is tokio, so we opt into

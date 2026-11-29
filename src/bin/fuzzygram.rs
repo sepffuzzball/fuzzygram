@@ -25,6 +25,7 @@ use fuzzygram::{
 use telegram::accounts::{self, AccountRegistry};
 use telegram::chat_folders::ChatListId;
 use telegram::client::TdConfig;
+use telegram::desktop_notify::{DbusToasts, ToastInput, ToastSink, compose_toast};
 use telegram::local_chats::{LocalChats, LocalChatsStore};
 use telegram::model::AuthState;
 use telegram::notifications::{AudioSoundPlayer, NotificationPolicy, Notifier, SoundPlayer};
@@ -1537,6 +1538,10 @@ struct TelegramApp {
     /// stays `None` if the audio device is unavailable (play errors are swallowed,
     /// never panicked).
     sound_player: Option<Box<dyn SoundPlayer>>,
+    /// The lazily-created desktop toast sink. `None` until a desktop notification
+    /// is first raised, so enabling the setting never connects to D-Bus at
+    /// startup. D-Bus failures are swallowed (the worker drops them quietly).
+    toast_sink: Option<Box<dyn ToastSink>>,
     /// Appearance preferences (density, bubble shape, font, wallpaper). Kept in an
     /// `Arc` so the active session can be handed a cheap clone every frame.
     appearance: Arc<AppearancePrefs>,
@@ -1675,6 +1680,7 @@ impl TelegramApp {
                 account_notice: None,
                 notifier: Notifier::new(),
                 sound_player: None,
+                toast_sink: None,
                 appearance: Arc::new(AppearancePrefs::default()),
                 appearance_ui: AppearanceUiState::default(),
                 privacy: Arc::new(PrivacyPrefs::default()),
@@ -1768,6 +1774,7 @@ impl TelegramApp {
             account_notice,
             notifier: Notifier::new(),
             sound_player: None,
+            toast_sink: None,
             appearance: Arc::new(AppearancePrefs::default()),
             appearance_ui: AppearanceUiState::default(),
             privacy: Arc::new(PrivacyPrefs::default()),
@@ -2505,6 +2512,7 @@ impl TelegramApp {
             account_notice: None,
             notifier: Notifier::new(),
             sound_player: None,
+            toast_sink: None,
             appearance: Arc::new(AppearancePrefs::default()),
             appearance_ui: AppearanceUiState::default(),
             privacy: Arc::new(PrivacyPrefs::default()),
@@ -2736,6 +2744,16 @@ impl TelegramApp {
         }
     }
 
+    /// Lazily create the desktop toast sink. Never replaces an existing sink and
+    /// never connects to D-Bus at startup: the worker thread is only spawned once
+    /// a toast is actually shown. A missing notification daemon is swallowed by
+    /// the worker (it logs once and drops requests), so this never panics.
+    fn ensure_toast_sink(&mut self) {
+        if self.toast_sink.is_none() {
+            self.toast_sink = Some(Box::new(DbusToasts::new()));
+        }
+    }
+
     /// Advance the proxy auto-switch logic on every live session. No-op per session
     /// unless that account's auto-switch is enabled.
     fn tick_proxy_all(&mut self) {
@@ -2822,6 +2840,30 @@ impl TelegramApp {
                         self.ensure_sound_player();
                         if let Some(player) = self.sound_player.as_mut() {
                             let _ = player.play(sound);
+                        }
+                    }
+                    // Desktop toast: raised on the same policy decision as a sound
+                    // (not outgoing, chat/account not muted, not the focused open
+                    // chat). `compose_toast` applies the privacy redaction (and the
+                    // streamer-mode override) and returns None when desktop
+                    // notifications are off or streamer mode hides a locally hidden
+                    // chat. The text is redacted/escaped before it leaves this thread.
+                    let toast = compose_toast(
+                        &ToastInput {
+                            slot: slot.to_string(),
+                            chat_id: notice.chat_id,
+                            chat_title: notice.chat_title.clone(),
+                            sender_name: notice.sender_name.clone(),
+                            text: notice.text.clone(),
+                            chat_hidden_locally: notice.chat_hidden_locally,
+                        },
+                        &self.privacy,
+                    );
+                    if let Some(req) = toast {
+                        self.ensure_toast_sink();
+                        if let Some(sink) = self.toast_sink.as_mut() {
+                            // Non-blocking: never stalls the UI for a daemon.
+                            sink.show(req);
                         }
                     }
                 }
@@ -3432,8 +3474,9 @@ impl TelegramApp {
             .entry_visible("privacy_desktop_notifications")
         {
             ui.label(egui::RichText::new("Desktop notifications").strong());
-            ui.weak("Raises a system notification for new messages.");
-            ui.weak("Not active yet.");
+            ui.weak(
+                "Shows a system notification for new messages. Needs a notification service; does nothing if none is running.",
+            );
             let mut value = self.privacy.desktop_notifications;
             if ui
                 .checkbox(&mut value, "Enable desktop notifications")
@@ -3448,16 +3491,19 @@ impl TelegramApp {
             .entry_visible("privacy_notification_redaction")
         {
             ui.label(egui::RichText::new("Notification redaction").strong());
-            ui.weak("What to hide in desktop notifications.");
-            ui.weak("Not active yet.");
+            ui.weak("What to hide in desktop notifications. Streamer mode always hides both.");
             let mut choice = self.privacy.notification_redaction;
-            egui::ComboBox::from_id_salt("settings-notification-redaction")
-                .selected_text(choice.label())
-                .show_ui(ui, |ui| {
-                    for option in NotificationRedaction::ALL {
-                        ui.selectable_value(&mut choice, option, option.label());
-                    }
-                });
+            // The redaction choice only matters while desktop notifications are on;
+            // disable the combo otherwise so the user is not offered an inert option.
+            ui.add_enabled_ui(self.privacy.desktop_notifications, |ui| {
+                egui::ComboBox::from_id_salt("settings-notification-redaction")
+                    .selected_text(choice.label())
+                    .show_ui(ui, |ui| {
+                        for option in NotificationRedaction::ALL {
+                            ui.selectable_value(&mut choice, option, option.label());
+                        }
+                    });
+            });
             if choice != self.privacy.notification_redaction {
                 Arc::make_mut(&mut self.privacy).notification_redaction = choice;
             }
@@ -4422,6 +4468,7 @@ mod tests {
         }
     }
     use super::*;
+    use crate::telegram::desktop_notify::RecordingToasts;
     use crate::telegram::local_chats::LocalChats;
     use crate::telegram::model::{AuthState, ContentKind, Message, TgEvent};
     use crate::telegram::notifications::SoundPlayer;
@@ -4739,6 +4786,51 @@ mod tests {
             played.lock().unwrap().is_empty(),
             "muted account must not sound"
         );
+    }
+
+    #[test]
+    fn desktop_toast_only_raised_when_policy_would_notify() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, handles) = test_app_with_slots(&temp, 1); // slots 0, 1
+        // Enable desktop notifications and install a recording sink (no D-Bus).
+        Arc::make_mut(&mut app.privacy).desktop_notifications = true;
+        app.toast_sink = Some(Box::new(RecordingToasts::default()));
+        // Mute the active account so an incoming message there stays silent.
+        app.registry.set_notify_muted(0, true).unwrap();
+        let ctx = egui::Context::default();
+        // A muted account must raise no toast.
+        deliver_notice(&mut app, &handles, 0, 10, false, &ctx);
+        let rec = app
+            .toast_sink
+            .as_ref()
+            .unwrap()
+            .as_any()
+            .downcast_ref::<RecordingToasts>()
+            .expect("recording sink");
+        assert_eq!(rec.len(), 0, "muted account must not toast");
+        // An unmuted account must raise exactly one toast, coalesce-keyed by slot/chat.
+        deliver_notice(&mut app, &handles, 1, 20, false, &ctx);
+        let rec = app
+            .toast_sink
+            .as_ref()
+            .unwrap()
+            .as_any()
+            .downcast_ref::<RecordingToasts>()
+            .expect("recording sink");
+        assert_eq!(rec.len(), 1, "unmuted account must toast exactly once");
+        assert_eq!(rec.0[0].key, "1:20");
+        // A second message in the same chat raises a second (replacing) toast, not a
+        // stack; the key stays the same.
+        deliver_notice(&mut app, &handles, 1, 20, false, &ctx);
+        let rec = app
+            .toast_sink
+            .as_ref()
+            .unwrap()
+            .as_any()
+            .downcast_ref::<RecordingToasts>()
+            .expect("recording sink");
+        assert_eq!(rec.len(), 2, "each message yields one request");
+        assert_eq!(rec.0[1].key, "1:20");
     }
 
     #[test]

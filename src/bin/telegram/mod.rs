@@ -60,6 +60,11 @@ mod contact_profile;
 /// Self-contained coordinator + request/reply parsers + span extraction; not yet
 /// wired into the session (the lead owns the gate).
 pub mod custom_emoji;
+/// Desktop OS toast popups (freedesktop `org.freedesktop.Notifications` over
+/// D-Bus), composed with privacy redaction before the text leaves the UI thread.
+/// Pure composition + a lazily-spawned background worker; D-Bus optional and a
+/// missing daemon fails quietly.
+pub mod desktop_notify;
 pub mod document;
 mod document_export;
 pub mod document_transfer;

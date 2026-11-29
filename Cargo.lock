@@ -1135,6 +1135,7 @@ dependencies = [
  "tiny-skia",
  "url",
  "velato",
+ "zbus",
 ]
 
 [[package]]

@@ -135,14 +135,27 @@ pub struct OutboxEntry {
     pub tdlib_id: Option<i64>,
     pub error: Option<String>,
 }
-/// A minimal record of a newly-arrived message for the host's notification lane. It
-/// never carries message text or sender names (so no secret leaks), only the chat
-/// and mute/outgoing flags the policy needs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A record of a newly-arrived message for the host's notification lane. It
+/// carries the mute/outgoing flags the policy needs plus the display-time
+/// snapshot required to compose a desktop toast: the chat title (alias-resolved
+/// for private chats), the group sender name (alias-resolved), the friendly
+/// message text, and whether the chat is locally hidden. The text is captured
+/// only so the host never has to reach back into the message store; it is never
+/// logged.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncomingNotice {
     pub chat_id: i64,
     pub chat_muted: bool,
     pub is_outgoing: bool,
+    /// The chat title, already alias-resolved for private chats.
+    pub chat_title: String,
+    /// The group sender display name (alias-resolved), if any.
+    pub sender_name: Option<String>,
+    /// The friendly message text (text body, or a content-kind label for media),
+    /// with any spoiler entity's span masked so a hidden spoiler never leaks.
+    pub text: String,
+    /// Whether the chat is locally hidden.
+    pub chat_hidden_locally: bool,
 }
 /// Upper bound on the per-session incoming-notice queue (drained by the host). New
 /// notices beyond the cap push out the oldest, so the queue can never grow
@@ -8381,8 +8394,8 @@ impl TelegramSession {
             TgEvent::Transfer(raw) => self.apply_transfer(raw),
             TgEvent::NewMessage(message) => {
                 // Queue a notification notice for the host's notification lane; the
-                // queue is bounded and never carries message text.
-                self.push_incoming_notice(message.chat_id, message.is_outgoing);
+                // queue is bounded and carries only the display snapshot for a toast.
+                self.push_incoming_notice(&message);
                 self.insert_message(message);
             }
             TgEvent::OutgoingMessage(message) => self.on_outgoing_message(message),
@@ -10936,7 +10949,13 @@ impl TelegramSession {
     /// user recently toggled). A chat that inherits the account default (`use_default_mute_for`)
     /// uses the tracked [`Self::default_notification_muted`]; when the settings are not yet
     /// known the chat is *not* reported as muted (the account default is the host's concern).
-    fn push_incoming_notice(&mut self, chat_id: i64, is_outgoing: bool) {
+    ///
+    /// The notice also captures a display-time snapshot for a possible desktop toast: the
+    /// alias-resolved chat title/sender, the friendly message text, and the locally-hidden
+    /// state. These are resolved here (where the full message is in hand) so the host never
+    /// has to look the message back up, and never logs any of them.
+    fn push_incoming_notice(&mut self, message: &Message) {
+        let chat_id = message.chat_id;
         let chat_muted = self
             .state
             .chats
@@ -10950,10 +10969,32 @@ impl TelegramSession {
                 }
             })
             .unwrap_or(false);
+        // Best-effort display snapshot, alias-resolved (never a secret or a path).
+        let chat_title = self
+            .state
+            .chats
+            .get(&chat_id)
+            .map(|chat| self.display_name_for(&chat.title, chat.user_id).to_string())
+            .unwrap_or_else(|| "Chat".to_string());
+        let sender_name = self.sender_name(message);
+        // Mask any spoiler entity's span before storing the text (the same
+        // `mask_spoiler_spans` helper `friendly_snippet` applies), so a desktop
+        // toast never leaks hidden spoiler content. Non-text content keeps its
+        // readable media label.
+        let text = if message.content_kind == ContentKind::Text {
+            crate::telegram::rich_text::mask_spoiler_spans(&message.text, &message.entities)
+        } else {
+            friendly_label(&message.text)
+        };
+        let chat_hidden_locally = self.local_chats.is_hidden(chat_id);
         let notice = IncomingNotice {
             chat_id,
             chat_muted,
-            is_outgoing,
+            is_outgoing: message.is_outgoing,
+            chat_title,
+            sender_name,
+            text,
+            chat_hidden_locally,
         };
         if self.incoming_notices.len() >= MAX_INCOMING_NOTICES {
             self.incoming_notices.pop_front();
@@ -16530,7 +16571,7 @@ impl TelegramSession {
                 // time. The mask preserves the character count (and UTF-16 length), so
                 // `m.entities` offsets stay valid for the rich-text path. The inline
                 // custom-emoji path, however, reads *byte* offsets into `text` and the
-                // masked replacement is byte-wider (a bullet is 2 UTF-8 bytes vs 1 for a
+                // masked replacement is byte-wider (a bullet is 3 UTF-8 bytes vs 1 for a
                 // digit), so that offset-based path can only use the original string. To
                 // close the leak we bypass the custom-emoji path whenever streamer mode
                 // actually masked a phone in a custom-emoji message, letting the emoji fall
@@ -23631,6 +23672,29 @@ mod tests {
         assert!(
             notices[0].chat_muted,
             "a chat muted at startup must report chat_muted=true"
+        );
+    }
+    #[test]
+    fn incoming_notice_masks_spoiler_text() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        establish_identity(&mut session, &handle);
+        // A message whose text contains a spoiler span: the toast body must not
+        // leak the hidden "soon" substring.
+        let mut message = text_message(100, 5, false, "see the spoiler: soon");
+        message.entities = vec![crate::telegram::rich_text::TextEntity {
+            offset_utf16: 17,
+            length_utf16: 4,
+            kind: crate::telegram::rich_text::EntityKind::Spoiler,
+        }];
+        session.apply(TgEvent::NewMessage(message));
+        let notices = session.take_incoming_notices();
+        assert_eq!(notices.len(), 1);
+        assert!(
+            !notices[0].text.contains("soon"),
+            "spoiler text must not leak into the toast body"
         );
     }
     #[test]
