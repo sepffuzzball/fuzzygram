@@ -2135,6 +2135,19 @@ pub struct TelegramSession {
     /// rendered hidden until the user clicks it; this is the only place the reveal state lives
     /// and it is dropped when the message leaves the store (no persistent memory growth).
     revealed_spoilers: HashMap<(i64, i64), HashSet<usize>>,
+    /// Per-message SFW media the user clicked to reveal this session (keyed chat_id,
+    /// message_id). While [`super::sfw`] conceals media and [`PrivacyPrefs::sfw_mode`] is on,
+    /// a revealed key renders through the normal path (downloads included). Cleared when
+    /// `set_privacy` flips `sfw_mode` from false to true so earlier reveals do not survive a
+    /// re-enable. Shared-media items without a real message id key on the id they already carry.
+    sfw_revealed_media: HashSet<(i64, i64)>,
+    /// The rect of the SFW concealed-media spoiler tile actually drawn this frame for the
+    /// message currently being rendered. Set by whichever path drew the tile - either the
+    /// inline media preview ([`Self::render_media_preview`]) or the AV affordance
+    /// ([`Self::render_av_affordance`]) - and reset at the start of every bubble render.
+    /// The bubble click handler reveals an SFW item only when a click lands inside this rect,
+    /// so a click on a caption, link or reaction never reveals concealed media.
+    sfw_tile_rect: Option<egui::Rect>,
     /// Rect(s) of the last-rendered cloud-favorites tiles, so a headless test can locate
     /// and hover one to induce inline-playback activation. Cleared each cloud render.
     #[cfg(test)]
@@ -2528,6 +2541,8 @@ impl TelegramSession {
             #[cfg(test)]
             reaction_chip_rects: Vec::new(),
             revealed_spoilers: HashMap::new(),
+            sfw_revealed_media: HashSet::new(),
+            sfw_tile_rect: None,
             #[cfg(test)]
             cloud_tile_rects: Vec::new(),
             sponsored: SponsoredController::new(SponsoredConfig::default()),
@@ -2683,10 +2698,15 @@ impl TelegramSession {
         if Arc::ptr_eq(&self.privacy, &prefs) {
             return;
         }
+        let was_sfw = self.privacy.sfw_mode;
         self.privacy = prefs;
+        // Re-enabling SFW must not carry over reveals from a previous SFW session:
+        // start fully concealed again.
+        if self.privacy.sfw_mode && !was_sfw {
+            self.sfw_revealed_media.clear();
+        }
     }
     /// The current privacy preferences, for the session's render code.
-    #[allow(dead_code)]
     #[must_use]
     pub fn privacy(&self) -> &PrivacyPrefs {
         &self.privacy
@@ -8898,12 +8918,35 @@ impl TelegramSession {
         if Self::av_media_kind(m).is_none() {
             return;
         }
+        let key = (m.chat_id, m.id);
+        // SFW concealment for video/video-note: exactly one spoiler tile per message. If the
+        // inline TimelineMedia (photo/cover/autoplay) already drew the tile, this row draws
+        // nothing and must not surface play controls while concealed. Otherwise a round
+        // video-note (or a video/anim whose media has no inline visual) hides behind the tile
+        // drawn here. Audio/voice are never SFW targets and fall through to the normal row.
+        if self.sfw_key_concealed(key) {
+            let inline_tile_drawn = m
+                .media
+                .as_ref()
+                .is_some_and(|media| self.sfw_media_concealed(media, key));
+            if inline_tile_drawn {
+                return;
+            }
+            if matches!(
+                Self::av_media_kind(m),
+                Some(super::av_player::MediaKind::Video | super::av_player::MediaKind::VideoNote)
+            ) {
+                if let Some(rect) = self.sfw_render_tile(ui, key, egui::vec2(160.0, 120.0)) {
+                    self.sfw_tile_rect = Some(rect);
+                }
+                return;
+            }
+        }
         // Video/animation are opened via a media click; the affordance is only for the
         // non-inline kinds (audio/voice/video-note), which carry no TimelineMedia.
         if m.media.is_some() {
             return;
         }
-        let key = (m.chat_id, m.id);
         if self.av_source == Some(key)
             && let Some(player) = &mut self.av_player
         {
@@ -9414,6 +9457,27 @@ impl TelegramSession {
         // pipeline, and the tile paints from the same `raster_status` cache (no second cache).
         // Gated media (spoiler/self-destruct/protected/no thumb) has `media == None`, so it
         // stays a label tile and is never auto-revealed here.
+        let key = (m.chat_id, m.id);
+        // SFW mode hides shared-media thumbnails behind a reveal tile too. A click reveals
+        // inline (never jumps to the message); once revealed, the tile renders and the row
+        // click-through jump target is restored. The unified concealment rule is used so a
+        // thumbnail-less video is concealed exactly like a thumbnail-bearing one.
+        if self.sfw_msg_concealed(m) {
+            ui.painter()
+                .rect_filled(rect, 6.0, ui.visuals().extreme_bg_color);
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "Spoiler",
+                egui::FontId::proportional(11.0),
+                ui.visuals().text_color(),
+            );
+            if resp.clicked() {
+                self.sfw_revealed_media.insert(key);
+            }
+            resp.on_hover_text(friendly_content(m));
+            return None;
+        }
         let rref = m.media.as_ref().and_then(|media| media.auto_raster());
         let mut painted = false;
         if let Some(rref) = rref {
@@ -12851,6 +12915,11 @@ impl TelegramSession {
                     .get(&src)
                     .map(|c| c.title.as_str())
                     .unwrap_or("selected chat");
+                let title = if self.privacy().sfw_mode {
+                    super::sfw::sfw_title(title)
+                } else {
+                    title.to_owned()
+                };
                 ui.weak(format!("From {title}"));
             }
             ui.add_space(6.0);
@@ -12867,7 +12936,12 @@ impl TelegramSession {
                         .show(ui, |ui| {
                             for c in &candidates {
                                 let selected = dest == Some(c.id);
-                                if ui.selectable_label(selected, &c.title).clicked() {
+                                let display = if self.privacy().sfw_mode {
+                                    super::sfw::sfw_title(&c.title)
+                                } else {
+                                    c.title.clone()
+                                };
+                                if ui.selectable_label(selected, &display).clicked() {
                                     dest = Some(c.id);
                                 }
                             }
@@ -13627,6 +13701,14 @@ impl TelegramSession {
                         .get(chat_id)
                         .map(|c| c.title.clone())
                         .unwrap_or_else(|| "Chat".to_string());
+                    // SFW search result group headers are redacted to initials too; the
+                    // result text below still matches the real title, and searching still
+                    // uses the stored model (never transformed).
+                    let title = if self.privacy().sfw_mode {
+                        super::sfw::sfw_title(&title)
+                    } else {
+                        title
+                    };
                     ui.label(egui::RichText::new(title).strong());
                     for m in msgs {
                         if let Some(m) = crate::telegram::parse::message_from(m) {
@@ -13714,6 +13796,11 @@ impl TelegramSession {
         } else {
             8.0
         };
+        let title_display = if self.privacy().sfw_mode {
+            super::sfw::sfw_title(&chat.title)
+        } else {
+            chat.title.clone()
+        };
         let title_rect = egui::Rect::from_min_max(
             egui::pos2(text_left, rect.top() + pad),
             egui::pos2(rect.right() - pin_indent, rect.center().y - 1.0),
@@ -13725,7 +13812,7 @@ impl TelegramSession {
             |ui| {
                 ui.add(
                     egui::Label::new(
-                        egui::RichText::new(&chat.title)
+                        egui::RichText::new(&title_display)
                             .color(palette.text)
                             .size(title_size),
                     )
@@ -13803,11 +13890,13 @@ impl TelegramSession {
         // viewport; never eagerly pull the whole list. Track row targets that are
         // genuinely visible so the bounded avatar cache protects them from eviction.
         if rect.intersects(ui.clip_rect()) {
-            self.ensure_avatar(
-                AvatarTarget::Chat(chat.id),
-                chat.avatar.as_ref().map(|a| a.file_id),
-                raster::AUTO_PRIORITY,
-            );
+            if !self.privacy().sfw_mode {
+                self.ensure_avatar(
+                    AvatarTarget::Chat(chat.id),
+                    chat.avatar.as_ref().map(|a| a.file_id),
+                    raster::AUTO_PRIORITY,
+                );
+            }
             self.visible_sidebar_avatars
                 .insert(AvatarTarget::Chat(chat.id));
         }
@@ -14805,9 +14894,14 @@ impl TelegramSession {
             } else {
                 "private chat"
             };
+            let display_title = if self.privacy().sfw_mode {
+                super::sfw::sfw_title(title)
+            } else {
+                title.to_owned()
+            };
             ui.vertical(|ui| {
                 ui.label(
-                    egui::RichText::new(title)
+                    egui::RichText::new(display_title)
                         .size(17.0)
                         .strong()
                         .color(palette.text),
@@ -14893,12 +14987,14 @@ impl TelegramSession {
         self.contact_profile_ui(ui.ctx(), chat_id, title);
         self.scheduled_queue_ui(ui.ctx());
         // Auto-fetch this chat's small photo for the header (scoped to Ready/account).
-        if let Some(file_id) = self
-            .state
-            .chats
-            .get(&chat_id)
-            .and_then(|c| c.avatar.as_ref())
-            .map(|a| a.file_id)
+        // SFW mode shows initials only, so skip the download.
+        if !self.privacy().sfw_mode
+            && let Some(file_id) = self
+                .state
+                .chats
+                .get(&chat_id)
+                .and_then(|c| c.avatar.as_ref())
+                .map(|a| a.file_id)
         {
             self.ensure_avatar(
                 AvatarTarget::Chat(chat_id),
@@ -15177,6 +15273,11 @@ impl TelegramSession {
     }
     fn contact_profile_ui(&mut self, ctx: &egui::Context, chat: i64, title: &str) {
         let user = self.profile_user(chat);
+        let display_title = if self.privacy().sfw_mode {
+            super::sfw::sfw_title(title)
+        } else {
+            title.to_owned()
+        };
         let Some(profile) = &mut self.contact_profile else {
             return;
         };
@@ -15192,7 +15293,7 @@ impl TelegramSession {
             .open(&mut open)
             .default_width(280.0)
             .show(ctx, |ui| {
-                ui.heading(title);
+                ui.heading(display_title);
                 for name in &profile.usernames {
                     ui.label(format!("@{name}"));
                 }
@@ -15906,6 +16007,110 @@ impl TelegramSession {
             visible,
         }
     }
+    // ---------------------------------------------------------------- SFW mode
+    /// Whether the SFW spoiler-tile path conceals this `(chat, message)` key right now.
+    ///
+    /// `true` only when safe-for-work mode is on and the item has not been revealed
+    /// this session. Independent from server spoiler state: a real server spoiler is
+    /// handled by the message-level gate (`TimelineMedia` is simply absent for those
+    /// messages), so an SFW reveal never un-conceals a genuine spoiler.
+    fn sfw_key_concealed(&self, key: (i64, i64)) -> bool {
+        super::sfw::conceal_media(
+            self.privacy().sfw_mode,
+            self.sfw_revealed_media.contains(&key),
+        )
+    }
+    /// Whether a typed `TimelineMedia` item is concealed by SFW mode.
+    ///
+    /// Only photo, video/animation and link-preview visuals are concealed. Stickers
+    /// are out of scope and never concealed, and a `Link` is concealed only when it
+    /// actually has a visual (thumbnail/autoplay source), so a text-only attribution
+    /// card is never hidden behind a useless tile.
+    fn sfw_media_concealed(&self, media: &TimelineMedia, key: (i64, i64)) -> bool {
+        if !self.sfw_key_concealed(key) {
+            return false;
+        }
+        if !matches!(
+            media,
+            TimelineMedia::Photo { .. }
+                | TimelineMedia::Video { .. }
+                | TimelineMedia::Animation { .. }
+                | TimelineMedia::Link { .. }
+        ) {
+            return false;
+        }
+        media.auto_raster().is_some() || media.autoplay_source().is_some()
+    }
+    /// Whether this message's *visible media* is currently concealed by SFW mode.
+    ///
+    /// The single rule used everywhere (the schedule gate, the reveal click handler and the
+    /// AV-affordance tile decision): a message is SFW-concealed iff its `(chat, message)`
+    /// key is concealed AND either its AV kind is a video/video-note **or** its
+    /// [`TimelineMedia`] is a photo/animation/link that actually has a visual. Stickers and
+    /// custom emoji are never concealed, and a text-only link-attribution card is never
+    /// hidden behind a useless tile. Audio/voice are not SFW targets.
+    ///
+    /// This is a *display* decision only: it never mutates the stored model.
+    fn sfw_msg_concealed(&self, m: &Message) -> bool {
+        let key = (m.chat_id, m.id);
+        if !self.sfw_key_concealed(key) {
+            return false;
+        }
+        if matches!(
+            Self::av_media_kind(m),
+            Some(super::av_player::MediaKind::Video | super::av_player::MediaKind::VideoNote)
+        ) {
+            return true;
+        }
+        m.media
+            .as_ref()
+            .is_some_and(|media| self.sfw_media_concealed(media, key))
+    }
+    /// The tile size to cover a concealed media row, derived from the media's own
+    /// dimensions (never upscaled past the source resolution) and capped to the
+    /// bubble width / 300px height, mirroring the autoplay/raster layout.
+    fn sfw_tile_size(&self, media: &TimelineMedia, avail_w: f32) -> egui::Vec2 {
+        let (iw, ih) = match media {
+            TimelineMedia::Photo { thumb: Some(t) } => (t.width as f32, t.height as f32),
+            TimelineMedia::Video { cover: Some(c), .. } => (c.width as f32, c.height as f32),
+            TimelineMedia::Animation { cover: Some(c), .. } => (c.width as f32, c.height as f32),
+            TimelineMedia::Link { thumb: Some(t), .. } => (t.width as f32, t.height as f32),
+            _ => (200.0, 150.0),
+        };
+        let iw = iw.max(1.0);
+        let ih = ih.max(1.0);
+        let max_w = self.appearance.bubble_max_width(avail_w).max(120.0);
+        let scale = (max_w / iw).min(300.0 / ih).min(1.0);
+        egui::vec2((iw * scale).max(120.0), (ih * scale).max(120.0))
+    }
+    /// Paint a click-to-reveal SFW spoiler tile for `key` and register the reveal.
+    ///
+    /// Returns the drawn rect so the bubble can route the circle, and sets the
+    /// media-control-click flag so the reveal click never also opens the full viewer.
+    fn sfw_render_tile(
+        &mut self,
+        ui: &mut egui::Ui,
+        key: (i64, i64),
+        size: egui::Vec2,
+    ) -> Option<egui::Rect> {
+        let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+        ui.painter()
+            .rect_filled(rect, 6.0, ui.visuals().extreme_bg_color);
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "Spoiler",
+            egui::FontId::proportional(14.0),
+            ui.visuals().text_color(),
+        );
+        if resp.clicked() {
+            self.sfw_revealed_media.insert(key);
+            // Consume the click: the reveal must not also open the image/AV viewer.
+            self.media_control_clicked = true;
+        }
+        resp.on_hover_text("Click to reveal");
+        Some(rect)
+    }
     /// Schedule the automatic previews/scans for a **visible** message row: the
     /// inline raster (photo/cover/original static WebP) at low priority, and the group
     /// sender avatar.
@@ -15921,6 +16126,14 @@ impl TelegramSession {
         // Secret chats fail closed: ephemeral content is not autoplayed or rasterized,
         // so nothing is fetched that will never be shown.
         if !self.secret_media_allowed(m.chat_id) {
+            return;
+        }
+        // SFW-concealed media must never be auto-downloaded or autoplayed while it is
+        // hidden behind a spoiler tile; avatars are also skipped (SFW shows initials
+        // only). Once revealed, the key leaves the concealed set and this schedule path
+        // runs normally. The unified concealment rule drives this so a video/video-note
+        // with no inline visual is gated too, not just photo/anim/link with a raster.
+        if self.sfw_msg_concealed(m) {
             return;
         }
         let source = m.media.as_ref().and_then(|media| media.autoplay_source());
@@ -15945,7 +16158,9 @@ impl TelegramSession {
                 self.ensure_timeline_raster(m.chat_id, m.id, rref.file_id);
             }
         }
-        if let Some(target) = self.sender_target(m)
+        // SFW avatars show initials only, so never fetch the photo in that mode.
+        if !self.privacy().sfw_mode
+            && let Some(target) = self.sender_target(m)
             && let Some(file_id) = self.sender_avatar_file(target)
         {
             self.ensure_avatar(target, Some(file_id), raster::AUTO_PRIORITY);
@@ -16105,6 +16320,9 @@ impl TelegramSession {
         // autoplay-control rect from a previous bubble that rendered no media.
         self.media_control_clicked = false;
         self.autoplay_control_rect = None;
+        // A stale SFW tile rect from a previous bubble must never satisfy a click in this
+        // one. It is re-set below only when this bubble actually draws a concealed tile.
+        self.sfw_tile_rect = None;
         #[cfg(test)]
         self.reaction_chip_rects.clear();
         let inner = frame.show(ui, |ui| {
@@ -16263,27 +16481,39 @@ impl TelegramSession {
         {
             self.media_interact_id = Some(resp.id);
         }
-        if resp.clicked()
-            && !self.media_control_clicked
-            && resp
-                .interact_pointer_pos()
+        let sfw_concealed = self.sfw_msg_concealed(m);
+        if resp.clicked() && !self.media_control_clicked {
+            let click_pos = resp.interact_pointer_pos();
+            // SFW reveal fires only when the click lands inside the spoiler tile that was
+            // actually drawn for this message. A click on a caption, a link, a reaction or
+            // any other non-media part of the bubble must never reveal the media (and must
+            // not open the viewer either - the item stays concealed).
+            if sfw_concealed
+                && click_pos
+                    .is_some_and(|pos| self.sfw_tile_rect.is_some_and(|rect| rect.contains(pos)))
+            {
+                self.sfw_revealed_media.insert((m.chat_id, m.id));
+                self.media_control_clicked = true;
+                ui.ctx().request_repaint();
+            } else if click_pos
                 .is_some_and(|pos| raster_rect.is_some_and(|rect| rect.contains(pos)))
-        {
-            // A playable video/animation opens the full AV viewer once its file is on disk;
-            // otherwise it starts a download and auto-opens when that exact file is complete.
-            // Static/photo media keeps the image viewer.
-            if matches!(
-                Self::av_media_kind(m),
-                Some(super::av_player::MediaKind::Video)
-            ) {
-                self.play_av(m);
-            } else {
-                self.viewer = Some(ImageViewer {
-                    chat_id: m.chat_id,
-                    message_id: m.id,
-                });
+            {
+                // A playable video/animation opens the full AV viewer once its file is on disk;
+                // otherwise it starts a download and auto-opens when that exact file is complete.
+                // Static/photo media keeps the image viewer.
+                if matches!(
+                    Self::av_media_kind(m),
+                    Some(super::av_player::MediaKind::Video)
+                ) {
+                    self.play_av(m);
+                } else {
+                    self.viewer = Some(ImageViewer {
+                        chat_id: m.chat_id,
+                        message_id: m.id,
+                    });
+                }
+                ui.ctx().request_repaint();
             }
-            ui.ctx().request_repaint();
         }
         resp.context_menu(|ui| {
             // Secret chats fail closed: ephemeral content is not forwardable or
@@ -17065,6 +17295,16 @@ impl TelegramSession {
         m: &Message,
         media: &TimelineMedia,
     ) -> Option<egui::Rect> {
+        // SFW mode covers every photo/GIF/animation/video (and link-preview image)
+        // with a click-to-reveal spoiler tile until the user reveals it. This must run
+        // before autoplay, so a concealed animation/video never starts playing.
+        let key = (m.chat_id, m.id);
+        if self.sfw_media_concealed(media, key) {
+            let size = self.sfw_tile_size(media, ui.available_width());
+            let rect = self.sfw_render_tile(ui, key, size);
+            self.sfw_tile_rect = rect;
+            return rect;
+        }
         // Inline animation/video autoplay takes precedence over the static cover.
         if let Some(rect) = self.draw_autoplay(ui, m, media) {
             // Record the autoplay row's rect so the overlay controls (loop toggle /
@@ -17345,7 +17585,12 @@ impl TelegramSession {
         None
     }
     /// The label/initials and fallback color for an avatar target.
+    ///
+    /// In SFW mode the letters come from [`super::sfw::sfw_avatar_letters`] over the real
+    /// name/title (never from an SFW title), while the deterministic fallback color is
+    /// unchanged.
     fn avatar_identity(&self, target: AvatarTarget) -> (String, egui::Color32) {
+        let sfw = self.privacy().sfw_mode;
         match target {
             AvatarTarget::User(uid) => {
                 let name = self
@@ -17354,7 +17599,12 @@ impl TelegramSession {
                     .get(&uid)
                     .map(|u| u.name.clone())
                     .unwrap_or_else(|| "User".to_string());
-                (initials(&name), avatar_color(&name))
+                let letters = if sfw {
+                    super::sfw::sfw_avatar_letters(&name)
+                } else {
+                    initials(&name)
+                };
+                (letters, avatar_color(&name))
             }
             AvatarTarget::Chat(cid) => {
                 // Resolved only from already-known chats; never a user lookup.
@@ -17364,7 +17614,12 @@ impl TelegramSession {
                     .get(&cid)
                     .map(|c| c.title.clone())
                     .unwrap_or_else(|| "Chat".to_string());
-                (initials(&title), avatar_color(&title))
+                let letters = if sfw {
+                    super::sfw::sfw_avatar_letters(&title)
+                } else {
+                    initials(&title)
+                };
+                (letters, avatar_color(&title))
             }
         }
     }
@@ -17377,28 +17632,43 @@ impl TelegramSession {
         center: egui::Pos2,
         radius: f32,
     ) {
-        // Lazily upload the avatar texture.
-        if let Some(RasterStatus::Ready {
-            width,
-            height,
-            rgba,
-            texture,
-        }) = self.avatar_status.get_mut(&target)
-            && texture.is_none()
-            && !rgba.is_empty()
-        {
-            let size = [*width as usize, *height as usize];
-            let image = egui::ColorImage::from_rgba_unmultiplied(size, rgba);
-            *rgba = Vec::new();
-            *texture = Some(
-                ui.ctx()
-                    .load_texture("avatar", image, egui::TextureOptions::LINEAR),
-            );
+        let sfw = self.privacy().sfw_mode;
+        // In SFW mode avatars never show a photo, so skip the texture upload entirely.
+        if !sfw {
+            // Lazily upload the avatar texture.
+            if let Some(RasterStatus::Ready {
+                width,
+                height,
+                rgba,
+                texture,
+            }) = self.avatar_status.get_mut(&target)
+                && texture.is_none()
+                && !rgba.is_empty()
+            {
+                let size = [*width as usize, *height as usize];
+                let image = egui::ColorImage::from_rgba_unmultiplied(size, rgba);
+                *rgba = Vec::new();
+                *texture = Some(ui.ctx().load_texture(
+                    "avatar",
+                    image,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
         }
         let (label, color) = self.avatar_identity(target);
         let painter = ui.painter();
         // Fallback circle is always drawn beneath, so the avatar shows even with no image.
         painter.circle_filled(center, radius, color);
+        if sfw {
+            painter.text(
+                center,
+                egui::Align2::CENTER_CENTER,
+                label,
+                egui::FontId::proportional(radius * 0.7),
+                egui::Color32::WHITE,
+            );
+            return;
+        }
         match self.avatar_status.get(&target).cloned() {
             Some(RasterStatus::Ready {
                 texture: Some(tex), ..
@@ -20484,6 +20754,299 @@ mod tests {
             dls.iter()
                 .all(|d| !matches!(d["file_id"].as_i64(), Some(98) | Some(99))),
             "a protected photo must not request any thumbnail"
+        );
+    }
+    /// Headless-egui smoke test of SFW mode: enabling `sfw_mode` then rendering the chat list
+    /// and the opened chat view (which contains a photo message) must not panic, and a
+    /// concealed photo must stay concealed (never auto-revealed or auto-downloaded) while
+    /// hidden behind its spoiler tile.
+    #[test]
+    fn sfw_mode_smoke_renders_chat_and_media_without_panic() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        establish_identity(&mut session, &handle);
+        seed_supergroup(&mut session, -8, 8, true);
+        // Seed a reveal-safe photo so the SFW media-concealment path is actually exercised.
+        let mut update = serde_json::json!({"@type": "updateNewMessage"});
+        update["message"] = serde_json::json!({
+            "@type": "message",
+            "id": 123,
+            "chat_id": -8,
+            "date": 1_752_000_000,
+            "is_outgoing": false,
+            "self_destruct_in": 0.0,
+            "auto_delete_in": 0.0,
+            "ephemeral_message_id": 0,
+            "can_be_saved": true,
+            "has_protected_content": false,
+            "content": {
+                "@type": "messagePhoto",
+                "has_spoiler": false,
+                "is_secret": false,
+                "photo": {"@type": "photo", "sizes": [
+                    {"@type": "photoSize", "type": "t", "width": 32, "height": 32,
+                     "photo": {"@type": "file", "id": 98}},
+                    {"@type": "photoSize", "type": "m", "width": 256, "height": 256,
+                     "photo": {"@type": "file", "id": 99}},
+                ]},
+            },
+        });
+        session.apply(crate::telegram::parse::parse_update(&update.to_string()).unwrap());
+        session.open_chat(-8);
+        // Turn SFW mode on through the same path the host uses (Arc<PrivacyPrefs>).
+        let prefs = crate::telegram::privacy_prefs::PrivacyPrefs {
+            sfw_mode: true,
+            ..Default::default()
+        };
+        session.set_privacy(std::sync::Arc::new(prefs));
+        assert!(session.privacy().sfw_mode);
+        let key = (-8i64, 123i64);
+        assert!(
+            session.sfw_key_concealed(key),
+            "the photo must be concealed before it is revealed"
+        );
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    session.chat_list_ui(ui);
+                });
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    session.chat_view_ui(ui);
+                });
+            },
+        );
+        // Nothing was clicked: the photo remains concealed, was not auto-revealed by the
+        // render, and was never auto-downloaded while hidden.
+        assert!(session.sfw_key_concealed(key));
+        assert!(
+            !session.sfw_revealed_media.contains(&key),
+            "a concealed SFW photo must not be revealed by a plain render"
+        );
+        let dls = handle.sent_bodies_of_type("downloadFile");
+        assert!(
+            dls.iter()
+                .all(|d| !matches!(d["file_id"].as_i64(), Some(98) | Some(99))),
+            "a concealed SFW photo must not be auto-downloaded"
+        );
+    }
+    /// A click on an SFW-concealed bubble tile reveals that message's media in place (the
+    /// key leaves the concealed set) and never opens the image/AV viewer on the same click.
+    /// A click on the bubble's caption text (outside the tile) must NOT reveal the media.
+    /// The bubble's media interact is registered *after* the tile, so egui routes the click
+    /// to the interact; reveal must therefore be handled at the bubble level, never on the
+    /// tile's own response, and must be gated by the drawn tile rect so a caption/ link/
+    /// reaction click leaves the item concealed.
+    #[test]
+    fn sfw_bubble_tile_reveals_on_click_without_opening_viewer() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        establish_identity(&mut session, &handle);
+        seed_supergroup(&mut session, -8, 8, true);
+        let photo = serde_json::json!({
+            "@type": "message",
+            "id": 123,
+            "chat_id": -8,
+            "date": 1_752_000_000,
+            "is_outgoing": false,
+            "self_destruct_in": 0.0,
+            "auto_delete_in": 0.0,
+            "ephemeral_message_id": 0,
+            "can_be_saved": true,
+            "has_protected_content": false,
+            "content": {
+                "@type": "messagePhoto",
+                "has_spoiler": false,
+                "is_secret": false,
+                "caption": {"@type": "formattedText", "text": "A caption"},
+                "photo": {"@type": "photo", "sizes": [
+                    {"@type": "photoSize", "type": "t", "width": 32, "height": 32,
+                     "photo": {"@type": "file", "id": 98}},
+                    {"@type": "photoSize", "type": "m", "width": 256, "height": 256,
+                     "photo": {"@type": "file", "id": 99}},
+                ]},
+            },
+        });
+        let m = crate::telegram::parse::message_from(&photo).expect("photo must parse");
+        assert_eq!(
+            m.text, "A caption",
+            "the caption must be exposed as the message text"
+        );
+        assert_eq!(m.content_kind, crate::telegram::model::ContentKind::Text);
+        let prefs = crate::telegram::privacy_prefs::PrivacyPrefs {
+            sfw_mode: true,
+            ..Default::default()
+        };
+        session.set_privacy(std::sync::Arc::new(prefs));
+        let key = (m.chat_id, m.id);
+        assert!(
+            session.sfw_msg_concealed(&m),
+            "the photo must be concealed before it is revealed"
+        );
+        let ctx = egui::Context::default();
+        let render_bubble = |session: &mut TelegramSession, events: Vec<egui::Event>| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        session.message_bubble(ui, &m, &mut None, &mut None, false, false);
+                    });
+                },
+            );
+        };
+        let press_and_release = |session: &mut TelegramSession, pos: egui::Pos2| {
+            render_bubble(session, vec![egui::Event::PointerMoved(pos)]);
+            render_bubble(
+                session,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            render_bubble(
+                session,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        };
+        // Lay out the bubble and capture the concealed-tile rect that the reveal must use.
+        render_bubble(&mut session, vec![]);
+        let tile = session
+            .sfw_tile_rect
+            .expect("a concealed photo must draw exactly one spoiler tile");
+        assert!(session.sfw_key_concealed(key));
+        // A click on the caption area (inside the bubble, above the tile) must NOT reveal.
+        let caption_pos = egui::pos2(tile.center().x, (tile.top() - 20.0).max(2.0));
+        press_and_release(&mut session, caption_pos);
+        assert!(
+            !session.sfw_revealed_media.contains(&key),
+            "clicking the caption text outside the tile must not reveal the media"
+        );
+        assert!(
+            session.viewer.is_none(),
+            "a caption click must not open the image viewer"
+        );
+        // A click on the tile itself reveals the media in place.
+        let pos = tile.center();
+        press_and_release(&mut session, pos);
+        assert!(
+            session.sfw_revealed_media.contains(&key),
+            "clicking the concealed tile must reveal its media"
+        );
+        assert!(
+            !session.sfw_key_concealed(key),
+            "the revealed media must no longer be concealed"
+        );
+        assert!(
+            session.viewer.is_none(),
+            "a reveal click must not also open the image viewer"
+        );
+    }
+    /// A concealed `messageVideo` must yield exactly one SFW concealment path (one spoiler
+    /// tile, never a second from the AV affordance), be concealed per the unified rule, and
+    /// must not download either its video file or its cover thumbnail after a render+sched.
+    #[test]
+    fn sfw_video_concealment_single_tile_and_no_download() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        establish_identity(&mut session, &handle);
+        seed_supergroup(&mut session, -8, 8, true);
+        // A video with a cover thumbnail but no autoplay source (no mime/size), so only the
+        // cover file id 89 is a raster candidate and the video file id 88 is never fetched.
+        let video = serde_json::json!({
+            "@type": "message",
+            "id": 200,
+            "chat_id": -8,
+            "date": 1_752_000_000,
+            "is_outgoing": false,
+            "self_destruct_in": 0.0,
+            "auto_delete_in": 0.0,
+            "ephemeral_message_id": 0,
+            "can_be_saved": true,
+            "has_protected_content": false,
+            "content": {
+                "@type": "messageVideo",
+                "video": {
+                    "@type": "video",
+                    "id": 88,
+                    "duration": 5,
+                    "width": 320,
+                    "height": 240,
+                    "thumbnail": {
+                        "@type": "photoSize",
+                        "type": "m",
+                        "width": 256,
+                        "height": 192,
+                        "photo": {"@type": "file", "id": 89},
+                    },
+                },
+            },
+        });
+        let m = crate::telegram::parse::message_from(&video).expect("video must parse");
+        let prefs = crate::telegram::privacy_prefs::PrivacyPrefs {
+            sfw_mode: true,
+            ..Default::default()
+        };
+        session.set_privacy(std::sync::Arc::new(prefs));
+        let key = (m.chat_id, m.id);
+        assert!(
+            session.sfw_msg_concealed(&m),
+            "a covered video must be concealed by the unified SFW rule"
+        );
+        // Render one frame of the bubble - the concealment path must draw a tile.
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    session.message_bubble(ui, &m, &mut None, &mut None, false, false);
+                });
+            },
+        );
+        assert!(
+            session.sfw_tile_rect.is_some(),
+            "exactly one SFW tile must be drawn for a concealed video"
+        );
+        assert!(session.sfw_key_concealed(key));
+        // The schedule gate must not issue any download for the video or its cover.
+        session.schedule_previews_for_message(&m);
+        let dls = handle.sent_bodies_of_type("downloadFile");
+        assert!(
+            dls.iter()
+                .all(|d| !matches!(d["file_id"].as_i64(), Some(88) | Some(89))),
+            "a concealed SFW video must not download its video or cover file ids"
         );
     }
     /// Arming a folder delete must not send anything; only a confirm dispatches `deleteChatFolder`.

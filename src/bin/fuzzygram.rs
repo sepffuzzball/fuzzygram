@@ -3390,8 +3390,7 @@ impl TelegramApp {
         let label = self.account_label(active);
         if self.settings_nav.entry_visible("privacy_sfw") {
             ui.label(egui::RichText::new("Safe-for-work mode").strong());
-            ui.weak("Hides mature media in the timeline.");
-            ui.weak("Not active yet.");
+            ui.weak("Hides profile pictures and group photos, shortens chat names to initials, and covers photos, GIFs and videos.");
             let mut value = self.privacy.sfw_mode;
             if ui
                 .checkbox(&mut value, "Enable safe-for-work mode")

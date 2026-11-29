@@ -179,6 +179,9 @@ pub mod session;
 pub mod settings_presets;
 /// Searchable settings catalog and sidebar navigation (name, section, match counts).
 pub mod settings_search;
+/// Pure safe-for-work display helpers: SFW chat titles, avatar initials and the
+/// spoiler-tile conceal decision. Side-effect free; the session applies them.
+pub mod sfw;
 /// Bounded, correlated **shared-media** browser for one chat/topic (`searchChatMessages` +
 /// `getChatMessageCounts`): per-tab state preserved across tab switches, `from_message_id`
 /// paging, per-tab cap, timeout, raw result `Value`s. Self-contained; not wired into the session
