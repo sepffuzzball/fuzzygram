@@ -126,12 +126,36 @@ const KW_TRAY_START_MINIMIZED: &[&str] = &["tray", "start minimized", "launch", 
 const KW_STARTUP_OPEN: &[&str] = &["startup", "open on start", "folder", "launch"];
 const KW_STARTUP_REMEMBER: &[&str] = &["startup", "remember", "last chat", "restore"];
 const KW_HIDDEN_CHATS: &[&str] = &["hidden chats", "hidden", "archived"];
+const KW_PRIVACY_SFW: &[&str] = &[
+    "safe for work",
+    "sfw",
+    "mature",
+    "content filter",
+    "privacy",
+];
+const KW_PRIVACY_STREAMER: &[&str] = &["streamer", "streaming", "capture", "obs", "privacy"];
+const KW_PRIVACY_DESKTOP_NOTIFICATIONS: &[&str] = &[
+    "desktop notifications",
+    "notify",
+    "popup",
+    "notifications",
+    "privacy",
+];
+const KW_PRIVACY_NOTIFICATION_REDACTION: &[&str] = &[
+    "redaction",
+    "hide text",
+    "hide sender",
+    "notifications",
+    "privacy",
+];
+const KW_PRIVACY_LINK_CLEANUP: &[&str] =
+    &["link", "tracking", "utm", "params", "cleanup", "privacy"];
 
 /// The static catalog of every known setting, in canonical section order.
 ///
 /// The host renders each row by `id`; nothing here depends on how the row is
 /// actually implemented.
-pub static ENTRIES: [SettingEntry; 34] = [
+pub static ENTRIES: [SettingEntry; 39] = [
     // ------------------------------------------------------------- Appearance
     SettingEntry {
         id: "theme",
@@ -249,6 +273,36 @@ pub static ENTRIES: [SettingEntry; 34] = [
         section: SettingsSection::PrivacyAndSecurity,
         title: "Log out",
         keywords: KW_LOG_OUT,
+    },
+    SettingEntry {
+        id: "privacy_sfw",
+        section: SettingsSection::PrivacyAndSecurity,
+        title: "Safe-for-work mode",
+        keywords: KW_PRIVACY_SFW,
+    },
+    SettingEntry {
+        id: "privacy_streamer",
+        section: SettingsSection::PrivacyAndSecurity,
+        title: "Streamer mode",
+        keywords: KW_PRIVACY_STREAMER,
+    },
+    SettingEntry {
+        id: "privacy_desktop_notifications",
+        section: SettingsSection::PrivacyAndSecurity,
+        title: "Desktop notifications",
+        keywords: KW_PRIVACY_DESKTOP_NOTIFICATIONS,
+    },
+    SettingEntry {
+        id: "privacy_notification_redaction",
+        section: SettingsSection::PrivacyAndSecurity,
+        title: "Notification redaction",
+        keywords: KW_PRIVACY_NOTIFICATION_REDACTION,
+    },
+    SettingEntry {
+        id: "privacy_link_cleanup",
+        section: SettingsSection::PrivacyAndSecurity,
+        title: "Link cleanup",
+        keywords: KW_PRIVACY_LINK_CLEANUP,
     },
     // ------------------------------------------------------- Proxy & network
     SettingEntry {

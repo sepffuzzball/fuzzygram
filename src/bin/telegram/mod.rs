@@ -152,6 +152,9 @@ pub mod poll_compose;
 /// Typed, bounded parsers and request builders for TDLib polls (self-contained).
 pub mod polls;
 pub mod preview;
+/// Persisted privacy preferences (SFW/streamer mode, notification redaction, link
+/// cleanup, local aliases, per-chat/per-topic filters and keyword alerts).
+pub mod privacy_prefs;
 /// Proxy settings: SOCKS5/HTTP/MTProto add/edit/enable/disable/remove/ping and tg://proxy import.
 pub mod proxy;
 pub mod raster;

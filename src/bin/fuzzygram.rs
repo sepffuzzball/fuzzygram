@@ -28,6 +28,7 @@ use telegram::client::TdConfig;
 use telegram::local_chats::{LocalChats, LocalChatsStore};
 use telegram::model::AuthState;
 use telegram::notifications::{AudioSoundPlayer, NotificationPolicy, Notifier, SoundPlayer};
+use telegram::privacy_prefs::{NotificationRedaction, PrivacyPrefs};
 use telegram::session::TelegramSession;
 use telegram::settings_presets::{self, PresetsUi, SettingsSnapshot};
 use telegram::settings_search::{SettingsNav, SettingsSection};
@@ -1541,6 +1542,10 @@ struct TelegramApp {
     appearance: Arc<AppearancePrefs>,
     /// The Appearance settings section's transient UI state.
     appearance_ui: AppearanceUiState,
+    /// Privacy preferences (SFW/streamer mode, notification redaction, link cleanup,
+    /// aliases, filters, keyword alerts). Kept in an `Arc` so the active session can
+    /// be handed a cheap clone every frame.
+    privacy: Arc<PrivacyPrefs>,
     /// Tray preferences (show/minimize/close/start-minimized).
     tray_prefs: TrayPrefs,
     /// The running system tray, when it started successfully.
@@ -1578,6 +1583,7 @@ impl TelegramApp {
     const THEME_KEY: &str = "telegram_theme";
     const SCALE_KEY: &str = "telegram_ui_scale";
     const APPEARANCE_KEY: &str = "telegram_appearance";
+    const PRIVACY_KEY: &str = "telegram_privacy";
     const TRAY_KEY: &str = "telegram_tray";
     const STARTUP_KEY: &str = "telegram_startup";
     const LAST_OPENED_KEY: &str = "telegram_last_opened";
@@ -1671,6 +1677,7 @@ impl TelegramApp {
                 sound_player: None,
                 appearance: Arc::new(AppearancePrefs::default()),
                 appearance_ui: AppearanceUiState::default(),
+                privacy: Arc::new(PrivacyPrefs::default()),
                 tray_prefs: TrayPrefs::default(),
                 tray: None,
                 window_visible: true,
@@ -1763,6 +1770,7 @@ impl TelegramApp {
             sound_player: None,
             appearance: Arc::new(AppearancePrefs::default()),
             appearance_ui: AppearanceUiState::default(),
+            privacy: Arc::new(PrivacyPrefs::default()),
             tray_prefs: TrayPrefs::default(),
             tray: None,
             window_visible: true,
@@ -2234,6 +2242,13 @@ impl TelegramApp {
             }
             self.appearance = Arc::new(prefs);
         }
+        if let Some(json) = storage.and_then(|s| s.get_string(Self::PRIVACY_KEY)) {
+            let (prefs, err) = PrivacyPrefs::from_json(&json);
+            if let Some(err) = err {
+                self.prefs_notice = Some(err);
+            }
+            self.privacy = Arc::new(prefs);
+        }
         // Never echo a stored wallpaper path into the text field (host paths must not
         // appear in the UI); the "Choose image…" field always starts empty. A set
         // custom-image state is indicated by the "Custom image set" label instead.
@@ -2262,6 +2277,7 @@ impl TelegramApp {
         storage.set_string(Self::THEME_KEY, self.theme.id().to_owned());
         storage.set_string(Self::SCALE_KEY, self.scale.to_string());
         storage.set_string(Self::APPEARANCE_KEY, self.appearance.to_json());
+        storage.set_string(Self::PRIVACY_KEY, self.privacy.to_json());
         storage.set_string(Self::TRAY_KEY, self.tray_prefs.to_json());
         storage.set_string(
             Self::STARTUP_KEY,
@@ -2479,6 +2495,7 @@ impl TelegramApp {
             sound_player: None,
             appearance: Arc::new(AppearancePrefs::default()),
             appearance_ui: AppearanceUiState::default(),
+            privacy: Arc::new(PrivacyPrefs::default()),
             tray_prefs: TrayPrefs::default(),
             tray: None,
             window_visible: true,
@@ -3365,11 +3382,84 @@ impl TelegramApp {
         }
     }
 
-    /// Privacy & security: sign-out (armed confirm) and active sessions.
+    /// Privacy & security: privacy toggles, sign-out (armed confirm) and active
+    /// sessions.
     fn privacy_rows_ui(&mut self, ui: &mut egui::Ui, logout_slot: &mut Option<u32>) {
         let active = self.registry.active();
         let op_pending = self.removing.is_some() || self.logout.is_some();
         let label = self.account_label(active);
+        if self.settings_nav.entry_visible("privacy_sfw") {
+            ui.label(egui::RichText::new("Safe-for-work mode").strong());
+            ui.weak("Hides mature media in the timeline.");
+            ui.weak("Not active yet.");
+            let mut value = self.privacy.sfw_mode;
+            if ui
+                .checkbox(&mut value, "Enable safe-for-work mode")
+                .changed()
+            {
+                Arc::make_mut(&mut self.privacy).sfw_mode = value;
+            }
+            ui.add_space(6.0);
+        }
+        if self.settings_nav.entry_visible("privacy_streamer") {
+            ui.label(egui::RichText::new("Streamer mode").strong());
+            ui.weak("Redacts your name and private details on screen.");
+            ui.weak("Not active yet.");
+            let mut value = self.privacy.streamer_mode;
+            if ui.checkbox(&mut value, "Enable streamer mode").changed() {
+                Arc::make_mut(&mut self.privacy).streamer_mode = value;
+            }
+            ui.add_space(6.0);
+        }
+        if self
+            .settings_nav
+            .entry_visible("privacy_desktop_notifications")
+        {
+            ui.label(egui::RichText::new("Desktop notifications").strong());
+            ui.weak("Raises a system notification for new messages.");
+            ui.weak("Not active yet.");
+            let mut value = self.privacy.desktop_notifications;
+            if ui
+                .checkbox(&mut value, "Enable desktop notifications")
+                .changed()
+            {
+                Arc::make_mut(&mut self.privacy).desktop_notifications = value;
+            }
+            ui.add_space(6.0);
+        }
+        if self
+            .settings_nav
+            .entry_visible("privacy_notification_redaction")
+        {
+            ui.label(egui::RichText::new("Notification redaction").strong());
+            ui.weak("What to hide in desktop notifications.");
+            ui.weak("Not active yet.");
+            let mut choice = self.privacy.notification_redaction;
+            egui::ComboBox::from_id_salt("settings-notification-redaction")
+                .selected_text(choice.label())
+                .show_ui(ui, |ui| {
+                    for option in NotificationRedaction::ALL {
+                        ui.selectable_value(&mut choice, option, option.label());
+                    }
+                });
+            if choice != self.privacy.notification_redaction {
+                Arc::make_mut(&mut self.privacy).notification_redaction = choice;
+            }
+            ui.add_space(6.0);
+        }
+        if self.settings_nav.entry_visible("privacy_link_cleanup") {
+            ui.label(egui::RichText::new("Link cleanup").strong());
+            ui.weak("Strips tracking query parameters from message links.");
+            ui.weak("Not active yet.");
+            let mut value = self.privacy.link_cleanup;
+            if ui
+                .checkbox(&mut value, "Clean tracking parameters from links")
+                .changed()
+            {
+                Arc::make_mut(&mut self.privacy).link_cleanup = value;
+            }
+            ui.add_space(6.0);
+        }
         let show_logout = self.settings_nav.entry_visible("log_out");
         let show_sessions = self.settings_nav.entry_visible("active_sessions");
         if let Some(session) = self.sessions.get_mut(&active) {
@@ -3971,6 +4061,7 @@ impl eframe::App for TelegramApp {
                             if let Some(session) = self.sessions.get_mut(&now) {
                                 session.set_palette(palette);
                                 session.set_appearance(self.appearance.clone(), &now.to_string());
+                                session.set_privacy(self.privacy.clone());
                                 session.folder_rail_ui(ui);
                             }
                         });
@@ -3989,6 +4080,7 @@ impl eframe::App for TelegramApp {
             // to the active session for this account slot; pointer-equality skip makes
             // this a cheap no-op when the Arc is unchanged.
             session.set_appearance(self.appearance.clone(), &active.to_string());
+            session.set_privacy(self.privacy.clone());
             if session.state.auth.is_ready() && !narrow {
                 egui::SidePanel::left("tg_chats")
                     .frame(egui::Frame::side_top_panel(&ctx.style()).fill(palette.panel))

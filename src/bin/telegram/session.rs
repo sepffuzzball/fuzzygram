@@ -60,6 +60,7 @@ use crate::telegram::playback_source::{self, InlineSource};
 use crate::telegram::poll_compose::{self, PollCompose, PollComposeAction};
 use crate::telegram::polls;
 use crate::telegram::preview;
+use crate::telegram::privacy_prefs::PrivacyPrefs;
 use crate::telegram::proxy::{self, ProxySettings, ProxyUiState};
 use crate::telegram::raster;
 use crate::telegram::reactions;
@@ -1878,6 +1879,10 @@ pub struct TelegramSession {
     appearance: std::sync::Arc<AppearancePrefs>,
     /// The account slot string used as the appearance-prefs key prefix.
     slot: String,
+    /// The privacy preferences (SFW/streamer mode, notification redaction, link
+    /// cleanup, aliases, filters, keyword alerts). `Arc` shared with the host;
+    /// replaced via `set_privacy` (cheap ptr-eq skip).
+    privacy: std::sync::Arc<PrivacyPrefs>,
     /// The in-flight correlated `loadChats` (`extra`, `list`) for the currently
     /// requested folder list, if any. A matching reply is consumed; a mismatched
     /// (stale) one is ignored.
@@ -2464,6 +2469,7 @@ impl TelegramSession {
             pending_scroll_restore: None,
             appearance: std::sync::Arc::new(AppearancePrefs::default()),
             slot: String::new(),
+            privacy: std::sync::Arc::new(PrivacyPrefs::default()),
             pending_folder_load: None,
             next_folder_load: 0,
             folders_received: false,
@@ -2668,6 +2674,22 @@ impl TelegramSession {
         self.appearance = prefs;
         self.slot = slot.to_string();
         self.wallpaper_cache = WallpaperCache::default();
+    }
+    /// Replace the shared privacy preferences (cheap: pointer-equality skip so it is
+    /// safe to call every frame). The session reads these during rendering to decide
+    /// whether to hide/redact content or apply filters; the host never sends a
+    /// secret through this path.
+    pub fn set_privacy(&mut self, prefs: Arc<PrivacyPrefs>) {
+        if Arc::ptr_eq(&self.privacy, &prefs) {
+            return;
+        }
+        self.privacy = prefs;
+    }
+    /// The current privacy preferences, for the session's render code.
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn privacy(&self) -> &PrivacyPrefs {
+        &self.privacy
     }
     /// The glyph shown for a rail entry: the user override (if any) takes precedence over
     /// the server-supplied/fallback glyph. Never a secret, never a path.
