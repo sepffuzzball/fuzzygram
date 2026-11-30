@@ -155,6 +155,10 @@ pub mod notifications;
 pub mod packs_write;
 pub mod parse;
 mod participation;
+/// Background "choose a profile photo" worker: opens the native rfd file dialog and
+/// center-crops the picked (or dropped) image on a worker thread, delivering the
+/// result to the session over a channel so the UI thread never blocks.
+mod photo_pick;
 pub mod pins;
 pub mod playback;
 pub mod playback_source;

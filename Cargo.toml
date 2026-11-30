@@ -29,6 +29,7 @@ desktop = [
     "dep:ksni",
     "dep:ab_glyph",
     "dep:zbus",
+    "dep:rfd",
 ]
 
 [[bin]]
@@ -118,6 +119,18 @@ zbus = { version = "5", optional = true, default-features = false, features = ["
 # Linux-only, gated by the `desktop` feature.
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = { version = "0.3.8", optional = true, default-features = false, features = ["blocking", "async-io"] }
+
+# Native file dialogs for the own-profile photo picker: rfd's XDG Desktop Portal
+# backend. We disable default features (which would pull the Wayland windowing
+# stack and GTK) and enable only the portal backend, whose blocking call runs on
+# our own worker thread via `FileDialog::pick_file()`. The portal backend drives
+# its own pollster runtime and talks D-Bus directly, so it adds no tokio/async-
+# std/zbus runtime and no new zbus version; the only new crate added to the
+# lockfile is `rfd` itself (plus its tiny `pollster` shim). Optional and Linux-
+# only, gated by the `desktop` feature; user-facing failure text never leaks a
+# path. A desktop environment without a compliant portal fails the dialog cleanly
+# (the photo flow reports it as a failure status).
+rfd = { version = "0.18", optional = true, default-features = false, features = ["xdg-portal"] }
 
 [profile.test]
 # SQLite source is compiled as part of the bundled feature; opt-level=0 keeps

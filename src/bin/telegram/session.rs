@@ -56,6 +56,7 @@ use crate::telegram::model::{
     ReplyTarget, SearchReply, TgEvent, TimelineMedia, UserInfo, UserKind,
 };
 use crate::telegram::packs_write::{self, PacksWriteCoordinator};
+use crate::telegram::photo_pick::{PhotoPick, PhotoPickResult, PhotoStatus};
 use crate::telegram::pins::PinsCoordinator;
 use crate::telegram::playback;
 use crate::telegram::playback_source::{self, InlineSource};
@@ -1932,6 +1933,12 @@ pub struct TelegramSession {
     /// The own-profile editor coordinator, if the profile window is open. `None` while
     /// closed, before auth, or across an auth/account change.
     profile_editor: Option<super::profile_edit::ProfileEditor>,
+    /// A background profile-photo pick/crop worker, if one is running. `None` while no
+    /// pick is in flight. Account-scoped: dropped on auth/account reset or editor close.
+    profile_photo_pick: Option<PhotoPick>,
+    /// The live status of the profile-photo pipeline (for a window placeholder).
+    #[allow(dead_code)] // read by the profile window (step B); kept as session state.
+    profile_photo_status: Option<PhotoStatus>,
     /// The in-progress "Local alias" text for the contact-profile window. Kept as a
     /// session field (not the profile state) so it never resets while the user types;
     /// it is re-seeded only when the profiled contact changes.
@@ -2173,6 +2180,9 @@ pub struct TelegramSession {
     raster_status: HashMap<(i64, i64), RasterStatus>,
     /// avatar target -> avatar status (scoped to the active auth/account).
     avatar_status: HashMap<AvatarTarget, RasterStatus>,
+    /// avatar target -> the `file.id` the cached status was decoded from. Used to
+    /// invalidate a stale Ready texture when the target's avatar file id changes.
+    avatar_file: HashMap<AvatarTarget, i32>,
     /// request_id -> the user/chat that owns an avatar request.
     avatar_bindings: HashMap<raster::RasterRequestId, AvatarBinding>,
     /// display file id -> raster status for a cloud-favorites tile thumbnail. Scoped to
@@ -2645,6 +2655,8 @@ impl TelegramSession {
             poll_compose: None,
             contact_profile: None,
             profile_editor: None,
+            profile_photo_pick: None,
+            profile_photo_status: None,
             contact_alias_edit: String::new(),
             contact_alias_edit_user: None,
             archive: super::archive::ArchiveCoordinator::new(),
@@ -2789,6 +2801,7 @@ impl TelegramSession {
             raster_bindings: HashMap::new(),
             raster_status: HashMap::new(),
             avatar_status: HashMap::new(),
+            avatar_file: HashMap::new(),
             avatar_bindings: HashMap::new(),
             favorite_thumb_status: HashMap::new(),
             favorite_thumb_bindings: HashMap::new(),
@@ -3868,6 +3881,10 @@ impl TelegramSession {
         // Advance the own-profile editor clock: the username availability debounce fires
         // one correlated checkChatUsername once the 500 ms window elapses.
         self.profile_editor_tick();
+        // Drain any completed background profile-photo pick/crop (the dialog or the
+        // crop runs on a worker thread, never on the UI thread). A result is dropped
+        // silently if the editor was closed or the account reset while it ran.
+        self.drain_profile_photo_pick();
         // Stage any completed background media classifications (ffprobe on a worker thread)
         // into the live draft; results are dropped if the auth/account epoch or open chat
         // changed before they landed.
@@ -4174,6 +4191,7 @@ impl TelegramSession {
             self.chat_mute.reset_status();
             self.contact_profile = None;
             self.profile_editor = None;
+            self.clear_profile_photo_flow();
             self.cancel_poll_compose();
             // An account identity change scopes the media controllers to the new account:
             // re-arm them under a fresh epoch and close any open player surface.
@@ -8349,6 +8367,7 @@ impl TelegramSession {
                     self.chat_mute.reset_status();
                     self.contact_profile = None;
                     self.profile_editor = None;
+                    self.clear_profile_photo_flow();
                     self.clear_favorite_thumbs();
                     self.reset_drawer_previews();
                     self.reset_drawer_gestures();
@@ -10677,6 +10696,7 @@ impl TelegramSession {
     fn clear_avatars(&mut self) {
         self.avatar_bindings.clear();
         self.avatar_status.clear();
+        self.avatar_file.clear();
     }
     /// Drop the preview for one chat/message (edit, delete), cancelling any request.
     fn clear_preview_for(&mut self, chat_id: i64, message_id: i64) {
@@ -10891,6 +10911,7 @@ impl TelegramSession {
                         file_id,
                     },
                 );
+                self.avatar_file.insert(target, file_id);
                 self.avatar_status.insert(target, RasterStatus::Loading);
                 self.client.send(cmd.to_json());
             }
@@ -10902,12 +10923,29 @@ impl TelegramSession {
         }
     }
     /// Auto-schedule an avatar, but only when authorized/ready and nothing is cached.
+    ///
+    /// If a status is already cached but it was decoded from a *different* file id
+    /// than the target's current avatar, the cached texture is stale: drop it so
+    /// the next frame re-arms a fresh request for the current file. Otherwise the
+    /// `request_avatar` guard would keep showing the old photo forever.
     fn ensure_avatar(&mut self, target: AvatarTarget, file_id: Option<i32>, priority: i32) {
         let Some(file_id) = file_id else {
             return;
         };
         if !self.state.auth.is_ready() {
             return;
+        }
+        // Reject a cached texture decoded from a stale file id (the target's avatar
+        // changed since); the next frame re-arms a fresh request for the current file,
+        // so the old photo never lingers.
+        let stale = self
+            .avatar_file
+            .get(&target)
+            .copied()
+            .is_some_and(|cached| cached != file_id);
+        if stale {
+            self.avatar_status.remove(&target);
+            self.avatar_file.remove(&target);
         }
         self.request_avatar(target, file_id, priority);
     }
@@ -11018,6 +11056,7 @@ impl TelegramSession {
                         self.store_avatar(binding.target, result.outcome);
                     } else {
                         self.avatar_status.remove(&binding.target);
+                        self.avatar_file.remove(&binding.target);
                     }
                 }
                 continue;
@@ -13120,7 +13159,7 @@ impl TelegramSession {
     // ---------------------------------------------------------------- profile editor
     /// The path where a cropped profile-photo upload is written before it is sent. Lives in
     /// the session's own (per-account) data directory, never a shared temp dir.
-    #[allow(dead_code)] // set up for step B; not yet consumed.
+    #[allow(dead_code)] // consumed by the profile window (step B).
     pub fn profile_photo_upload_path(&self) -> std::path::PathBuf {
         self.session_dir.join("profile_photo_upload.jpg")
     }
@@ -13149,10 +13188,73 @@ impl TelegramSession {
             self.client.send(command);
         }
     }
-    /// Close the own-profile editor (and drop any in-flight state).
-    #[allow(dead_code)] // set up for step B; not yet consumed.
+    /// Close the own-profile editor (and drop any in-flight profile-photo pick).
+    #[allow(dead_code)] // consumed by the profile window (step B).
     pub fn close_profile_editor(&mut self) {
         self.profile_editor = None;
+        self.clear_profile_photo_flow();
+    }
+    /// Drop any in-flight profile-photo pick and its status. The worker thread keeps
+    /// running (the dialog may still be open) but its eventual channel send is ignored.
+    fn clear_profile_photo_flow(&mut self) {
+        self.profile_photo_pick = None;
+        self.profile_photo_status = None;
+    }
+    /// Start choosing a profile photo via the native file dialog. No-op unless the
+    /// profile editor is open and no pick is already running. Runs on a worker
+    /// thread; the result is drained in [`Self::poll`].
+    #[allow(dead_code)] // consumed by the profile window (step B).
+    pub fn choose_profile_photo(&mut self) {
+        if self.profile_editor.is_none() || self.profile_photo_pick.is_some() {
+            return;
+        }
+        let dst = self.profile_photo_upload_path();
+        self.profile_photo_pick = Some(PhotoPick::start(dst));
+        self.profile_photo_status = Some(PhotoStatus::Choosing);
+    }
+    /// Stage a profile-photo crop from a file the user dropped onto the profile window.
+    /// No-op unless the profile editor is open and no pick is already running. Only
+    /// jpg/jpeg/png/webp/gif (case-insensitive) are accepted; anything else is ignored.
+    #[allow(dead_code)] // consumed by the profile window (step B).
+    pub fn profile_photo_from_dropped(&mut self, path: &std::path::Path) {
+        if self.profile_editor.is_none() || self.profile_photo_pick.is_some() {
+            return;
+        }
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if !matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "jpg" | "jpeg" | "png" | "webp" | "gif"
+        ) {
+            return;
+        }
+        let dst = self.profile_photo_upload_path();
+        self.profile_photo_pick = Some(PhotoPick::start_from_file(path.to_path_buf(), dst));
+        self.profile_photo_status = Some(PhotoStatus::Processing);
+    }
+    /// Drain a completed profile-photo pick/crop. A `Ready` result is handed to the
+    /// upload path (a no-op if the editor was closed meanwhile); `Failed` records
+    /// user-facing status text; `Cancelled` just clears the flow.
+    fn drain_profile_photo_pick(&mut self) {
+        let Some(result) = self
+            .profile_photo_pick
+            .as_ref()
+            .and_then(|pick| pick.try_recv())
+        else {
+            return;
+        };
+        match result {
+            PhotoPickResult::Ready { path, .. } => {
+                self.clear_profile_photo_flow();
+                self.begin_profile_photo_upload(&path);
+            }
+            PhotoPickResult::Cancelled => {
+                self.clear_profile_photo_flow();
+            }
+            PhotoPickResult::Failed(message) => {
+                self.profile_photo_pick = None;
+                self.profile_photo_status = Some(PhotoStatus::Failed(message));
+            }
+        }
     }
     /// Mutable access to the open profile editor, for the profile window (step B).
     #[allow(dead_code)] // set up for step B; not yet consumed.
@@ -13166,7 +13268,6 @@ impl TelegramSession {
     }
     /// Stage a cropped profile-photo upload: queue `setProfilePhoto` for `path` and send it.
     /// No-op when the path is not valid UTF-8 or a photo request is already in flight.
-    #[allow(dead_code)] // set up for step B; not yet consumed.
     pub fn begin_profile_photo_upload(&mut self, path: &std::path::Path) {
         let Some(editor) = &mut self.profile_editor else {
             return;
@@ -28159,6 +28260,174 @@ mod tests {
         let infos = handle.sent_bodies_of_type("getUserFullInfo");
         assert_eq!(infos.len(), before + 1);
         assert_eq!(infos.last().unwrap()["user_id"], 7);
+    }
+    /// A completed profile-photo pick sends exactly one `setProfilePhoto` carrying the
+    /// cropped path, and clears the pick/status.
+    #[test]
+    fn profile_photo_ready_sends_one_set_profile_photo_and_clears_status() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        establish_identity(&mut session, &handle);
+        session.open_profile_editor();
+        let (tx, rx) = std::sync::mpsc::channel();
+        session.profile_photo_pick = Some(PhotoPick::from_channel(rx));
+        session.profile_photo_status = Some(PhotoStatus::Choosing);
+        let path = PathBuf::from("/tmp/profile_photo_upload.jpg");
+        tx.send(PhotoPickResult::Ready {
+            path: path.clone(),
+            width: 800,
+            height: 800,
+        })
+        .unwrap();
+        session.poll();
+        let bodies = handle.sent_bodies_of_type("setProfilePhoto");
+        assert_eq!(bodies.len(), 1, "exactly one setProfilePhoto must be sent");
+        assert_eq!(bodies[0]["photo"]["photo"]["path"], path.to_str().unwrap());
+        assert!(session.profile_photo_pick.is_none());
+        assert!(session.profile_photo_status.is_none());
+    }
+    /// A cancelled profile-photo pick sends nothing and clears the pick/status.
+    #[test]
+    fn profile_photo_cancelled_sends_nothing_and_clears_status() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        establish_identity(&mut session, &handle);
+        session.open_profile_editor();
+        let (tx, rx) = std::sync::mpsc::channel();
+        session.profile_photo_pick = Some(PhotoPick::from_channel(rx));
+        session.profile_photo_status = Some(PhotoStatus::Choosing);
+        tx.send(PhotoPickResult::Cancelled).unwrap();
+        session.poll();
+        assert!(handle.sent_bodies_of_type("setProfilePhoto").is_empty());
+        assert!(session.profile_photo_pick.is_none());
+        assert!(session.profile_photo_status.is_none());
+    }
+    /// A failed profile-photo pick records user-facing failure text and drops the handle.
+    #[test]
+    fn profile_photo_failure_sets_failed_status() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        establish_identity(&mut session, &handle);
+        session.open_profile_editor();
+        let (tx, rx) = std::sync::mpsc::channel();
+        session.profile_photo_pick = Some(PhotoPick::from_channel(rx));
+        session.profile_photo_status = Some(PhotoStatus::Choosing);
+        tx.send(PhotoPickResult::Failed("decoder error".to_string()))
+            .unwrap();
+        session.poll();
+        assert_eq!(
+            session.profile_photo_status,
+            Some(PhotoStatus::Failed("decoder error".to_string()))
+        );
+        assert!(session.profile_photo_pick.is_none());
+    }
+    /// A `Ready` result that lands after the editor was closed must not send anything.
+    #[test]
+    fn profile_photo_result_after_close_sends_nothing() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        establish_identity(&mut session, &handle);
+        session.open_profile_editor();
+        let (tx, rx) = std::sync::mpsc::channel();
+        session.profile_photo_pick = Some(PhotoPick::from_channel(rx));
+        session.profile_photo_status = Some(PhotoStatus::Choosing);
+        session.close_profile_editor();
+        // The editor dropped the receiver, so the worker's later send fails silently.
+        let _ = tx.send(PhotoPickResult::Ready {
+            path: PathBuf::from("/tmp/stale.jpg"),
+            width: 10,
+            height: 10,
+        });
+        session.poll();
+        assert!(handle.sent_bodies_of_type("setProfilePhoto").is_empty());
+    }
+    /// A dropped file with a non-image extension must not start a pick.
+    #[test]
+    fn profile_photo_dropped_rejects_non_image_extension() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        establish_identity(&mut session, &handle);
+        session.open_profile_editor();
+        session.profile_photo_from_dropped(Path::new("/tmp/photo.txt"));
+        assert!(session.profile_photo_pick.is_none());
+        assert!(session.profile_photo_status.is_none());
+        assert!(handle.sent_bodies_of_type("setProfilePhoto").is_empty());
+    }
+    /// A dropped image starts a crop worker and records a Processing status.
+    #[test]
+    fn profile_photo_dropped_accepts_image_extension() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        establish_identity(&mut session, &handle);
+        session.open_profile_editor();
+        session.profile_photo_from_dropped(Path::new("/tmp/photo.png"));
+        assert!(session.profile_photo_pick.is_some());
+        assert_eq!(session.profile_photo_status, Some(PhotoStatus::Processing));
+    }
+    /// A cached avatar decoded from a stale file id must be invalidated and re-requested
+    /// for the current file, never left showing the old texture.
+    #[test]
+    fn avatar_re_requests_when_file_id_changes() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        session.state.auth = AuthState::Ready;
+        let target = AvatarTarget::User(7);
+        session.avatar_status.insert(
+            target,
+            RasterStatus::Ready {
+                width: 1,
+                height: 1,
+                rgba: vec![0; 4],
+                texture: None,
+            },
+        );
+        session.avatar_file.insert(target, 10);
+        session.ensure_avatar(target, Some(20), raster::AUTO_PRIORITY);
+        let downloads = handle.sent_bodies_of_type("downloadFile");
+        assert!(
+            downloads.iter().any(|d| d["file_id"].as_i64() == Some(20)),
+            "a fresh download for the new file id must be issued"
+        );
+        assert_eq!(session.avatar_file.get(&target).copied(), Some(20));
+        assert!(matches!(
+            session.avatar_status.get(&target),
+            Some(RasterStatus::Loading)
+        ));
+    }
+    /// An unchanged file id must keep the cached texture without a re-request.
+    #[test]
+    fn avatar_same_file_id_retains_cached_texture() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        session.state.auth = AuthState::Ready;
+        let target = AvatarTarget::User(7);
+        session.avatar_status.insert(
+            target,
+            RasterStatus::Ready {
+                width: 1,
+                height: 1,
+                rgba: vec![0; 4],
+                texture: None,
+            },
+        );
+        session.avatar_file.insert(target, 10);
+        session.ensure_avatar(target, Some(10), raster::AUTO_PRIORITY);
+        assert!(
+            handle.sent_bodies_of_type("downloadFile").is_empty(),
+            "an unchanged file id must not issue a new download"
+        );
+        assert!(matches!(
+            session.avatar_status.get(&target),
+            Some(RasterStatus::Ready { .. })
+        ));
     }
     /// A routed `fzpe:` `userFullInfo` reply fills the editor's bio (load path), while a
     /// foreign `fzcp:` reply is ignored by the editor.
