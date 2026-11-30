@@ -211,13 +211,8 @@ struct ChatSettingsState {
 enum ChatSettingsTab {
     Info,
     Notifications,
-    // Filters, Moderation and Leave get their content (and become reachable) in
-    // the next step; until then their UI stays inline in the chat view.
-    #[allow(dead_code)]
     Filters,
-    #[allow(dead_code)]
     Moderation,
-    #[allow(dead_code)]
     Leave,
 }
 impl ChatSettingsTab {
@@ -2031,8 +2026,10 @@ pub struct TelegramSession {
     /// A draft (not-yet-staged) keyword alert for "Add alert for this chat/topic" in
     /// the chat-filters window, held until the user commits a non-empty pattern.
     alert_draft: Option<AlertDraft>,
-    /// Whether the per-chat "Message filters…" window is open.
-    chat_filters_open: bool,
+    /// The chat (and forum topic) whose Chat settings > Filters tab has been seeded with
+    /// fresh drafts and compile errors. Cleared when the modal closes or the chat changes
+    /// so the next time the tab is shown it is re-seeded exactly once.
+    chat_filters_seeded: Option<(i64, Option<i32>)>,
     /// How many times the compiled filters were rebuilt (test-only, to prove that
     /// `set_privacy` does not rebuild when the filters Vec is unchanged).
     #[cfg(test)]
@@ -2116,6 +2113,10 @@ pub struct TelegramSession {
     /// (test-only, so a test can click it).
     #[cfg(test)]
     chat_settings_profile_rect: Option<egui::Rect>,
+    /// The filter draft's "Add" button rect painted last frame (test-only, so a test can
+    /// click it).
+    #[cfg(test)]
+    chat_filters_add_rect: Option<egui::Rect>,
     /// Whether the "Join by invite link" window (opened from the sidebar overflow menu)
     /// is showing.
     join_link_open: bool,
@@ -2676,7 +2677,7 @@ impl TelegramSession {
             alert_compile_errors: BTreeMap::new(),
             filter_draft: None,
             alert_draft: None,
-            chat_filters_open: false,
+            chat_filters_seeded: None,
             #[cfg(test)]
             filter_rebuilds: 0,
             #[cfg(test)]
@@ -2722,6 +2723,8 @@ impl TelegramSession {
             chat_settings: None,
             #[cfg(test)]
             chat_settings_profile_rect: None,
+            #[cfg(test)]
+            chat_filters_add_rect: None,
             join_link_open: false,
             sidebar_query: String::new(),
             global_search_mode: false,
@@ -11507,6 +11510,7 @@ impl TelegramSession {
             // being left.
             self.chat_search_open = false;
             self.chat_settings = None;
+            self.chat_filters_seeded = None;
             // Remember the previous chat's scroll position before leaving it (a
             // run-scoped, non-persistent recall for reopening), and arm a one-time
             // restore for the chat we are about to open.
@@ -11871,6 +11875,7 @@ impl TelegramSession {
         self.cancel_poll_compose();
         self.chat_search_open = false;
         self.chat_settings = None;
+        self.chat_filters_seeded = None;
         if let Some(chat_id) = self.selected_chat.take() {
             // Remember the chat's scroll position before leaving it, and clear any
             // pending one-time restore so it never leaks into the next chat.
@@ -12178,67 +12183,70 @@ impl TelegramSession {
         // Make the bulk-actions bar's buttons feel clickable.
         self.pointing_hand(ui, self.bulk_members.bar_rects());
     }
-    fn invite_management_ui(&mut self, ui: &mut egui::Ui, chat_id: i64) {
+    /// Whether the invite/join-request management section applies (the scope is synced
+    /// every frame by `chat_view_ui` through [`Self::sync_invite_scope`]).
+    fn invite_management_available(&self) -> bool {
+        self.invite_scope.is_some() && self.invites.can_manage()
+    }
+    /// The invite and join-request management body (Chat settings > Moderation).
+    fn invite_management_body_ui(&mut self, ui: &mut egui::Ui, chat_id: i64) {
         use super::invite_link_admin_ui::{LinkIntent, invite_links_panel_ui, invite_links_view};
-        self.sync_invite_scope();
-        if self.invite_scope.is_none() || !self.invites.can_manage() {
+        if !self.invite_management_available() {
             return;
         }
-        ui.collapsing("Invites and join requests", |ui| {
-            let view = super::chat_invites_ui::invites_view(&self.invites, Some(chat_id));
-            let action = super::chat_invites_ui::join_requests_panel_ui(
-                ui,
-                &view,
-                &mut self.invite_admin_ui,
-                &|id| {
-                    self.state
-                        .users
-                        .get(&id)
-                        .map(|user| user.name.clone())
-                        .unwrap_or_else(|| format!("User {id}"))
-                },
-            );
-            self.route_invite_intent(action);
-            let view = invite_links_view(&self.invite_links, Some(chat_id));
-            let now = Instant::now();
-            let clock = super::send_modes::now_unix();
-            let action = invite_links_panel_ui(ui, &view, &mut self.invite_links_ui, clock).intent;
-            let request = match action {
-                LinkIntent::Load { chat_id: target } if chat_id == target => {
-                    self.invite_links.list(chat_id, self.epoch, now)
-                }
-                LinkIntent::LoadMore { chat_id: target } if chat_id == target => {
-                    self.invite_links.more(self.epoch, now)
-                }
-                LinkIntent::Create {
-                    chat_id: target,
-                    name,
-                    expiration_date,
-                    max_members,
-                    requires_approval,
-                } if chat_id == target => self.invite_links.create(
-                    chat_id,
-                    &name,
-                    expiration_date,
-                    max_members,
-                    requires_approval,
-                    self.epoch,
-                    now,
-                ),
-                LinkIntent::Revoke {
-                    chat_id: target,
-                    link,
-                } if chat_id == target => self.invite_links.revoke(chat_id, &link, self.epoch, now),
-                LinkIntent::Copy { link } => {
-                    ui.ctx().copy_text(link);
-                    None
-                }
-                _ => None,
-            };
-            if let Some(request) = request {
-                self.client.send(request);
+        let view = super::chat_invites_ui::invites_view(&self.invites, Some(chat_id));
+        let action = super::chat_invites_ui::join_requests_panel_ui(
+            ui,
+            &view,
+            &mut self.invite_admin_ui,
+            &|id| {
+                self.state
+                    .users
+                    .get(&id)
+                    .map(|user| user.name.clone())
+                    .unwrap_or_else(|| format!("User {id}"))
+            },
+        );
+        self.route_invite_intent(action);
+        let view = invite_links_view(&self.invite_links, Some(chat_id));
+        let now = Instant::now();
+        let clock = super::send_modes::now_unix();
+        let action = invite_links_panel_ui(ui, &view, &mut self.invite_links_ui, clock).intent;
+        let request = match action {
+            LinkIntent::Load { chat_id: target } if chat_id == target => {
+                self.invite_links.list(chat_id, self.epoch, now)
             }
-        });
+            LinkIntent::LoadMore { chat_id: target } if chat_id == target => {
+                self.invite_links.more(self.epoch, now)
+            }
+            LinkIntent::Create {
+                chat_id: target,
+                name,
+                expiration_date,
+                max_members,
+                requires_approval,
+            } if chat_id == target => self.invite_links.create(
+                chat_id,
+                &name,
+                expiration_date,
+                max_members,
+                requires_approval,
+                self.epoch,
+                now,
+            ),
+            LinkIntent::Revoke {
+                chat_id: target,
+                link,
+            } if chat_id == target => self.invite_links.revoke(chat_id, &link, self.epoch, now),
+            LinkIntent::Copy { link } => {
+                ui.ctx().copy_text(link);
+                None
+            }
+            _ => None,
+        };
+        if let Some(request) = request {
+            self.client.send(request);
+        }
     }
     // ------------------------------------------------------- moderation helpers
     /// The chat-scoped moderation capabilities derived from the authoritative
@@ -12383,20 +12391,23 @@ impl TelegramSession {
         }
         self.dispatch_moderation_commands(cmds);
     }
-    /// Render the fzjr pending join-request panel for a supergroup admin (the current
-    /// user is a member with the invite/moderation right). Fails closed on any other
-    /// chat kind or unknown membership: nothing is drawn.
-    fn join_requests_ui(&mut self, ui: &mut egui::Ui, chat_id: i64) {
-        if !matches!(
+    /// Whether the fzjr pending join-request panel applies: a supergroup where the
+    /// current user is a member with the invite/moderation right. Fails closed on any
+    /// other chat kind or unknown membership.
+    fn join_requests_available(&self, chat_id: i64) -> bool {
+        matches!(
             self.participation.group(chat_id),
             Some(super::participation::Group::Super { .. })
-        ) {
-            return;
-        }
-        let Some(rights) = self.participation.rights(chat_id) else {
-            return;
-        };
-        if !rights.member || !rights.invite {
+        ) && self
+            .participation
+            .rights(chat_id)
+            .is_some_and(|rights| rights.member && rights.invite)
+    }
+    /// Per-frame join-request syncing (run from `chat_view_ui` whether or not the Chat
+    /// settings modal is open): keeps the clock current and binds the controller to the
+    /// chat, issuing the first page once.
+    fn sync_join_requests(&mut self, chat_id: i64) {
+        if !self.join_requests_available(chat_id) {
             return;
         }
         let now = Instant::now();
@@ -12408,34 +12419,38 @@ impl TelegramSession {
         {
             self.dispatch_join_request_command(cmd);
         }
-        ui.collapsing("Pending join requests", |ui| {
-            let cmds = super::join_requests::show(
-                ui,
-                &mut self.join_requests,
-                &mut self.join_requests_ui_state,
-            );
-            for cmd in cmds {
-                self.dispatch_join_request_command(cmd);
-            }
-        });
     }
-    /// Render the slow-mode picker for a supergroup admin. Requests
-    /// `getSupergroupFullInfo` once per supergroup (idempotent) so the current
-    /// `slow_mode_delay` is authoritative; no optimistic mutation. Fails closed for
-    /// any non-supergroup or non-admin.
-    fn slow_mode_ui(&mut self, ui: &mut egui::Ui, chat_id: i64) {
+    /// The pending join-request panel body (Chat settings > Moderation).
+    fn join_requests_body_ui(&mut self, ui: &mut egui::Ui) {
+        let cmds = super::join_requests::show(
+            ui,
+            &mut self.join_requests,
+            &mut self.join_requests_ui_state,
+        );
+        for cmd in cmds {
+            self.dispatch_join_request_command(cmd);
+        }
+    }
+    /// The supergroup id whose slow mode the current user may change (a supergroup admin
+    /// with the restrict capability). Fails closed for any non-supergroup or non-admin.
+    fn slow_mode_target(&self, chat_id: i64) -> Option<i64> {
         let Some(super::participation::Group::Super { id, .. }) = self.participation.group(chat_id)
         else {
-            return;
+            return None;
         };
         // Fail closed: slow mode is only offered when the current user has the
         // restrict capability (unknown membership => no picker, no request).
-        if !self
-            .moderation_caps(chat_id)
+        self.moderation_caps(chat_id)
             .is_some_and(|c| c.can_restrict_members)
-        {
+            .then_some(id)
+    }
+    /// Per-frame slow-mode syncing (run from `chat_view_ui` whether or not the Chat
+    /// settings modal is open): refreshes the correlation clock and requests the
+    /// authoritative full info once per supergroup.
+    fn sync_slow_mode(&mut self, chat_id: i64) {
+        let Some(id) = self.slow_mode_target(chat_id) else {
             return;
-        }
+        };
         // Refresh the correlation clock so a slow-mode send is correctly scoped.
         self.moderation.set_clock(self.epoch, Instant::now());
         if !self.slow_mode_requested.contains(&id) {
@@ -12444,6 +12459,14 @@ impl TelegramSession {
                 .to_string();
             self.client.send(json);
         }
+    }
+    /// The slow-mode picker body (Chat settings > Moderation).
+    fn slow_mode_body_ui(&mut self, ui: &mut egui::Ui, chat_id: i64) {
+        let Some(id) = self.slow_mode_target(chat_id) else {
+            return;
+        };
+        // Keep the correlation clock current for a send issued from this frame.
+        self.moderation.set_clock(self.epoch, Instant::now());
         let current = self.slow_mode.get(&id).copied().unwrap_or(0);
         let cmds =
             super::moderation::show_slow_mode_picker(ui, &mut self.moderation, chat_id, current);
@@ -12606,11 +12629,10 @@ impl TelegramSession {
             },
         ));
     }
+    /// The inline membership row: the last outcome notice, the "Waiting for Telegram…"
+    /// state and the "Join chat" action. "Leave chat" lives in Chat settings > Leave.
     fn membership_ui(&mut self, ui: &mut egui::Ui, chat: i64) {
-        use super::participation::{
-            MembershipAction::{Join, Leave},
-            MembershipRequest,
-        };
+        use super::participation::MembershipAction::Join;
         if let Some((id, message)) = self.membership_notice
             && id == chat
         {
@@ -12620,9 +12642,24 @@ impl TelegramSession {
             ui.weak("Waiting for Telegram…");
             return;
         }
-        let Some(action) = self.membership_action(chat) else {
-            self.membership_confirm = None;
-            return;
+        match self.membership_action(chat) {
+            None => self.membership_confirm = None,
+            Some(Join) => self.membership_button_ui(ui, chat, Join),
+            // Drawn by the Chat settings Leave tab.
+            Some(_) => {}
+        }
+    }
+    /// A membership action button with its confirm step (shared by the inline Join and
+    /// the Chat settings Leave tab).
+    fn membership_button_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        chat: i64,
+        action: super::participation::MembershipAction,
+    ) {
+        use super::participation::{
+            MembershipAction::{Join, Leave},
+            MembershipRequest,
         };
         let label = match action {
             Join => "Join chat",
@@ -14721,22 +14758,37 @@ impl TelegramSession {
             }
         }
     }
-    fn forum_admin_ui(&mut self, ui: &mut egui::Ui, chat_id: i64) {
-        use super::forum_admin::Permissions;
-        use super::forum_admin_ui::{PanelSnapshot, TopicState};
-        self.sync_forum_admin();
+    /// The forum-admin `(can_manage, can_create)` permissions when the admin panel
+    /// applies to `chat_id` (its scope is current and at least one is held).
+    fn forum_admin_permissions(&self, chat_id: i64) -> Option<(bool, bool)> {
         if self.forum_admin_scope != Some((self.epoch, chat_id)) {
-            return;
+            return None;
         }
         let can_manage = self
             .participation
             .rights(chat_id)
             .is_some_and(|r| r.member && r.manage_topics);
         let can_create = self.participation.can_create_topic(chat_id);
-        if !can_manage && !can_create {
+        (can_manage || can_create).then_some((can_manage, can_create))
+    }
+    /// Per-frame forum-admin syncing for a forum chat (run from `chat_view_ui` whether or
+    /// not the Chat settings modal is open): reconciles the scope and drops panel drafts
+    /// once the permissions are gone.
+    fn sync_forum_admin_panel(&mut self, chat_id: i64) {
+        self.sync_forum_admin();
+        if self.forum_admin_scope == Some((self.epoch, chat_id))
+            && self.forum_admin_permissions(chat_id).is_none()
+        {
             self.forum_admin_panel.reset();
-            return;
         }
+    }
+    /// The forum topic management body (Chat settings > Moderation).
+    fn forum_admin_body_ui(&mut self, ui: &mut egui::Ui, chat_id: i64) {
+        use super::forum_admin::Permissions;
+        use super::forum_admin_ui::{PanelSnapshot, TopicState};
+        let Some((can_manage, can_create)) = self.forum_admin_permissions(chat_id) else {
+            return;
+        };
         let selected = self.forum_selected_topic.and_then(|id| {
             self.forum_topics
                 .topics(chat_id)
@@ -14819,7 +14871,6 @@ impl TelegramSession {
             let cmds = self.forum_topics.load_more_topics(chat_id);
             self.route_forum_commands(cmds);
         }
-        self.forum_admin_ui(ui, chat_id);
         ui.separator();
         // No open topic (fail closed): show a hint and the (disabled) composer.
         let Some(topic_id) = self.forum_selected_topic else {
@@ -15444,29 +15495,41 @@ impl TelegramSession {
             ui.ctx(),
         );
         self.secret_key_dialog_ui(ui.ctx());
-        self.invite_management_ui(ui, chat_id);
+        // Invite management scope (its panel lives in Chat settings > Moderation).
+        self.sync_invite_scope();
         // Chat-scoped moderation bar + any armed confirmation dialog. Fails closed on
         // unknown membership (no caps) and never sends without confirmation.
         self.moderation_bar_ui(ui, chat_id);
         self.moderation_dialog_ui(ui, chat_id);
-        // Pending join requests for a supergroup admin (fzjr). Fails closed for any
-        // other chat kind and never sends without confirmation (approve/decline-all).
-        self.join_requests_ui(ui, chat_id);
-        // Slow-mode picker for a supergroup admin. Fails closed for non-supergroups and
-        // never optimistically mutates the displayed value.
-        self.slow_mode_ui(ui, chat_id);
+        // Pending join requests for a supergroup admin (fzjr): bind/clock every frame;
+        // the panel lives in Chat settings > Moderation. Fails closed for any other chat
+        // kind and never sends without confirmation (approve/decline-all).
+        self.sync_join_requests(chat_id);
+        // Slow mode for a supergroup admin: full-info request + clock every frame; the
+        // picker lives in Chat settings > Moderation. Fails closed for non-supergroups
+        // and never optimistically mutates the displayed value.
+        self.sync_slow_mode(chat_id);
         // The members roster panel is rendered only while toggled open; the adapter
         // re-binds/clears externally and the panel is a no-op when the chat is no
         // longer a verified group membership for the current account.
         if self.members_visible {
             self.members_panel_ui(ui, chat_id);
         }
+        let forum = self.forum_chat(chat_id);
+        if forum {
+            // Forum topic management scope (its panel lives in Chat settings >
+            // Moderation).
+            self.sync_forum_admin_panel(chat_id);
+        }
+        // The tabbed "Chat settings" modal (opened from the header's settings glyph).
+        // Drawn before the forum branch so it is reachable in forum chats too.
+        self.chat_settings_modal_ui(ui.ctx());
         // A forum supergroup gets a small dedicated topic panel (topic list + scoped
         // per-topic history + topic-scoped composer) instead of the generic timeline, so
         // the ordinary history/read/draft state is never touched by forum handling. It is
         // auth/participation gated and fail-closed: until the server positively confirms the
         // `is_forum` supergroup flag we fall back to the ordinary timeline.
-        if self.forum_chat(chat_id) {
+        if forum {
             self.forum_topic_panel_ui(ui, chat_id);
             return;
         }
@@ -15483,8 +15546,6 @@ impl TelegramSession {
             ui.separator();
         }
         self.pin_confirm_ui(ui.ctx());
-        // The tabbed "Chat settings" modal (opened from the header's settings glyph).
-        self.chat_settings_modal_ui(ui.ctx());
         self.mini_app_consent_ui(ui.ctx());
         self.capture_mini_app_theme(ui.ctx());
         // Any waiting bridge popup/confirm modal renders regardless of focus; each is a
@@ -15535,8 +15596,6 @@ impl TelegramSession {
         self.folder_delete_confirm_ui(ui.ctx());
         // The full-size AV media viewer (video/audio/voice/video-note).
         self.av_viewer_ui(ui.ctx());
-        // The per-chat "Message filters" window (opened from Chat settings > Info).
-        self.chat_filters_window_ui(ui.ctx());
     }
     /// Whether the in-chat search bar is shown: toggled open from the header, or kept
     /// visible by an active search (typed query, non-default filter, or results).
@@ -15683,22 +15742,83 @@ impl TelegramSession {
         }
     }
     /// The Chat settings tabs that have content for the selected chat, in display order.
-    /// Info is always offered; Notifications needs the notification state to be ready.
+    /// Info and Filters are always offered; Notifications needs the notification state to
+    /// be ready; Moderation needs at least one moderation section to apply; Leave needs
+    /// the Leave membership action to be available.
     fn chat_settings_tabs(&self) -> Vec<ChatSettingsTab> {
         let mut tabs = vec![ChatSettingsTab::Info];
         if self.favorites_ready() {
             tabs.push(ChatSettingsTab::Notifications);
         }
+        tabs.push(ChatSettingsTab::Filters);
+        let Some(chat_id) = self.selected_chat else {
+            return tabs;
+        };
+        if self.moderation_tab_available(chat_id) {
+            tabs.push(ChatSettingsTab::Moderation);
+        }
+        if self.membership_action(chat_id) == Some(super::participation::MembershipAction::Leave) {
+            tabs.push(ChatSettingsTab::Leave);
+        }
         tabs
+    }
+    /// Whether any section of the Moderation tab applies to `chat_id` (each with exactly
+    /// the gate the former inline panel used).
+    fn moderation_tab_available(&self, chat_id: i64) -> bool {
+        self.invite_management_available()
+            || self.join_requests_available(chat_id)
+            || self.slow_mode_target(chat_id).is_some()
+            || self.forum_admin_permissions(chat_id).is_some()
+    }
+    /// The Moderation tab: invites and join requests, pending join requests, slow mode
+    /// and forum topic management, each under a small heading and only when its gate
+    /// holds. Per-frame syncing for each runs from `chat_view_ui`, not here.
+    fn chat_settings_moderation_ui(&mut self, ui: &mut egui::Ui, chat_id: i64) {
+        let mut first = true;
+        let mut heading = |ui: &mut egui::Ui, text: &str| {
+            if !std::mem::take(&mut first) {
+                ui.separator();
+            }
+            ui.label(egui::RichText::new(text).strong());
+        };
+        if self.invite_management_available() {
+            heading(ui, "Invites and join requests");
+            self.invite_management_body_ui(ui, chat_id);
+        }
+        if self.join_requests_available(chat_id) {
+            heading(ui, "Pending join requests");
+            self.join_requests_body_ui(ui);
+        }
+        if self.slow_mode_target(chat_id).is_some() {
+            heading(ui, "Slow mode");
+            self.slow_mode_body_ui(ui, chat_id);
+        }
+        if self.forum_admin_permissions(chat_id).is_some() {
+            heading(ui, "Manage topics");
+            self.forum_admin_body_ui(ui, chat_id);
+        }
+    }
+    /// The Leave tab: the "Leave chat" action with its confirm step.
+    fn chat_settings_leave_ui(&mut self, ui: &mut egui::Ui, chat_id: i64) {
+        use super::participation::MembershipAction::Leave;
+        if self.membership.is_some() {
+            ui.weak("Waiting for Telegram…");
+            return;
+        }
+        if self.membership_action(chat_id) == Some(Leave) {
+            self.membership_button_ui(ui, chat_id, Leave);
+        }
     }
     /// The tabbed "Chat settings" modal opened from the chat header's settings glyph.
     /// Scoped to one chat: it closes itself if the selected chat no longer matches.
     fn chat_settings_modal_ui(&mut self, ctx: &egui::Context) {
         let Some(state) = self.chat_settings else {
+            self.chat_filters_seeded = None;
             return;
         };
         if self.selected_chat != Some(state.chat_id) {
             self.chat_settings = None;
+            self.chat_filters_seeded = None;
             return;
         }
         let chat_id = state.chat_id;
@@ -15739,10 +15859,9 @@ impl TelegramSession {
                     ChatSettingsTab::Notifications => {
                         self.chat_settings_notifications_ui(ui, chat_id);
                     }
-                    // Filled in by the next step; `chat_settings_tabs` does not offer them yet.
-                    ChatSettingsTab::Filters
-                    | ChatSettingsTab::Moderation
-                    | ChatSettingsTab::Leave => {}
+                    ChatSettingsTab::Filters => self.chat_settings_filters_ui(ui, chat_id),
+                    ChatSettingsTab::Moderation => self.chat_settings_moderation_ui(ui, chat_id),
+                    ChatSettingsTab::Leave => self.chat_settings_leave_ui(ui, chat_id),
                 });
             ui.separator();
             if ui.button("Close").clicked() {
@@ -15751,12 +15870,13 @@ impl TelegramSession {
         });
         if close || modal.should_close() {
             self.chat_settings = None;
+            self.chat_filters_seeded = None;
         } else if let Some(s) = self.chat_settings.as_mut() {
             s.tab = tab;
         }
     }
-    /// The Info tab: profile, scheduled queue, downloads, wallpaper, secret chat and
-    /// (until the Filters tab lands) the per-chat message filters. Each item keeps the
+    /// The Info tab: profile, scheduled queue, downloads, wallpaper and secret chat. Each
+    /// item keeps the
     /// gates and handlers of the former header overflow menu. Returns whether the modal
     /// should close (an item handed off to another window or dialog).
     fn chat_settings_info_ui(&mut self, ui: &mut egui::Ui, chat_id: i64) -> bool {
@@ -15809,11 +15929,6 @@ impl TelegramSession {
                 }
             }
             None => self.start_secret_chat_button(ui, chat_id),
-        }
-        // The per-chat filters window (moves into its own tab in the next step).
-        if ui.button("Message filters…").clicked() {
-            close = true;
-            self.open_chat_filters_window(chat_id);
         }
         close
     }
@@ -15886,10 +16001,16 @@ impl TelegramSession {
             self.pending_wallpaper_change = Some((chat_id, choice));
         }
     }
-    /// Open (and seed) the per-chat filters window for `chat_id`. The draft scope is
-    /// derived from the current chat/topic, so "Add a filter" always lands in the
-    /// scope the user is looking at.
-    fn open_chat_filters_window(&mut self, chat_id: i64) {
+    /// Seed the Chat settings > Filters tab for `chat_id`, once per showing: fresh
+    /// drafts plus the compile errors of the committed prefs. The draft scope is derived
+    /// from the current chat/topic, so "Add a filter" always lands in the scope the user
+    /// is looking at. A no-op while the tab is already seeded for this chat/topic.
+    fn seed_chat_filters(&mut self, chat_id: i64) {
+        let key = (chat_id, self.forum_selected_topic);
+        if self.chat_filters_seeded == Some(key) {
+            return;
+        }
+        self.chat_filters_seeded = Some(key);
         let scope = self.current_filter_scope_for_chat(chat_id);
         self.filter_draft = Some(FilterDraft {
             scope: scope.clone(),
@@ -15915,7 +16036,6 @@ impl TelegramSession {
         for (id, err) in self.compiled_alerts.errors() {
             self.alert_compile_errors.insert(*id, err.clone());
         }
-        self.chat_filters_open = true;
     }
     /// The filter scope for the current chat context: a topic scope if a forum topic is
     /// selected, otherwise the chat scope (which, per the model, covers all topics).
@@ -16139,7 +16259,12 @@ impl TelegramSession {
                 });
             let can_add =
                 !draft.pattern.trim().is_empty() && self.privacy().filters.len() < MAX_FILTERS;
-            if ui.add_enabled(can_add, egui::Button::new("Add")).clicked() {
+            let add = ui.add_enabled(can_add, egui::Button::new("Add"));
+            #[cfg(test)]
+            {
+                self.chat_filters_add_rect = Some(add.rect);
+            }
+            if add.clicked() {
                 staged.push(FilterEdit::Add {
                     scope: draft.scope.clone(),
                     pattern: draft.pattern.clone(),
@@ -16367,97 +16492,88 @@ impl TelegramSession {
         }
         self.alert_draft = Some(draft);
     }
-    /// The per-chat "Message filters" window. Lists rules scoped to *exactly* this chat
-    /// or topic (never a global rule), stages edits via the outbox, and offers an
-    /// "Add a filter for this chat/topic" draft. Closed with the window's own close
-    /// button; every staged edit is drained by the host after the frame.
-    fn chat_filters_window_ui(&mut self, ctx: &egui::Context) {
-        if !self.chat_filters_open {
-            return;
-        }
-        let Some(chat_id) = self.selected_chat else {
-            self.chat_filters_open = false;
-            return;
-        };
+    /// The Chat settings > Filters tab: seeds once per showing (see
+    /// [`Self::seed_chat_filters`]), then draws [`Self::chat_filters_body_ui`].
+    fn chat_settings_filters_ui(&mut self, ui: &mut egui::Ui, chat_id: i64) {
+        self.seed_chat_filters(chat_id);
+        self.chat_filters_body_ui(ui, chat_id);
+    }
+    /// The per-chat message filters. Lists rules scoped to *exactly* this chat or topic
+    /// (never a global rule), stages edits via the outbox, and offers an "Add a filter
+    /// for this chat/topic" draft plus the keyword alerts section. Every staged edit is
+    /// drained by the host after the frame.
+    fn chat_filters_body_ui(&mut self, ui: &mut egui::Ui, chat_id: i64) {
         let current_scope = self.current_filter_scope_for_chat(chat_id);
         let mut staged: Vec<FilterEdit> = Vec::new();
         let mut staged_alerts: Vec<AlertEdit> = Vec::new();
-        // Mirror the open flag into a local so the `.show` closure can hold `&mut self`
-        // without conflicting with the `&mut bool` the Window's `.open` keeps alive.
-        let mut open = self.chat_filters_open;
-        egui::Window::new("Message filters")
-            .open(&mut open)
-            .resizable(true)
-            .default_width(360.0)
-            .show(ctx, |ui| {
-                let scope_label = self.filter_scope_label(&current_scope);
-                ui.label(
-                    egui::RichText::new(format!("Rules scoped to {scope_label}"))
-                        .weak()
-                        .small(),
-                );
-                ui.add_space(4.0);
-                let current_topic = self.forum_selected_topic.map(i64::from);
-                let scoped: Vec<FilterRule> = self
-                    .privacy()
-                    .filters
-                    .iter()
-                    .filter(|r| {
-                        matches!(
-                            r.scope,
-                            FilterScope::Chat { .. } | FilterScope::Topic { .. }
-                        ) && r.scope.applies_to(&self.slot, chat_id, current_topic)
-                    })
-                    .cloned()
-                    .collect();
-                if scoped.is_empty() {
-                    ui.weak("No filter rules for this chat yet.");
-                } else {
-                    egui::ScrollArea::vertical()
-                        .max_height(260.0)
-                        .show(ui, |ui| {
-                            for rule in &scoped {
-                                if let Some(edit) = self.filter_rule_row_ui(ui, rule) {
-                                    staged.push(edit);
-                                }
-                            }
-                        });
-                }
-                ui.separator();
-                self.filter_draft_row_ui(ui, &current_scope, &mut staged);
-                // Keyword alerts: notify about matching messages even in muted chats.
-                ui.separator();
-                ui.label(egui::RichText::new("Keyword alerts").strong());
-                ui.weak("Notify me about messages that match, even in muted chats.");
-                let alerts_scoped: Vec<KeywordAlert> = self
-                    .privacy()
-                    .keyword_alerts
-                    .iter()
-                    .filter(|a| {
-                        matches!(
-                            a.scope,
-                            FilterScope::Chat { .. } | FilterScope::Topic { .. }
-                        ) && a.scope.applies_to(&self.slot, chat_id, current_topic)
-                    })
-                    .cloned()
-                    .collect();
-                if alerts_scoped.is_empty() {
-                    ui.weak("No keyword alerts for this chat yet.");
-                } else {
-                    egui::ScrollArea::vertical()
-                        .max_height(180.0)
-                        .show(ui, |ui| {
-                            for alert in &alerts_scoped {
-                                if let Some(edit) = self.alert_rule_row_ui(ui, alert) {
-                                    staged_alerts.push(edit);
-                                }
-                            }
-                        });
-                }
-                ui.separator();
-                self.alert_draft_row_ui(ui, &current_scope, &mut staged_alerts);
-            });
-        self.chat_filters_open = open;
+        let scope_label = self.filter_scope_label(&current_scope);
+        ui.label(
+            egui::RichText::new(format!("Rules scoped to {scope_label}"))
+                .weak()
+                .small(),
+        );
+        ui.add_space(4.0);
+        let current_topic = self.forum_selected_topic.map(i64::from);
+        let scoped: Vec<FilterRule> = self
+            .privacy()
+            .filters
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.scope,
+                    FilterScope::Chat { .. } | FilterScope::Topic { .. }
+                ) && r.scope.applies_to(&self.slot, chat_id, current_topic)
+            })
+            .cloned()
+            .collect();
+        if scoped.is_empty() {
+            ui.weak("No filter rules for this chat yet.");
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("chat-filters-rules")
+                .max_height(260.0)
+                .show(ui, |ui| {
+                    for rule in &scoped {
+                        if let Some(edit) = self.filter_rule_row_ui(ui, rule) {
+                            staged.push(edit);
+                        }
+                    }
+                });
+        }
+        ui.separator();
+        self.filter_draft_row_ui(ui, &current_scope, &mut staged);
+        // Keyword alerts: notify about matching messages even in muted chats.
+        ui.separator();
+        ui.label(egui::RichText::new("Keyword alerts").strong());
+        ui.weak("Notify me about messages that match, even in muted chats.");
+        let alerts_scoped: Vec<KeywordAlert> = self
+            .privacy()
+            .keyword_alerts
+            .iter()
+            .filter(|a| {
+                matches!(
+                    a.scope,
+                    FilterScope::Chat { .. } | FilterScope::Topic { .. }
+                ) && a.scope.applies_to(&self.slot, chat_id, current_topic)
+            })
+            .cloned()
+            .collect();
+        if alerts_scoped.is_empty() {
+            ui.weak("No keyword alerts for this chat yet.");
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("chat-filters-alerts")
+                .max_height(180.0)
+                .show(ui, |ui| {
+                    for alert in &alerts_scoped {
+                        if let Some(edit) = self.alert_rule_row_ui(ui, alert) {
+                            staged_alerts.push(edit);
+                        }
+                    }
+                });
+        }
+        ui.separator();
+        self.alert_draft_row_ui(ui, &current_scope, &mut staged_alerts);
         for edit in staged {
             self.push_filter_edit(edit);
         }
@@ -32942,11 +33058,16 @@ mod tests {
             "Theme",
             "Reset to default",
             "Start secret chat",
-            "Message filters…",
+            "Filters",
             "Close",
         ] {
             assert!(text.contains(expected), "missing {expected:?}: {text}");
         }
+        // The message filters moved to their own tab: Info no longer links to them.
+        assert!(
+            !text.contains("Message filters"),
+            "Info must not offer Message filters: {text}"
+        );
         assert_eq!(
             session.chat_settings.map(|s| s.tab),
             Some(ChatSettingsTab::Info),
@@ -33025,6 +33146,159 @@ mod tests {
         let _ = run_chat_view(&ctx, &mut session, click_at(rect.center()));
         assert!(session.chat_settings.is_none(), "the modal closed");
         assert!(session.contact_profile.is_some(), "the profile opened");
+    }
+    /// An admin supergroup paints no invite / join-request / slow-mode panels inline
+    /// (their per-frame syncing still runs), and the Moderation tab paints them.
+    #[test]
+    fn chat_settings_moderation_tab_holds_admin_panels() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        establish_identity(&mut session, &handle);
+        seed_supergroup(&mut session, -8, 8, true);
+        session.open_chat(-8);
+        let ctx = egui::Context::default();
+        let mut text = String::new();
+        for _ in 0..3 {
+            text = run_chat_view(&ctx, &mut session, vec![]);
+        }
+        for moved in [
+            "Invites and join requests",
+            "Pending join requests",
+            "Slow mode",
+        ] {
+            assert!(!text.contains(moved), "{moved:?} painted inline: {text}");
+        }
+        // The syncing that used to run inside the inline panels keeps running.
+        assert!(
+            fake.sent_any("getSupergroupFullInfo"),
+            "slow-mode full info is still requested with the modal closed"
+        );
+        assert_eq!(
+            session.join_requests.chat(),
+            Some(-8),
+            "join requests bound"
+        );
+        assert!(session.invite_management_available(), "invite scope synced");
+        assert!(
+            session
+                .chat_settings_tabs()
+                .contains(&ChatSettingsTab::Moderation)
+        );
+        open_chat_settings(&mut session, ChatSettingsTab::Moderation);
+        for _ in 0..3 {
+            text = run_chat_view(&ctx, &mut session, vec![]);
+        }
+        for expected in [
+            "Moderation",
+            "Invites and join requests",
+            "Pending join requests",
+            "Slow mode",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?}: {text}");
+        }
+        assert_eq!(
+            session.chat_settings.map(|s| s.tab),
+            Some(ChatSettingsTab::Moderation)
+        );
+    }
+    /// The Filters tab renders the add-filter draft and the keyword alerts section, and
+    /// "Add" stages a chat-scoped `FilterEdit::Add` through the host outbox.
+    #[test]
+    fn chat_settings_filters_tab_renders_and_stages_add() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        assert!(
+            session
+                .chat_settings_tabs()
+                .contains(&ChatSettingsTab::Filters)
+        );
+        open_chat_settings(&mut session, ChatSettingsTab::Filters);
+        let ctx = egui::Context::default();
+        let mut text = String::new();
+        for _ in 0..3 {
+            text = run_chat_view(&ctx, &mut session, vec![]);
+        }
+        for expected in [
+            "Rules scoped to",
+            "No filter rules for this chat yet.",
+            "Add a filter for",
+            "Keyword alerts",
+            "No keyword alerts for this chat yet.",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?}: {text}");
+        }
+        assert_eq!(session.chat_filters_seeded, Some((5, None)), "seeded once");
+        // Typing a pattern lands in the seeded draft; it is not re-seeded next frame.
+        session.filter_draft.as_mut().expect("seeded draft").pattern = "spam".into();
+        let _ = run_chat_view(&ctx, &mut session, vec![]);
+        assert_eq!(
+            session.filter_draft.as_ref().map(|d| d.pattern.as_str()),
+            Some("spam"),
+            "the draft survives the next frame"
+        );
+        let rect = session
+            .chat_filters_add_rect
+            .expect("the Add button was painted");
+        let _ = run_chat_view(&ctx, &mut session, click_at(rect.center()));
+        let edits = session.take_filter_edits();
+        assert!(
+            matches!(
+                edits.as_slice(),
+                [FilterEdit::Add { scope: FilterScope::Chat { chat_id: 5, .. }, pattern, .. }]
+                    if pattern == "spam"
+            ),
+            "one chat-scoped Add staged: {edits:?}"
+        );
+        // Closing the modal clears the seed marker so the next showing re-seeds.
+        session.chat_settings = None;
+        let _ = run_chat_view(&ctx, &mut session, vec![]);
+        assert_eq!(session.chat_filters_seeded, None);
+    }
+    /// A plain private chat offers neither Moderation nor Leave.
+    #[test]
+    fn chat_settings_private_chat_has_no_moderation_or_leave() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        let tabs = session.chat_settings_tabs();
+        assert!(!tabs.contains(&ChatSettingsTab::Moderation), "{tabs:?}");
+        assert!(!tabs.contains(&ChatSettingsTab::Leave), "{tabs:?}");
+    }
+    /// A group the account is a member of offers the Leave tab; "Leave chat" is no
+    /// longer painted inline and arms its confirm step from the tab.
+    #[test]
+    fn chat_settings_leave_tab_for_member_group() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        establish_identity(&mut session, &handle);
+        seed_supergroup(&mut session, -9, 9, false);
+        session.open_chat(-9);
+        assert!(
+            session
+                .chat_settings_tabs()
+                .contains(&ChatSettingsTab::Leave),
+            "{:?}",
+            session.chat_settings_tabs()
+        );
+        let ctx = egui::Context::default();
+        let mut text = String::new();
+        for _ in 0..3 {
+            text = run_chat_view(&ctx, &mut session, vec![]);
+        }
+        assert!(!text.contains("Leave chat"), "no inline Leave: {text}");
+        open_chat_settings(&mut session, ChatSettingsTab::Leave);
+        for _ in 0..3 {
+            text = run_chat_view(&ctx, &mut session, vec![]);
+        }
+        assert!(text.contains("Leave chat"), "Leave tab paints it: {text}");
+        assert!(session.membership_confirm.is_none());
     }
     /// The sidebar header is one row: the search box is painted, while "Join by invite
     /// link" now lives in the overflow menu and is not painted by default.

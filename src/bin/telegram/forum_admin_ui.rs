@@ -75,7 +75,8 @@ impl ForumAdminPanel {
         self.sync(snapshot);
         let mut result = None;
 
-        ui.heading("Manage topics");
+        // The "Manage topics" section heading is drawn by the host (Chat settings >
+        // Moderation).
         match &snapshot.selected {
             Some(t) => ui.label(format!(
                 "{} · {}",
