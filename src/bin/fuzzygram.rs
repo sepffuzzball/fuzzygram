@@ -3446,6 +3446,23 @@ impl TelegramApp {
             }
             ui.add_space(6.0);
         }
+        if self.settings_nav.entry_visible("accounts_edit_profile") {
+            ui.label(egui::RichText::new("Profile").strong());
+            ui.weak("Your name, username, bio and photo on Telegram.");
+            let ready = self
+                .sessions
+                .get(&active)
+                .is_some_and(|s| s.state.auth.is_ready());
+            let button = ui
+                .add_enabled(ready, egui::Button::new("Edit profile…"))
+                .on_disabled_hover_text("Available once this account is signed in.");
+            if button.clicked()
+                && let Some(session) = self.sessions.get_mut(&active)
+            {
+                session.open_profile_editor();
+            }
+            ui.add_space(6.0);
+        }
         if self.settings_nav.entry_visible("account_order") {
             ui.label(egui::RichText::new("Account order").strong());
             let pos = self.registry.slots().iter().position(|s| s.id == active);
@@ -4904,6 +4921,18 @@ impl eframe::App for TelegramApp {
             self.error_screen(ctx);
         }
         self.settings_ui(ctx);
+        // The own-profile editor is drawn after Settings so it stacks above it when
+        // opened from Settings > Accounts, and independently of the chat view (it works
+        // with no chat selected and in the narrow layout). Skipped on the frame the rail
+        // switched accounts, like the panels above.
+        if !rail_switched {
+            let active = self.registry.active();
+            if let Some(session) = self.sessions.get_mut(&active)
+                && session.state.auth.is_ready()
+            {
+                session.profile_editor_ui(ctx);
+            }
+        }
         self.remove_confirm_ui(ctx);
         // Drain any alias edits staged by a contact-profile window this frame and apply
         // them to the shared privacy prefs (after render, per the host/outbox pattern).

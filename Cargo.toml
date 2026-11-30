@@ -125,8 +125,9 @@ ksni = { version = "0.3.8", optional = true, default-features = false, features 
 # stack and GTK) and enable only the portal backend, whose blocking call runs on
 # our own worker thread via `FileDialog::pick_file()`. The portal backend drives
 # its own pollster runtime and talks D-Bus directly, so it adds no tokio/async-
-# std/zbus runtime and no new zbus version; the only new crate added to the
-# lockfile is `rfd` itself (plus its tiny `pollster` shim). Optional and Linux-
+# std/zbus runtime and no new zbus version. The new lockfile crates are `rfd`
+# itself, its tiny `pollster` shim, and `objc2-uniform-type-identifiers` 0.3,
+# which rfd pulls in only on macOS targets. Optional and Linux-
 # only, gated by the `desktop` feature; user-facing failure text never leaks a
 # path. A desktop environment without a compliant portal fails the dialog cleanly
 # (the photo flow reports it as a failure status).

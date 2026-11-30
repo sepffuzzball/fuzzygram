@@ -200,6 +200,14 @@ struct AlertDraft {
     is_regex: bool,
     case_sensitive: bool,
 }
+/// The inline confirm rows of the own-profile window.
+#[derive(Debug, Default, Clone, Copy)]
+struct ProfileEditorConfirm {
+    /// "Discard changes?" is showing (Close/Esc with an edited draft).
+    discard: bool,
+    /// "Remove your profile photo?" is showing.
+    remove_photo: bool,
+}
 /// The open "Chat settings" modal: which chat it belongs to and the active tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ChatSettingsState {
@@ -1937,8 +1945,14 @@ pub struct TelegramSession {
     /// pick is in flight. Account-scoped: dropped on auth/account reset or editor close.
     profile_photo_pick: Option<PhotoPick>,
     /// The live status of the profile-photo pipeline (for a window placeholder).
-    #[allow(dead_code)] // read by the profile window (step B); kept as session state.
     profile_photo_status: Option<PhotoStatus>,
+    /// Inline confirm rows of the own-profile window ("Discard changes?", "Remove your
+    /// profile photo?"). Reset whenever the editor is (re)opened.
+    profile_editor_confirm: ProfileEditorConfirm,
+    /// Rects painted by the own-profile window and the sidebar self avatar last frame
+    /// (test-only, so a test can click them).
+    #[cfg(test)]
+    profile_editor_rects: HashMap<&'static str, egui::Rect>,
     /// The in-progress "Local alias" text for the contact-profile window. Kept as a
     /// session field (not the profile state) so it never resets while the user types;
     /// it is re-seeded only when the profiled contact changes.
@@ -2657,6 +2671,9 @@ impl TelegramSession {
             profile_editor: None,
             profile_photo_pick: None,
             profile_photo_status: None,
+            profile_editor_confirm: ProfileEditorConfirm::default(),
+            #[cfg(test)]
+            profile_editor_rects: HashMap::new(),
             contact_alias_edit: String::new(),
             contact_alias_edit_user: None,
             archive: super::archive::ArchiveCoordinator::new(),
@@ -9598,7 +9615,15 @@ impl TelegramSession {
     }
     /// Handle drag-and-drop of local files onto the composer, and set the drop-overlay
     /// flag (only while a chat is open and authorized).
+    ///
+    /// While the own-profile editor is open it owns every file drop (see
+    /// [`Self::profile_editor_ui`]), so the composer neither shows its overlay nor stages
+    /// an attachment.
     fn handle_composer_drop(&mut self, ui: &egui::Ui) {
+        if self.profile_editor.is_some() {
+            self.drop_overlay = false;
+            return;
+        }
         let ctx = ui.ctx();
         let hovered = ctx.input(|i| !i.raw.hovered_files.is_empty());
         self.drop_overlay = hovered && self.compose_surface_ready();
@@ -13159,14 +13184,12 @@ impl TelegramSession {
     // ---------------------------------------------------------------- profile editor
     /// The path where a cropped profile-photo upload is written before it is sent. Lives in
     /// the session's own (per-account) data directory, never a shared temp dir.
-    #[allow(dead_code)] // consumed by the profile window (step B).
     pub fn profile_photo_upload_path(&self) -> std::path::PathBuf {
         self.session_dir.join("profile_photo_upload.jpg")
     }
     /// Open the own-profile editor. No-op unless auth is ready and both the self id and the
     /// self profile (or the cached user record) are known. Sends the initial
     /// `getUserFullInfo` request for the bio.
-    #[allow(dead_code)] // set up for step B; not yet consumed.
     pub fn open_profile_editor(&mut self) {
         if !self.state.auth.is_ready() || self.profile_editor.is_some() {
             return;
@@ -13184,12 +13207,12 @@ impl TelegramSession {
         let (editor, commands) =
             super::profile_edit::ProfileEditor::open(self_id, &me, self.epoch, Instant::now());
         self.profile_editor = Some(editor);
+        self.profile_editor_confirm = ProfileEditorConfirm::default();
         for command in commands {
             self.client.send(command);
         }
     }
     /// Close the own-profile editor (and drop any in-flight profile-photo pick).
-    #[allow(dead_code)] // consumed by the profile window (step B).
     pub fn close_profile_editor(&mut self) {
         self.profile_editor = None;
         self.clear_profile_photo_flow();
@@ -13200,12 +13223,23 @@ impl TelegramSession {
         self.profile_photo_pick = None;
         self.profile_photo_status = None;
     }
+    /// Whether a new profile-photo pick must not start: the editor is closed, a pick is
+    /// already running, or a `setProfilePhoto` upload is still in flight (a new crop would
+    /// overwrite the upload file TDLib is still reading).
+    fn profile_photo_busy(&self) -> bool {
+        match &self.profile_editor {
+            None => true,
+            Some(editor) => {
+                self.profile_photo_pick.is_some()
+                    || editor.in_flight(super::profile_edit::SaveField::Photo)
+            }
+        }
+    }
     /// Start choosing a profile photo via the native file dialog. No-op unless the
-    /// profile editor is open and no pick is already running. Runs on a worker
-    /// thread; the result is drained in [`Self::poll`].
-    #[allow(dead_code)] // consumed by the profile window (step B).
+    /// profile editor is open, no pick is already running and no upload is in flight.
+    /// Runs on a worker thread; the result is drained in [`Self::poll`].
     pub fn choose_profile_photo(&mut self) {
-        if self.profile_editor.is_none() || self.profile_photo_pick.is_some() {
+        if self.profile_photo_busy() {
             return;
         }
         let dst = self.profile_photo_upload_path();
@@ -13213,11 +13247,11 @@ impl TelegramSession {
         self.profile_photo_status = Some(PhotoStatus::Choosing);
     }
     /// Stage a profile-photo crop from a file the user dropped onto the profile window.
-    /// No-op unless the profile editor is open and no pick is already running. Only
-    /// jpg/jpeg/png/webp/gif (case-insensitive) are accepted; anything else is ignored.
-    #[allow(dead_code)] // consumed by the profile window (step B).
+    /// No-op unless the profile editor is open, no pick is already running and no upload
+    /// is in flight. Only jpg/jpeg/png/webp/gif (case-insensitive) are accepted; anything
+    /// else is ignored.
     pub fn profile_photo_from_dropped(&mut self, path: &std::path::Path) {
-        if self.profile_editor.is_none() || self.profile_photo_pick.is_some() {
+        if self.profile_photo_busy() {
             return;
         }
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
@@ -13257,12 +13291,11 @@ impl TelegramSession {
         }
     }
     /// Mutable access to the open profile editor, for the profile window (step B).
-    #[allow(dead_code)] // set up for step B; not yet consumed.
+    #[cfg(test)]
     pub fn profile_editor_mut(&mut self) -> Option<&mut super::profile_edit::ProfileEditor> {
         self.profile_editor.as_mut()
     }
     /// The own profile photo id, if the own profile positively reports one.
-    #[allow(dead_code)] // set up for step B; not yet consumed.
     pub fn self_profile_photo_id(&self) -> Option<i64> {
         self.self_profile.as_ref().and_then(|p| p.profile_photo_id)
     }
@@ -13280,7 +13313,6 @@ impl TelegramSession {
         }
     }
     /// Delete the current profile photo (using the own profile photo id), if one is known.
-    #[allow(dead_code)] // set up for step B; not yet consumed.
     pub fn delete_profile_photo(&mut self) {
         let Some(photo_id) = self.self_profile_photo_id() else {
             return;
@@ -13293,7 +13325,6 @@ impl TelegramSession {
     }
     /// Send the changed profile fields (name/username/bio) via the editor and dispatch the
     /// resulting requests.
-    #[allow(dead_code)] // set up for step B; not yet consumed.
     pub fn save_profile(&mut self) {
         if let Some(editor) = &mut self.profile_editor {
             for command in editor.save(Instant::now()) {
@@ -13307,6 +13338,318 @@ impl TelegramSession {
             let commands = editor.tick(Instant::now());
             for command in commands {
                 self.client.send(command);
+            }
+        }
+    }
+    /// The own-profile "Edit profile" modal. A no-op while the editor is closed. The host
+    /// calls this every frame for the active, ready session, independent of the chat
+    /// view, so it also owns file drops while open (the composer yields, see
+    /// [`Self::handle_composer_drop`]). Click-outside never closes it; Esc and Close ask
+    /// before discarding an edited draft.
+    pub fn profile_editor_ui(&mut self, ctx: &egui::Context) {
+        use super::profile_edit::{
+            BIO_MAX, SaveField, UsernameCheck, validate_bio, validate_first_name,
+            validate_last_name, validate_username,
+        };
+        if self.profile_editor.is_none() {
+            return;
+        }
+        let Some(self_id) = self.self_user_id() else {
+            return;
+        };
+        // A dropped image goes to the profile photo (first file only).
+        let dropped = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()));
+        if let Some(path) = dropped {
+            self.profile_photo_from_dropped(&path);
+        }
+        let palette = self.palette;
+        let photo_id = self.self_profile_photo_id();
+        let picking = self.profile_photo_pick.is_some();
+        let pick_status = match &self.profile_photo_status {
+            Some(PhotoStatus::Choosing) => Some(("Opening file chooser…".to_string(), false)),
+            Some(PhotoStatus::Processing) => Some(("Preparing photo…".to_string(), false)),
+            Some(PhotoStatus::Failed(m)) => Some((m.clone(), true)),
+            None => None,
+        };
+        let mut confirm = self.profile_editor_confirm;
+        let mut choose = false;
+        let mut remove = false;
+        let mut save = false;
+        let mut close = false;
+        let mut discard = false;
+        let mut username_edited = false;
+        let mut rects: Vec<(&'static str, egui::Rect)> = Vec::new();
+        let modal = egui::Modal::new(egui::Id::new("profile-editor")).show(ctx, |ui| {
+            ui.set_max_width(420.0);
+            ui.heading("Edit profile");
+            ui.add_space(6.0);
+            let Some(editor) = self.profile_editor.as_ref() else {
+                return;
+            };
+            let photo_in_flight = editor.in_flight(SaveField::Photo);
+            let delete_in_flight = editor.in_flight(SaveField::DeletePhoto);
+            let photo_busy = photo_in_flight || delete_in_flight;
+            let photo_error = editor
+                .error(SaveField::Photo)
+                .or(editor.error(SaveField::DeletePhoto))
+                .map(str::to_string);
+            // ---- photo row
+            ui.horizontal(|ui| {
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(96.0, 96.0), egui::Sense::hover());
+                self.paint_avatar(ui, AvatarTarget::User(self_id), rect.center(), 48.0);
+                if !self.privacy().sfw_mode {
+                    let file_id = self
+                        .state
+                        .users
+                        .get(&self_id)
+                        .and_then(|u| u.avatar.as_ref())
+                        .map(|a| a.file_id);
+                    self.ensure_avatar(AvatarTarget::User(self_id), file_id, raster::AUTO_PRIORITY);
+                }
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    let change =
+                        ui.add_enabled(!picking && !photo_busy, egui::Button::new("Change photo…"));
+                    rects.push(("change_photo", change.rect));
+                    if change.clicked() {
+                        choose = true;
+                    }
+                    if photo_id.is_some() {
+                        if confirm.remove_photo {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Remove your profile photo?");
+                                if ui
+                                    .add_enabled(!photo_busy, egui::Button::new("Remove"))
+                                    .clicked()
+                                {
+                                    remove = true;
+                                    confirm.remove_photo = false;
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    confirm.remove_photo = false;
+                                }
+                            });
+                        } else if ui
+                            .add_enabled(!photo_busy, egui::Button::new("Remove photo"))
+                            .clicked()
+                        {
+                            confirm.remove_photo = true;
+                        }
+                    }
+                    ui.weak("Or drop an image here. It is cropped to a square.");
+                    let status = if photo_in_flight {
+                        Some(("Uploading…".to_string(), false))
+                    } else if delete_in_flight {
+                        Some(("Removing…".to_string(), false))
+                    } else {
+                        pick_status.clone()
+                    };
+                    if let Some((text, is_error)) = status {
+                        if is_error {
+                            ui.colored_label(palette.error, text);
+                        } else {
+                            ui.weak(text);
+                        }
+                    }
+                    if let Some(message) = &photo_error {
+                        ui.colored_label(palette.error, message);
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            ui.separator();
+            // ---- fields
+            let Some(editor) = self.profile_editor.as_mut() else {
+                return;
+            };
+            let original = editor.original().clone();
+            let bio_loaded = editor.bio_loaded();
+            let check = editor.username_check().clone();
+            let name_error = editor.error(SaveField::Name).map(str::to_string);
+            let username_error = editor.error(SaveField::Username).map(str::to_string);
+            let bio_error = editor.error(SaveField::Bio).map(str::to_string);
+            let saving = editor.in_flight(SaveField::Name)
+                || editor.in_flight(SaveField::Username)
+                || editor.in_flight(SaveField::Bio);
+            let field_width = 260.0;
+            let error_line = |ui: &mut egui::Ui, message: Option<&str>| {
+                if let Some(message) = message {
+                    ui.colored_label(palette.error, message);
+                }
+            };
+            let draft = editor.draft_mut();
+            egui::Grid::new("profile-editor-fields")
+                .num_columns(2)
+                .spacing([12.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("First name");
+                    ui.vertical(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut draft.first_name)
+                                .desired_width(field_width),
+                        );
+                        if draft.first_name != original.first_name {
+                            error_line(ui, validate_first_name(&draft.first_name).err());
+                        }
+                        error_line(ui, name_error.as_deref());
+                    });
+                    ui.end_row();
+                    ui.label("Last name");
+                    ui.vertical(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut draft.last_name)
+                                .desired_width(field_width),
+                        );
+                        if draft.last_name != original.last_name {
+                            error_line(ui, validate_last_name(&draft.last_name).err());
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Username");
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            ui.weak("@");
+                            username_edited = ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut draft.username)
+                                        .desired_width(field_width - 14.0),
+                                )
+                                .changed();
+                        });
+                        let local = (draft.username != original.username)
+                            .then(|| validate_username(&draft.username).err())
+                            .flatten();
+                        if let Some(message) = local {
+                            error_line(ui, Some(message));
+                        } else {
+                            match &check {
+                                UsernameCheck::Checking => {
+                                    ui.weak("Checking…");
+                                }
+                                UsernameCheck::Available => {
+                                    ui.colored_label(palette.accent, "Available");
+                                }
+                                UsernameCheck::Occupied => {
+                                    error_line(ui, Some("That username is taken."));
+                                }
+                                UsernameCheck::Invalid => {
+                                    error_line(ui, Some("That username is not valid."));
+                                }
+                                UsernameCheck::Unavailable(m) => error_line(ui, Some(m)),
+                                UsernameCheck::Idle | UsernameCheck::Pending => {}
+                            }
+                        }
+                        error_line(ui, username_error.as_deref());
+                    });
+                    ui.end_row();
+                    ui.label("Bio");
+                    ui.vertical(|ui| {
+                        ui.add_enabled(
+                            bio_loaded,
+                            egui::TextEdit::multiline(&mut draft.bio)
+                                .desired_rows(3)
+                                .desired_width(field_width)
+                                .hint_text(if bio_loaded { "" } else { "Loading…" }),
+                        );
+                        let count = draft.bio.chars().count();
+                        let counter = format!("{count}/{BIO_MAX}");
+                        if count > BIO_MAX {
+                            ui.colored_label(palette.error, counter);
+                        } else {
+                            ui.weak(counter);
+                        }
+                        if draft.bio != original.bio {
+                            error_line(ui, validate_bio(&draft.bio).err());
+                        }
+                        error_line(ui, bio_error.as_deref());
+                    });
+                    ui.end_row();
+                });
+            let dirty = *draft != original;
+            if username_edited {
+                editor.on_username_edited(Instant::now());
+            }
+            let can_save = editor.can_save();
+            let saved = editor.last_saved() && !dirty;
+            // ---- footer
+            ui.add_space(6.0);
+            ui.separator();
+            if confirm.discard {
+                egui::Frame::new()
+                    .fill(palette.raised)
+                    .stroke(egui::Stroke::new(1.0_f32, palette.border))
+                    .corner_radius(control_radius())
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Discard changes?");
+                            let d = ui.button("Discard");
+                            rects.push(("discard", d.rect));
+                            if d.clicked() {
+                                discard = true;
+                            }
+                            if ui.button("Keep editing").clicked() {
+                                confirm.discard = false;
+                            }
+                        });
+                    });
+                ui.add_space(4.0);
+            }
+            ui.horizontal(|ui| {
+                let label = if saving { "Saving…" } else { "Save" };
+                let s = ui.add_enabled(can_save, egui::Button::new(label));
+                rects.push(("save", s.rect));
+                if s.clicked() {
+                    save = true;
+                }
+                let c = ui.button("Close");
+                rects.push(("close", c.rect));
+                if c.clicked() {
+                    close = true;
+                }
+                if saved {
+                    ui.weak("Saved");
+                }
+            });
+        });
+        #[cfg(test)]
+        {
+            for (key, rect) in &rects {
+                self.profile_editor_rects.insert(key, *rect);
+            }
+        }
+        let _ = &rects;
+        // Only Esc counts: `should_close` is also true for a backdrop click, which must
+        // never discard typing.
+        let escape = modal.should_close() && ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        if escape && confirm.discard {
+            confirm.discard = false;
+        } else if escape {
+            close = true;
+        }
+        self.profile_editor_confirm = confirm;
+        if choose {
+            self.choose_profile_photo();
+        }
+        if remove {
+            self.delete_profile_photo();
+        }
+        if save {
+            self.save_profile();
+        }
+        if discard {
+            self.close_profile_editor();
+        } else if close {
+            let dirty = self
+                .profile_editor
+                .as_ref()
+                .is_some_and(|e| e.draft() != e.original());
+            if dirty {
+                self.profile_editor_confirm.discard = true;
+            } else {
+                self.close_profile_editor();
             }
         }
     }
@@ -14349,10 +14692,22 @@ impl TelegramSession {
             ui.spacing_mut().item_spacing.x = 4.0;
             if ready && let Some(uid) = self.self_user_id() {
                 let (rect, resp) =
-                    ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
+                    ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
                 self.paint_avatar(ui, AvatarTarget::User(uid), rect.center(), 12.0);
-                if let Some(label) = self.self_label() {
-                    resp.on_hover_text(label);
+                #[cfg(test)]
+                {
+                    self.profile_editor_rects.insert("sidebar_avatar", rect);
+                }
+                let hover = match self.self_label() {
+                    Some(label) => format!("{label}\nEdit profile"),
+                    None => "Edit profile".to_string(),
+                };
+                if resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(hover)
+                    .clicked()
+                {
+                    self.open_profile_editor();
                 }
                 if !self.privacy().sfw_mode {
                     let file_id = self
@@ -28369,6 +28724,245 @@ mod tests {
         session.profile_photo_from_dropped(Path::new("/tmp/photo.png"));
         assert!(session.profile_photo_pick.is_some());
         assert_eq!(session.profile_photo_status, Some(PhotoStatus::Processing));
+    }
+    // ------------------------------------------------------------ own-profile window
+    /// Run one headless frame on a shared context: the chat list (sidebar header) or the
+    /// chat view, then the own-profile window exactly as the host draws it. Returns every
+    /// text string the frame painted.
+    fn run_profile_frame(
+        ctx: &egui::Context,
+        session: &mut TelegramSession,
+        events: Vec<egui::Event>,
+        dropped_files: Vec<egui::DroppedFile>,
+        chat_view: bool,
+    ) -> String {
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 800.0),
+                )),
+                events,
+                dropped_files,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if chat_view {
+                        session.chat_view_ui(ui);
+                    } else {
+                        session.chat_list_ui(ui);
+                    }
+                });
+                session.profile_editor_ui(ctx);
+            },
+        );
+        fn collect(shape: &egui::epaint::Shape, out: &mut String) {
+            match shape {
+                egui::epaint::Shape::Text(ts) if !ts.galley.job.text.is_empty() => {
+                    out.push_str(&ts.galley.job.text);
+                    out.push('\n');
+                }
+                egui::epaint::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        collect(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = String::new();
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut out);
+        }
+        out
+    }
+    /// Warm up the profile window (a modal paints its text once its layout settles) and
+    /// return the last frame's text.
+    fn settle_profile_window(ctx: &egui::Context, session: &mut TelegramSession) -> String {
+        let mut text = String::new();
+        for _ in 0..3 {
+            text = run_profile_frame(ctx, session, vec![], vec![], false);
+        }
+        text
+    }
+    fn profile_rect(session: &TelegramSession, key: &str) -> egui::Rect {
+        *session
+            .profile_editor_rects
+            .get(key)
+            .unwrap_or_else(|| panic!("{key} was painted"))
+    }
+    /// Clicking the sidebar self avatar opens the own-profile editor.
+    #[test]
+    fn sidebar_self_avatar_click_opens_profile_editor() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        establish_identity(&mut session, &handle);
+        let ctx = egui::Context::default();
+        settle_profile_window(&ctx, &mut session);
+        assert!(session.profile_editor.is_none());
+        let rect = profile_rect(&session, "sidebar_avatar");
+        let _ = run_profile_frame(&ctx, &mut session, click_at(rect.center()), vec![], false);
+        assert!(
+            session.profile_editor.is_some(),
+            "the avatar click opens it"
+        );
+    }
+    /// The window paints its heading, fields and actions; "Remove photo" only when the
+    /// own profile reports a photo id.
+    #[test]
+    fn profile_editor_paints_fields_and_gates_remove_photo() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        establish_identity(&mut session, &handle);
+        let ctx = egui::Context::default();
+        assert!(!settle_profile_window(&ctx, &mut session).contains("Edit profile\n"));
+        session.open_profile_editor();
+        let text = settle_profile_window(&ctx, &mut session);
+        for label in [
+            "Edit profile",
+            "First name",
+            "Username",
+            "Bio",
+            "Change photo",
+            "Save",
+        ] {
+            assert!(text.contains(label), "{label:?} missing: {text}");
+        }
+        assert!(!text.contains("Remove photo"), "no photo id: {text}");
+        session
+            .self_profile
+            .as_mut()
+            .expect("own profile known")
+            .profile_photo_id = Some(42);
+        let text = settle_profile_window(&ctx, &mut session);
+        assert!(text.contains("Remove photo"), "photo id known: {text}");
+    }
+    /// Editing the first name and clicking Save sends exactly one `setName`.
+    #[test]
+    fn profile_editor_save_click_sends_one_set_name() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        establish_identity(&mut session, &handle);
+        session.open_profile_editor();
+        session.profile_editor_mut().unwrap().draft_mut().first_name = "Grace".to_string();
+        let ctx = egui::Context::default();
+        settle_profile_window(&ctx, &mut session);
+        let rect = profile_rect(&session, "save");
+        let _ = run_profile_frame(&ctx, &mut session, click_at(rect.center()), vec![], false);
+        let set_names = handle.sent_bodies_of_type("setName");
+        assert_eq!(set_names.len(), 1, "exactly one setName");
+        assert_eq!(set_names[0]["first_name"], "Grace");
+        let text = settle_profile_window(&ctx, &mut session);
+        assert!(text.contains("Saving…"), "in-flight label: {text}");
+        assert_eq!(handle.sent_bodies_of_type("setName").len(), 1);
+    }
+    /// Close with an edited draft asks first and keeps the editor; Discard closes it.
+    #[test]
+    fn profile_editor_close_with_changes_asks_then_discards() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        establish_identity(&mut session, &handle);
+        session.open_profile_editor();
+        session.profile_editor_mut().unwrap().draft_mut().last_name = "Hopper".to_string();
+        let ctx = egui::Context::default();
+        settle_profile_window(&ctx, &mut session);
+        let rect = profile_rect(&session, "close");
+        let _ = run_profile_frame(&ctx, &mut session, click_at(rect.center()), vec![], false);
+        assert!(
+            session.profile_editor.is_some(),
+            "an edited draft stays open"
+        );
+        let text = settle_profile_window(&ctx, &mut session);
+        assert!(text.contains("Discard changes?"), "confirm shown: {text}");
+        let rect = profile_rect(&session, "discard");
+        let _ = run_profile_frame(&ctx, &mut session, click_at(rect.center()), vec![], false);
+        assert!(
+            session.profile_editor.is_none(),
+            "Discard closes the editor"
+        );
+    }
+    /// Close with an unchanged draft closes at once.
+    #[test]
+    fn profile_editor_close_without_changes_closes() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        establish_identity(&mut session, &handle);
+        session.open_profile_editor();
+        let ctx = egui::Context::default();
+        settle_profile_window(&ctx, &mut session);
+        let rect = profile_rect(&session, "close");
+        let _ = run_profile_frame(&ctx, &mut session, click_at(rect.center()), vec![], false);
+        assert!(session.profile_editor.is_none());
+    }
+    /// While a `setProfilePhoto` upload is in flight, no new pick (dialog or drop) may
+    /// start, so a new crop can never overwrite the file TDLib is still uploading.
+    #[test]
+    fn profile_photo_pick_blocked_while_upload_in_flight() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        establish_identity(&mut session, &handle);
+        session.open_profile_editor();
+        session.begin_profile_photo_upload(Path::new("/tmp/profile_photo_upload.jpg"));
+        assert!(
+            session
+                .profile_editor
+                .as_ref()
+                .unwrap()
+                .in_flight(super::super::profile_edit::SaveField::Photo)
+        );
+        session.choose_profile_photo();
+        assert!(session.profile_photo_pick.is_none(), "dialog pick blocked");
+        session.profile_photo_from_dropped(Path::new("/tmp/photo.png"));
+        assert!(session.profile_photo_pick.is_none(), "dropped pick blocked");
+        assert!(session.profile_photo_status.is_none());
+    }
+    /// With the editor open, a dropped image goes to the profile photo and the composer
+    /// stages nothing (without the editor, the same drop reaches the composer).
+    #[test]
+    fn dropped_image_goes_to_profile_editor_not_composer() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        session.open_chat(5);
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let _ = run_profile_frame(&ctx, &mut session, vec![], vec![], true);
+        }
+        let drop = || {
+            vec![egui::DroppedFile {
+                path: Some(PathBuf::from("/nonexistent/fz-drop/photo.png")),
+                ..Default::default()
+            }]
+        };
+        // Control: with the editor closed the composer takes the drop.
+        let _ = run_profile_frame(&ctx, &mut session, vec![], drop(), true);
+        assert_eq!(
+            session.classify_in_flight, 1,
+            "the composer consumed the drop"
+        );
+        assert!(session.profile_photo_pick.is_none());
+        session.classify_in_flight = 0;
+        session.open_profile_editor();
+        let _ = run_profile_frame(&ctx, &mut session, vec![], drop(), true);
+        assert!(
+            session.profile_photo_pick.is_some(),
+            "a profile pick started"
+        );
+        assert_eq!(session.profile_photo_status, Some(PhotoStatus::Processing));
+        assert_eq!(
+            session.classify_in_flight, 0,
+            "the composer did not classify"
+        );
+        assert!(session.compose_media.draft().items().is_empty());
+        assert!(!session.drop_overlay);
     }
     /// A cached avatar decoded from a stale file id must be invalidated and re-requested
     /// for the current file, never left showing the old texture.

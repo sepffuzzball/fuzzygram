@@ -18,7 +18,6 @@ use crate::telegram::profile_edit::square_crop_to_jpeg;
 
 /// The outcome of a background profile-photo pick/crop.
 #[derive(Debug, PartialEq, Eq)]
-#[allow(dead_code)] // constructed only once the profile window (step B) reaches this picker.
 pub(crate) enum PhotoPickResult {
     /// The user dismissed the dialog (or the picker was closed before it completed).
     Cancelled,
@@ -36,7 +35,6 @@ pub(crate) enum PhotoPickResult {
 /// The live status of the profile-photo pipeline, used by the profile window to
 /// show a placeholder while a photo is being chosen or processed.
 #[derive(Debug, PartialEq, Eq)]
-#[allow(dead_code)] // `Choosing`/`Processing` are set only by the profile window (step B).
 pub(crate) enum PhotoStatus {
     /// The native file dialog is open.
     Choosing,
@@ -59,7 +57,6 @@ impl PhotoPick {
     /// Open the native file dialog on a background thread, then center-crop the
     /// picked image to a square JPEG at `dst`. Returns immediately; call
     /// [`PhotoPick::try_recv`] to poll for completion.
-    #[allow(dead_code)] // entered via `choose_profile_photo` (profile window, step B).
     pub fn start(dst: PathBuf) -> Self {
         let (tx, rx) = channel();
         std::thread::spawn(move || {
@@ -80,7 +77,6 @@ impl PhotoPick {
     /// Skip the dialog and center-crop `src` to a square JPEG at `dst`. Used for
     /// a file the user dropped onto the profile window. Runs the crop on a worker
     /// thread exactly like [`PhotoPick::start`], so the UI thread never blocks.
-    #[allow(dead_code)] // entered via `profile_photo_from_dropped` (profile window, step B).
     pub fn start_from_file(src: PathBuf, dst: PathBuf) -> Self {
         let (tx, rx) = channel();
         std::thread::spawn(move || {
@@ -103,7 +99,6 @@ impl PhotoPick {
     }
 }
 
-#[allow(dead_code)] // reached only through `start`/`start_from_file` above.
 fn crop_to_jpeg(src: &std::path::Path, dst: &std::path::Path) -> PhotoPickResult {
     match square_crop_to_jpeg(src, dst) {
         Ok((width, height)) => PhotoPickResult::Ready {

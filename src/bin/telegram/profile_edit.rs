@@ -19,19 +19,14 @@ use crate::telegram::compose_media::input_file_local;
 use crate::telegram::model::UserInfo;
 
 /// Maximum first-name length (in chars, after trimming).
-#[allow(dead_code)] // consumed by step B's own-profile window.
 pub const FIRST_NAME_MAX: usize = 64;
 /// Maximum last-name length (in chars, after trimming).
-#[allow(dead_code)] // consumed by step B's own-profile window.
 pub const LAST_NAME_MAX: usize = 64;
 /// Maximum bio length (in chars).
-#[allow(dead_code)] // consumed by step B's own-profile window.
 pub const BIO_MAX: usize = 70;
 /// Minimum username length (in chars).
-#[allow(dead_code)] // consumed by step B's own-profile window.
 pub const USERNAME_MIN: usize = 5;
 /// Maximum username length (in chars).
-#[allow(dead_code)] // consumed by step B's own-profile window.
 pub const USERNAME_MAX: usize = 32;
 /// How long to wait after the last username edit before checking availability.
 const USERNAME_DEBOUNCE: Duration = Duration::from_millis(500);
@@ -53,7 +48,6 @@ pub(super) fn owns_extra(extra: &str) -> bool {
 
 /// Validate a first name: 1..=64 chars after trimming. Unicode chars are counted as chars,
 /// never as bytes.
-#[allow(dead_code)] // consumed by step B's own-profile window.
 pub fn validate_first_name(s: &str) -> Result<(), &'static str> {
     let chars = s.trim().chars().count();
     if chars == 0 {
@@ -66,7 +60,6 @@ pub fn validate_first_name(s: &str) -> Result<(), &'static str> {
 }
 
 /// Validate a last name: 0..=64 chars after trimming. An empty last name is allowed.
-#[allow(dead_code)] // consumed by step B's own-profile window.
 pub fn validate_last_name(s: &str) -> Result<(), &'static str> {
     let chars = s.trim().chars().count();
     if chars > LAST_NAME_MAX {
@@ -77,7 +70,6 @@ pub fn validate_last_name(s: &str) -> Result<(), &'static str> {
 }
 
 /// Validate a bio: 0..=70 chars. An empty bio is allowed.
-#[allow(dead_code)] // consumed by step B's own-profile window.
 pub fn validate_bio(s: &str) -> Result<(), &'static str> {
     if s.chars().count() > BIO_MAX {
         Err("Bio must be 70 characters or fewer.")
@@ -91,7 +83,6 @@ pub fn validate_bio(s: &str) -> Result<(), &'static str> {
 /// An empty username is allowed (it means "remove the current username"). Otherwise the
 /// username must be 5..=32 chars of `[A-Za-z0-9_]`, start with a letter, not end with `_`,
 /// and contain no `__`.
-#[allow(dead_code)] // consumed by step B's own-profile window.
 pub fn validate_username(s: &str) -> Result<(), &'static str> {
     if s.is_empty() {
         return Ok(());
@@ -129,7 +120,6 @@ pub struct ProfileDraft {
 
 /// The current state of a username-availability check.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // some variants are only reachable from step B's UI or tests.
 pub enum UsernameCheck {
     /// No check is needed (username unchanged or not yet edited).
     Idle,
@@ -168,7 +158,6 @@ struct FieldState {
 }
 
 impl FieldState {
-    #[allow(dead_code)] // used only by step B's save/photo entry points (and tests).
     fn begin(&mut self, extra: String) {
         self.in_flight = true;
         self.extra = Some(extra);
@@ -236,7 +225,6 @@ fn clean_bio(s: &str) -> String {
         .collect()
 }
 
-#[allow(dead_code)] // most methods are only reached from step B's UI (or tests).
 impl ProfileEditor {
     /// Open an editor for the account's own profile, seeded from `me`. The bio is not yet
     /// loaded, so the returned commands include a single `getUserFullInfo` request (which
@@ -706,7 +694,6 @@ impl ProfileEditor {
 /// (probed before a full decode). Only the first frame is decoded (a multi-frame source such
 /// as a GIF yields its first frame). Delegates to the `image` crate's JPEG encoder, which is
 /// already available via the `desktop` feature.
-#[allow(dead_code)] // used by step B's photo picker (and tests).
 pub fn square_crop_to_jpeg(src: &Path, dst: &Path) -> Result<(u32, u32), String> {
     const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
     const MAX_SIDE: u32 = 10_000;

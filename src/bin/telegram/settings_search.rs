@@ -148,6 +148,9 @@ const KW_PRIVACY_NOTIFICATION_REDACTION: &[&str] = &[
     "notifications",
     "privacy",
 ];
+const KW_ACCOUNTS_EDIT_PROFILE: &[&str] = &[
+    "profile", "name", "username", "bio", "photo", "avatar", "picture",
+];
 const KW_PRIVACY_LINK_CLEANUP: &[&str] =
     &["link", "tracking", "utm", "params", "cleanup", "privacy"];
 const KW_PRIVACY_FILTERS: &[&str] = &[
@@ -166,7 +169,7 @@ const KW_PRIVACY_KEYWORD_ALERTS: &[&str] =
 ///
 /// The host renders each row by `id`; nothing here depends on how the row is
 /// actually implemented.
-pub static ENTRIES: [SettingEntry; 41] = [
+pub static ENTRIES: [SettingEntry; 42] = [
     // ------------------------------------------------------------- Appearance
     SettingEntry {
         id: "theme",
@@ -246,6 +249,12 @@ pub static ENTRIES: [SettingEntry; 41] = [
         section: SettingsSection::Accounts,
         title: "Account theme",
         keywords: KW_ACCOUNT_THEME,
+    },
+    SettingEntry {
+        id: "accounts_edit_profile",
+        section: SettingsSection::Accounts,
+        title: "Edit profile",
+        keywords: KW_ACCOUNTS_EDIT_PROFILE,
     },
     SettingEntry {
         id: "account_order",
