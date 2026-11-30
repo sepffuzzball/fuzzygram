@@ -1929,6 +1929,9 @@ pub struct TelegramSession {
     /// auth/account/scope change; never touches `composer` (no text draft loss).
     poll_compose: Option<PollCompose>,
     contact_profile: Option<super::contact_profile::Profile>,
+    /// The own-profile editor coordinator, if the profile window is open. `None` while
+    /// closed, before auth, or across an auth/account change.
+    profile_editor: Option<super::profile_edit::ProfileEditor>,
     /// The in-progress "Local alias" text for the contact-profile window. Kept as a
     /// session field (not the profile state) so it never resets while the user types;
     /// it is re-seeded only when the profiled contact changes.
@@ -2641,6 +2644,7 @@ impl TelegramSession {
             drawer_packs: drawer_packs::DrawerPacksState::new(FolderId::from_raw(0)),
             poll_compose: None,
             contact_profile: None,
+            profile_editor: None,
             contact_alias_edit: String::new(),
             contact_alias_edit_user: None,
             archive: super::archive::ArchiveCoordinator::new(),
@@ -3861,6 +3865,9 @@ impl TelegramSession {
         // and the AV/YouTube players are polled each frame while open.
         let cmds = self.compose_media.tick(now);
         self.route_compose_commands(cmds);
+        // Advance the own-profile editor clock: the username availability debounce fires
+        // one correlated checkChatUsername once the 500 ms window elapses.
+        self.profile_editor_tick();
         // Stage any completed background media classifications (ffprobe on a worker thread)
         // into the live draft; results are dropped if the auth/account epoch or open chat
         // changed before they landed.
@@ -4166,6 +4173,7 @@ impl TelegramSession {
             self.chat_mute.cancel();
             self.chat_mute.reset_status();
             self.contact_profile = None;
+            self.profile_editor = None;
             self.cancel_poll_compose();
             // An account identity change scopes the media controllers to the new account:
             // re-arm them under a fresh epoch and close any open player surface.
@@ -8340,6 +8348,7 @@ impl TelegramSession {
                     self.chat_mute.cancel();
                     self.chat_mute.reset_status();
                     self.contact_profile = None;
+                    self.profile_editor = None;
                     self.clear_favorite_thumbs();
                     self.reset_drawer_previews();
                     self.reset_drawer_gestures();
@@ -8578,7 +8587,16 @@ impl TelegramSession {
             TgEvent::LoadChatsOk { extra } => self.apply_load_chats_ok(&extra),
             TgEvent::LoadChatsError { extra, code } => self.apply_load_chats_error(&extra, code),
             TgEvent::User { user_id, info } => {
-                self.state.users.insert(user_id, info);
+                self.state.users.insert(user_id, info.clone());
+                // A fresh update for the own account refreshes the displayed self-label and
+                // any open profile editor, so an external change never goes stale until
+                // restart.
+                if self.identity.map(|a| a.as_i64()) == Some(user_id) {
+                    self.self_profile = Some(info.clone());
+                    if let Some(editor) = &mut self.profile_editor {
+                        editor.sync_from_user(&info);
+                    }
+                }
             }
             TgEvent::Me {
                 account,
@@ -8610,6 +8628,14 @@ impl TelegramSession {
                     && self.selected_chat == Some(profile.chat)
                 {
                     profile.apply(&raw, Instant::now());
+                }
+            }
+            TgEvent::ProfileEdit(raw) => {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+                    && let Some(extra) = v.get("@extra").and_then(serde_json::Value::as_str)
+                    && let Some(editor) = &mut self.profile_editor
+                {
+                    editor.apply(extra, &v);
                 }
             }
             TgEvent::ScheduledQueue(raw) => {
@@ -13090,6 +13116,98 @@ impl TelegramSession {
             label = label.chars().take(64).collect();
         }
         Some(label)
+    }
+    // ---------------------------------------------------------------- profile editor
+    /// The path where a cropped profile-photo upload is written before it is sent. Lives in
+    /// the session's own (per-account) data directory, never a shared temp dir.
+    #[allow(dead_code)] // set up for step B; not yet consumed.
+    pub fn profile_photo_upload_path(&self) -> std::path::PathBuf {
+        self.session_dir.join("profile_photo_upload.jpg")
+    }
+    /// Open the own-profile editor. No-op unless auth is ready and both the self id and the
+    /// self profile (or the cached user record) are known. Sends the initial
+    /// `getUserFullInfo` request for the bio.
+    #[allow(dead_code)] // set up for step B; not yet consumed.
+    pub fn open_profile_editor(&mut self) {
+        if !self.state.auth.is_ready() || self.profile_editor.is_some() {
+            return;
+        }
+        let Some(self_id) = self.self_user_id() else {
+            return;
+        };
+        let Some(me) = self
+            .self_profile
+            .clone()
+            .or_else(|| self.state.users.get(&self_id).cloned())
+        else {
+            return;
+        };
+        let (editor, commands) =
+            super::profile_edit::ProfileEditor::open(self_id, &me, self.epoch, Instant::now());
+        self.profile_editor = Some(editor);
+        for command in commands {
+            self.client.send(command);
+        }
+    }
+    /// Close the own-profile editor (and drop any in-flight state).
+    #[allow(dead_code)] // set up for step B; not yet consumed.
+    pub fn close_profile_editor(&mut self) {
+        self.profile_editor = None;
+    }
+    /// Mutable access to the open profile editor, for the profile window (step B).
+    #[allow(dead_code)] // set up for step B; not yet consumed.
+    pub fn profile_editor_mut(&mut self) -> Option<&mut super::profile_edit::ProfileEditor> {
+        self.profile_editor.as_mut()
+    }
+    /// The own profile photo id, if the own profile positively reports one.
+    #[allow(dead_code)] // set up for step B; not yet consumed.
+    pub fn self_profile_photo_id(&self) -> Option<i64> {
+        self.self_profile.as_ref().and_then(|p| p.profile_photo_id)
+    }
+    /// Stage a cropped profile-photo upload: queue `setProfilePhoto` for `path` and send it.
+    /// No-op when the path is not valid UTF-8 or a photo request is already in flight.
+    #[allow(dead_code)] // set up for step B; not yet consumed.
+    pub fn begin_profile_photo_upload(&mut self, path: &std::path::Path) {
+        let Some(editor) = &mut self.profile_editor else {
+            return;
+        };
+        let Some(path) = path.to_str() else {
+            return;
+        };
+        if let Some(command) = editor.set_photo(path, Instant::now()) {
+            self.client.send(command);
+        }
+    }
+    /// Delete the current profile photo (using the own profile photo id), if one is known.
+    #[allow(dead_code)] // set up for step B; not yet consumed.
+    pub fn delete_profile_photo(&mut self) {
+        let Some(photo_id) = self.self_profile_photo_id() else {
+            return;
+        };
+        if let Some(editor) = &mut self.profile_editor
+            && let Some(command) = editor.delete_photo(photo_id, Instant::now())
+        {
+            self.client.send(command);
+        }
+    }
+    /// Send the changed profile fields (name/username/bio) via the editor and dispatch the
+    /// resulting requests.
+    #[allow(dead_code)] // set up for step B; not yet consumed.
+    pub fn save_profile(&mut self) {
+        if let Some(editor) = &mut self.profile_editor {
+            for command in editor.save(Instant::now()) {
+                self.client.send(command);
+            }
+        }
+    }
+    /// Advance the profile-editor clock, sending any debounced username-availability check.
+    fn profile_editor_tick(&mut self) {
+        if let Some(editor) = &mut self.profile_editor {
+            let commands = editor.tick(Instant::now());
+            for command in commands {
+                self.client.send(command);
+            }
+        }
     }
     /// Open the poll-composition modal for the currently selected chat, if it is eligible.
     fn open_poll_compose(&mut self) {
@@ -21488,6 +21606,9 @@ mod tests {
             name: name.to_string(),
             avatar: None,
             username: None,
+            first_name: name.to_string(),
+            last_name: String::new(),
+            profile_photo_id: None,
         }
     }
     /// A fake TDLib client: records sent JSON and lets tests inject events. All
@@ -21730,6 +21851,7 @@ mod tests {
                 name: "Alex".to_string(),
                 avatar: None,
                 username: None,
+                ..Default::default()
             },
         }
     }
@@ -23483,6 +23605,7 @@ mod tests {
                 name: "?".to_string(),
                 avatar: None,
                 username: None,
+                ..Default::default()
             },
         });
         assert!(session.filing.is_none());
@@ -23622,6 +23745,7 @@ mod tests {
                 name: "Alex".to_string(),
                 avatar: None,
                 username: None,
+                ..Default::default()
             },
         });
         session.open_chat(5);
@@ -23767,6 +23891,7 @@ mod tests {
                 name: "Alex".to_string(),
                 avatar: None,
                 username: None,
+                ..Default::default()
             },
         });
         session.open_chat(chat_id);
@@ -24248,6 +24373,7 @@ mod tests {
                 name: "Alex".to_string(),
                 avatar: None,
                 username: None,
+                ..Default::default()
             },
         });
         session.open_chat(5);
@@ -24265,6 +24391,7 @@ mod tests {
                 name: "Peer".into(),
                 avatar: None,
                 username: None,
+                ..Default::default()
             },
         });
     }
@@ -24440,6 +24567,7 @@ mod tests {
                 name: "Bot".to_string(),
                 avatar: None,
                 username: None,
+                ..Default::default()
             },
         });
         session.open_chat(42);
@@ -26929,6 +27057,7 @@ mod tests {
                 name: "Alex".to_string(),
                 avatar: None,
                 username: None,
+                ..Default::default()
             },
         });
         session.open_chat(5);
@@ -26958,6 +27087,7 @@ mod tests {
                 name: "Alex".to_string(),
                 avatar: None,
                 username: None,
+                ..Default::default()
             },
         });
         session.open_chat(6);
@@ -27227,6 +27357,7 @@ mod tests {
                 name: "Self".into(),
                 avatar: None,
                 username: None,
+                ..Default::default()
             },
         });
         assert!(session.poll_eligible(&saved));
@@ -27914,6 +28045,7 @@ mod tests {
                 name: "Alex".to_string(),
                 avatar: None,
                 username: None,
+                ..Default::default()
             },
         });
         session.poll();
@@ -27927,6 +28059,7 @@ mod tests {
                 name: "AlexBot".to_string(),
                 avatar: None,
                 username: None,
+                ..Default::default()
             },
         });
         session.poll();
@@ -27944,6 +28077,7 @@ mod tests {
                 name: "?".to_string(),
                 avatar: None,
                 username: None,
+                ..Default::default()
             },
         });
         session.poll();
@@ -27965,6 +28099,7 @@ mod tests {
             name: "  Ada Lovelace  ".to_string(),
             avatar: None,
             username: Some("ada".to_string()),
+            ..Default::default()
         });
         assert_eq!(session.self_label().as_deref(), Some("Ada Lovelace"));
         // Only an @username → "@username".
@@ -27973,6 +28108,7 @@ mod tests {
             name: "   ".to_string(),
             avatar: None,
             username: Some("ada".to_string()),
+            ..Default::default()
         });
         assert_eq!(session.self_label().as_deref(), Some("@ada"));
         // Anonymous: no name, no username → None.
@@ -27981,6 +28117,7 @@ mod tests {
             name: "   ".to_string(),
             avatar: None,
             username: None,
+            ..Default::default()
         });
         assert_eq!(session.self_label(), None);
         // A very long name is trimmed to 64 chars (the label is never a secret/path leak).
@@ -27989,10 +28126,134 @@ mod tests {
             name: "x".repeat(120),
             avatar: None,
             username: None,
+            ..Default::default()
         });
         let label = session.self_label().expect("a non-empty label");
         assert_eq!(label.chars().count(), 64);
         assert!(label.chars().all(|c| c == 'x'));
+    }
+    /// A fresh `updateUser` for the own account must refresh the displayed self-label, so an
+    /// external profile change never stays stale until restart.
+    #[test]
+    fn update_user_for_self_refreshes_self_label() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        establish_identity(&mut session, &handle);
+        assert_eq!(session.self_label().as_deref(), Some("A"));
+        apply_raw(
+            &mut session,
+            r#"{"@type":"updateUser","user":{"id":7,"first_name":"Zoe","last_name":"","type":{"@type":"userTypeRegular"}}}"#,
+        );
+        assert_eq!(session.self_label().as_deref(), Some("Zoe"));
+    }
+    /// Opening the profile editor must send a `getUserFullInfo` request for the own account id.
+    #[test]
+    fn open_profile_editor_sends_get_user_full_info_for_self() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        establish_identity(&mut session, &handle);
+        let before = handle.sent_bodies_of_type("getUserFullInfo").len();
+        session.open_profile_editor();
+        let infos = handle.sent_bodies_of_type("getUserFullInfo");
+        assert_eq!(infos.len(), before + 1);
+        assert_eq!(infos.last().unwrap()["user_id"], 7);
+    }
+    /// A routed `fzpe:` `userFullInfo` reply fills the editor's bio (load path), while a
+    /// foreign `fzcp:` reply is ignored by the editor.
+    #[test]
+    fn routed_profile_edit_reply_fills_bio() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        establish_identity(&mut session, &handle);
+        session.open_profile_editor();
+        let extra = handle.last_extra_of_type("getUserFullInfo").unwrap();
+        apply_raw(
+            &mut session,
+            &format!(
+                r#"{{"@type":"userFullInfo","@extra":"{extra}","bio":{{"text":"hello bio"}}}}"#
+            ),
+        );
+        let editor = session.profile_editor_mut().unwrap();
+        assert!(editor.bio_loaded());
+        assert_eq!(editor.draft().bio, "hello bio");
+        assert_eq!(editor.original().bio, "hello bio");
+        // A foreign contact-profile reply must not be claimed by the editor lane.
+        let cpc = FakeClient::new();
+        let cpc_handle = cpc.clone();
+        let mut session = TelegramSession::new(Box::new(cpc), &dummy_config());
+        establish_identity(&mut session, &cpc_handle);
+        session.open_profile_editor();
+        assert!(session.profile_editor.is_some());
+        apply_raw(
+            &mut session,
+            r#"{"@type":"userFullInfo","@extra":"fzcp:1:1","bio":{"text":"not mine"}}"#,
+        );
+        let editor = session.profile_editor_mut().unwrap();
+        assert!(!editor.bio_loaded());
+    }
+    /// Saving after editing the first name sends exactly one `setName`, and nothing after the
+    /// change is confirmed.
+    #[test]
+    fn save_profile_after_editing_first_name_sends_set_name() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        establish_identity(&mut session, &handle);
+        session.open_profile_editor();
+        {
+            let editor = session.profile_editor_mut().unwrap();
+            assert_eq!(editor.draft().first_name, "A");
+            editor.draft_mut().first_name = "Grace".to_string();
+        }
+        session.save_profile();
+        let set_names = handle.sent_bodies_of_type("setName");
+        assert_eq!(set_names.len(), 1);
+        assert_eq!(set_names[0]["first_name"], "Grace");
+        // Confirm the save, then a second save should send nothing further.
+        let extra = set_names[0]["@extra"].as_str().unwrap().to_string();
+        apply_raw(
+            &mut session,
+            &format!(r#"{{"@type":"ok","@extra":"{extra}"}}"#),
+        );
+        session.save_profile();
+        assert_eq!(handle.sent_bodies_of_type("setName").len(), 1);
+    }
+    /// The own-profile editor is account-scoped: switching or closing the selected chat must
+    /// not close it (only an auth/account change closes it, covered by the reset sites).
+    #[test]
+    fn profile_editor_survives_chat_switch_and_close() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        setup_regular_private(&mut session, &handle);
+        session.open_profile_editor();
+        assert!(session.profile_editor.is_some());
+        // Add a second private chat and switch to it.
+        session.apply(private_chat(6, 6));
+        session.apply(TgEvent::User {
+            user_id: 6,
+            info: UserInfo {
+                kind: UserKind::Regular,
+                name: "Bob".to_string(),
+                avatar: None,
+                username: None,
+                ..Default::default()
+            },
+        });
+        session.open_chat(6);
+        assert_eq!(session.selected_chat, Some(6));
+        assert!(
+            session.profile_editor.is_some(),
+            "switching chats must not close the profile editor"
+        );
+        session.close_selected_chat();
+        assert!(
+            session.profile_editor.is_some(),
+            "closing the chat must not close the profile editor"
+        );
     }
     #[test]
     fn chat_metadata_updates_merge_without_replacement() {
@@ -29085,6 +29346,7 @@ mod tests {
                 name: "Alex".to_string(),
                 avatar: None,
                 username: None,
+                ..Default::default()
             },
         });
         session.open_chat(5);
@@ -29157,6 +29419,7 @@ mod tests {
                 name: "Alex".to_string(),
                 avatar: None,
                 username: None,
+                ..Default::default()
             },
         });
         session.open_chat(5);
@@ -29698,6 +29961,7 @@ mod tests {
                 name: "Alex".to_string(),
                 avatar: None,
                 username: None,
+                ..Default::default()
             },
         });
         assert_eq!(session.visible_chats().len(), 1);
@@ -29858,6 +30122,7 @@ mod tests {
                 name: "Sam".to_string(),
                 avatar: None,
                 username: None,
+                ..Default::default()
             },
         });
         let mut incoming = text_message(30, 20, false, "hi");
@@ -29882,6 +30147,7 @@ mod tests {
                 name: "Alex".to_string(),
                 avatar: None,
                 username: None,
+                ..Default::default()
             },
         });
         let mut private = text_message(33, 5, false, "hi");
@@ -30876,6 +31142,7 @@ mod tests {
                 name: "Restricted".to_string(),
                 avatar: None,
                 username: None,
+                ..Default::default()
             },
         });
         session.poll();

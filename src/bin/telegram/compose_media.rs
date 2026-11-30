@@ -999,7 +999,7 @@ impl AlbumGroup {
 
 // ------------------------------------------------------------------ builders
 
-fn input_file_local(path: &Path) -> Value {
+pub(super) fn input_file_local(path: &Path) -> Value {
     // Paths are validated as UTF-8 at add time (only `to_str()` is infallible for `inputFileLocal`);
     // `to_string_lossy` would silently corrupt a non-UTF-8 name.
     let path = path

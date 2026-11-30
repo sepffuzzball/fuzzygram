@@ -165,6 +165,11 @@ pub mod preview;
 /// Persisted privacy preferences (SFW/streamer mode, notification redaction, link
 /// cleanup, local aliases, per-chat/per-topic filters and keyword alerts).
 pub mod privacy_prefs;
+/// Pure coordinator for the own-profile editor: validates and saves first name, last
+/// name, username and bio; checks username availability; sets/deletes the profile photo;
+/// and a pure square-crop JPEG helper. Self-contained protocol/state; the session wires
+/// it, and step B adds the window + file picker entry points.
+mod profile_edit;
 /// Proxy settings: SOCKS5/HTTP/MTProto add/edit/enable/disable/remove/ping and tg://proxy import.
 pub mod proxy;
 pub mod raster;

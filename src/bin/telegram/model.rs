@@ -607,6 +607,16 @@ pub struct UserInfo {
     /// The user's active @username (`usernames.active_usernames[0]`), if any. Used to
     /// label the account's own identity (see `self_label`); never secrets, never a path.
     pub username: Option<String>,
+    /// The user's first name (`user.first_name`). May legitimately be empty. Used by the
+    /// own-profile editor as the seed for the editable first-name field.
+    pub first_name: String,
+    /// The user's last name (`user.last_name`). May legitimately be empty. Used by the
+    /// own-profile editor as the seed for the editable last-name field.
+    pub last_name: String,
+    /// The TDLib `profile_photo.id` (an int64 that TDLib may emit as a JSON number or a
+    /// JSON string), if a profile photo is positively identified. `None` when the user
+    /// has no profile photo.
+    pub profile_photo_id: Option<i64>,
 }
 /// A request-reply that the app correlates via `@extra`.
 #[derive(Debug, Clone)]
@@ -814,6 +824,11 @@ pub enum TgEvent {
     /// JSON is retained so the forward coordinator can exact-correlate and revalidate it.
     Forward(String),
     ContactProfile(String),
+    /// A correlated own-profile editor reply (`fzpe` `@extra`: `userFullInfo` / an `ok` /
+    /// `error` for `setName` / `setUsername` / `setBio` / `setProfilePhoto` /
+    /// `deleteProfilePhoto`, or a `checkChatUsernameResult*`). Raw JSON is retained so the
+    /// [`crate::telegram::profile_edit`] coordinator can exact-correlate by `@extra`.
+    ProfileEdit(String),
     ScheduledQueue(String),
     ChatDiscovery(super::chat_discovery::ChatsReply),
     Archive(String),
@@ -1142,6 +1157,7 @@ impl fmt::Debug for TgEvent {
             TgEvent::CustomEmoji(s) => f.debug_tuple("CustomEmoji").field(s).finish(),
             TgEvent::Forward(s) => f.debug_tuple("Forward").field(s).finish(),
             TgEvent::ContactProfile(s) => f.debug_tuple("ContactProfile").field(s).finish(),
+            TgEvent::ProfileEdit(s) => f.debug_tuple("ProfileEdit").field(s).finish(),
             TgEvent::ScheduledQueue(s) => f.debug_tuple("ScheduledQueue").field(s).finish(),
             TgEvent::ChatDiscovery(r) => f.debug_tuple("ChatDiscovery").field(r).finish(),
             TgEvent::Archive(s) => f.debug_tuple("Archive").field(s).finish(),

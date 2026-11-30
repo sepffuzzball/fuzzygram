@@ -927,6 +927,7 @@ mod tests {
                 name: "Alex".into(),
                 avatar: None,
                 username: None,
+                ..Default::default()
             },
         );
         users.insert(
@@ -936,6 +937,7 @@ mod tests {
                 name: "Bot".into(),
                 avatar: None,
                 username: None,
+                ..Default::default()
             },
         );
 

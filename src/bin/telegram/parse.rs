@@ -194,6 +194,13 @@ pub fn parse_update(raw: &str) -> Option<TgEvent> {
     if !kind.starts_with("update")
         && v["@extra"]
             .as_str()
+            .is_some_and(super::profile_edit::owns_extra)
+    {
+        return Some(TgEvent::ProfileEdit(raw.to_owned()));
+    }
+    if !kind.starts_with("update")
+        && v["@extra"]
+            .as_str()
             .is_some_and(super::chat_discovery::is_chat_discovery_extra)
     {
         return super::chat_discovery::parse_chats_reply(&v).map(TgEvent::ChatDiscovery);
@@ -1555,11 +1562,20 @@ fn user_info(u: &Value) -> UserInfo {
     if kind == UserKind::Bot && (!u["restriction_info"].is_null() || u["have_access"] == false) {
         kind = UserKind::RestrictedBot;
     }
+    // The profile-photo id is a TDLib int64: it may arrive as a JSON number or as a JSON
+    // string, so both are accepted (an explicit id is required for deleteProfilePhoto).
+    let profile_photo_id = u
+        .get("profile_photo")
+        .and_then(|p| p.get("id"))
+        .and_then(val_i64);
     UserInfo {
         kind,
         name: user_name(u),
         avatar,
         username: active_username(u),
+        first_name: str_at(u, "first_name").unwrap_or("").to_string(),
+        last_name: str_at(u, "last_name").unwrap_or("").to_string(),
+        profile_photo_id,
     }
 }
 /// The user's first active `@username` (without the leading `@`), if any. Used to label
@@ -1867,7 +1883,7 @@ mod tests {
             "fzs", "fzr", "fzi", "fzf", "fzip", "fzdp", "fzds", "fzpg", "fzsv", "fzsp", "fzgp",
             "fzci", "fzli", "fzft", "fzfa", "fzme", "fzib", "fzkb", "fzma", "fzcl", "fzcm", "fzcf",
             "fzsq", "fzq", "fzsm", "fzfw", "fzcp", "fzw", "fzx", "fzce", "fztg", "fzra", "fzbm",
-            "fzbr", "fzbot",
+            "fzbr", "fzbot", "fzpe",
         ];
         // The generic `fz:` prefix must never be prefixed by, nor prefix, any lane tag.
         for &tag in lane_tags {
@@ -3021,6 +3037,63 @@ mod tests {
             }
             other => panic!("expected User, got {other:?}"),
         }
+    }
+    #[test]
+    fn update_user_fills_editor_profile_fields() {
+        // A number-form profile photo id must parse to the int64 id.
+        let raw_num = r#"{
+            "@type":"updateUser",
+            "user":{
+                "id":7,
+                "first_name":"Ada",
+                "last_name":"Lovelace",
+                "profile_photo":{"id":42,"small":{"@type":"file"}},
+                "type":{"@type":"userTypeRegular"}
+            }
+        }"#;
+        let ev = parse_update(raw_num).unwrap();
+        match ev {
+            TgEvent::User { user_id, info } => {
+                assert_eq!(user_id, 7);
+                assert_eq!(info.first_name, "Ada");
+                assert_eq!(info.last_name, "Lovelace");
+                assert_eq!(info.profile_photo_id, Some(42));
+            }
+            other => panic!("expected User, got {other:?}"),
+        }
+        // TDLib may emit the int64 id as a JSON string; accept both forms.
+        let raw_str = r#"{
+            "@type":"updateUser",
+            "user":{
+                "id":7,
+                "first_name":"Ada",
+                "last_name":"",
+                "profile_photo":{"id":"99","small":{"@type":"file"}},
+                "type":{"@type":"userTypeRegular"}
+            }
+        }"#;
+        let ev = parse_update(raw_str).unwrap();
+        match ev {
+            TgEvent::User { info, .. } => {
+                assert_eq!(info.first_name, "Ada");
+                assert_eq!(info.last_name, "");
+                assert_eq!(info.profile_photo_id, Some(99));
+            }
+            other => panic!("expected User, got {other:?}"),
+        }
+    }
+    #[test]
+    fn profile_edit_extra_routes_to_editor_lane() {
+        let raw = r#"{"@type":"ok","@extra":"fzpe:3:0"}"#;
+        let ev = parse_update(raw).unwrap_or_else(|| panic!("fzpe extra must parse"));
+        assert!(
+            matches!(ev, super::TgEvent::ProfileEdit(r) if r == raw),
+            "fzpe replies must route to ProfileEdit"
+        );
+        // A stale/foreign extra is not claimed by the editor lane.
+        let foreign = r#"{"@type":"ok","@extra":"fzcp:3:0"}"#;
+        let ev = parse_update(foreign).unwrap_or_else(|| panic!("fzcp extra must parse"));
+        assert!(matches!(ev, super::TgEvent::ContactProfile(_)));
     }
     #[test]
     fn reply_message_correlates_via_extra() {
