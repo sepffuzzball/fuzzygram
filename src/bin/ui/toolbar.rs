@@ -65,8 +65,11 @@ pub mod glyph {
     pub const MEMBERS: &str = "👥";
     pub const MEDIA: &str = "🖼";
     pub const MORE: &str = "…";
+    pub const SETTINGS: &str = "⚙";
     #[cfg(test)]
-    pub const ALL: [&str; 7] = [SAVED, ARCHIVE, DISCOVER, SEARCH, MEMBERS, MEDIA, MORE];
+    pub const ALL: [&str; 8] = [
+        SAVED, ARCHIVE, DISCOVER, SEARCH, MEMBERS, MEDIA, MORE, SETTINGS,
+    ];
 }
 
 /// The one size every compact glyph button (and glyph menu button) uses.

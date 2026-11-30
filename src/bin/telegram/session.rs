@@ -199,6 +199,38 @@ struct AlertDraft {
     is_regex: bool,
     case_sensitive: bool,
 }
+/// The open "Chat settings" modal: which chat it belongs to and the active tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChatSettingsState {
+    chat_id: i64,
+    tab: ChatSettingsTab,
+}
+/// The tabs of the "Chat settings" modal. A tab is only offered when it has content
+/// for the current chat (see `TelegramSession::chat_settings_tabs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChatSettingsTab {
+    Info,
+    Notifications,
+    // Filters, Moderation and Leave get their content (and become reachable) in
+    // the next step; until then their UI stays inline in the chat view.
+    #[allow(dead_code)]
+    Filters,
+    #[allow(dead_code)]
+    Moderation,
+    #[allow(dead_code)]
+    Leave,
+}
+impl ChatSettingsTab {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Info => "Info",
+            Self::Notifications => "Notifications",
+            Self::Filters => "Filters",
+            Self::Moderation => "Moderation",
+            Self::Leave => "Leave",
+        }
+    }
+}
 /// A transient folder-editor outcome notice shown to the user (success or error).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum FolderEditorNotice {
@@ -2077,6 +2109,13 @@ pub struct TelegramSession {
     /// search (non-empty query/filter or showing results) keeps the bar visible anyway.
     /// Reset whenever the selected chat changes.
     chat_search_open: bool,
+    /// The "Chat settings" modal opened from the chat header, scoped to one chat. Reset
+    /// whenever the selected chat changes or is closed.
+    chat_settings: Option<ChatSettingsState>,
+    /// The "View profile" button rect painted by the Chat settings Info tab last frame
+    /// (test-only, so a test can click it).
+    #[cfg(test)]
+    chat_settings_profile_rect: Option<egui::Rect>,
     /// Whether the "Join by invite link" window (opened from the sidebar overflow menu)
     /// is showing.
     join_link_open: bool,
@@ -2680,6 +2719,9 @@ impl TelegramSession {
             search_query: String::new(),
             search_filter: MessageFilter::default(),
             chat_search_open: false,
+            chat_settings: None,
+            #[cfg(test)]
+            chat_settings_profile_rect: None,
             join_link_open: false,
             sidebar_query: String::new(),
             global_search_mode: false,
@@ -11461,8 +11503,10 @@ impl TelegramSession {
         let previous = self.selected_chat.replace(chat_id);
         let switching = previous != Some(chat_id);
         if switching {
-            // The in-chat search bar toggle belongs to the chat being left.
+            // The in-chat search bar toggle and the settings modal belong to the chat
+            // being left.
             self.chat_search_open = false;
+            self.chat_settings = None;
             // Remember the previous chat's scroll position before leaving it (a
             // run-scoped, non-persistent recall for reopening), and arm a one-time
             // restore for the chat we are about to open.
@@ -11826,6 +11870,7 @@ impl TelegramSession {
         self.chat_mute.reset_status();
         self.cancel_poll_compose();
         self.chat_search_open = false;
+        self.chat_settings = None;
         if let Some(chat_id) = self.selected_chat.take() {
             // Remember the chat's scroll position before leaving it, and clear any
             // pending one-time restore so it never leaks into the next chat.
@@ -15438,6 +15483,8 @@ impl TelegramSession {
             ui.separator();
         }
         self.pin_confirm_ui(ui.ctx());
+        // The tabbed "Chat settings" modal (opened from the header's settings glyph).
+        self.chat_settings_modal_ui(ui.ctx());
         self.mini_app_consent_ui(ui.ctx());
         self.capture_mini_app_theme(ui.ctx());
         // Any waiting bridge popup/confirm modal renders regardless of focus; each is a
@@ -15488,7 +15535,7 @@ impl TelegramSession {
         self.folder_delete_confirm_ui(ui.ctx());
         // The full-size AV media viewer (video/audio/voice/video-note).
         self.av_viewer_ui(ui.ctx());
-        // The per-chat "Message filters" window (opened from the chat header menu).
+        // The per-chat "Message filters" window (opened from Chat settings > Info).
         self.chat_filters_window_ui(ui.ctx());
     }
     /// Whether the in-chat search bar is shown: toggled open from the header, or kept
@@ -15501,9 +15548,10 @@ impl TelegramSession {
     }
     /// A focused, single-row chat header: avatar, a title/status block (the title
     /// truncates instead of wrapping), then right-aligned glyph buttons for Search,
-    /// Members, Shared media and an overflow menu holding every rarer action.
+    /// Members, Shared media and a "Chat settings" button whose modal holds every rarer
+    /// action.
     fn chat_header_ui(&mut self, ui: &mut egui::Ui, chat_id: i64, title: &str) {
-        use crate::ui::toolbar::{glyph, glyph_button, glyph_menu_button};
+        use crate::ui::toolbar::{glyph, glyph_button};
         let palette = self.palette;
         let status = if self.chat_is_secret(chat_id) {
             "🔒 Secret chat"
@@ -15512,23 +15560,33 @@ impl TelegramSession {
         } else {
             "private chat"
         };
-        let user_id = self.state.chats.get(&chat_id).and_then(|c| c.user_id);
-        let resolved = self.display_name_for(title, user_id).to_string();
-        let display_title = if self.privacy().sfw_mode {
-            super::sfw::sfw_title(&resolved)
-        } else {
-            resolved
-        };
+        let display_title = self.chat_header_title(chat_id, title);
         ui.horizontal(|ui| {
             let (circle, _) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::hover());
             self.paint_avatar(ui, AvatarTarget::Chat(chat_id), circle.center(), 16.0);
             ui.add_space(4.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                // Right-to-left: the overflow menu sits at the far right.
-                glyph_menu_button(ui, glyph::MORE, "More chat actions", |ui| {
-                    self.chat_header_overflow_menu_ui(ui, chat_id);
-                });
+                // Right-to-left: the Chat settings button sits at the far right. A click
+                // toggles the modal (opening on the Info tab).
+                if glyph_button(
+                    ui,
+                    glyph::SETTINGS,
+                    "Chat settings",
+                    true,
+                    self.chat_settings.is_some(),
+                )
+                .clicked()
+                {
+                    self.chat_settings = if self.chat_settings.is_some() {
+                        None
+                    } else {
+                        Some(ChatSettingsState {
+                            chat_id,
+                            tab: ChatSettingsTab::Info,
+                        })
+                    };
+                }
                 // Shared-media panel. It is scoped to the chat (and to the currently
                 // open forum topic, if any) and never auto-fetches; opening it sends the
                 // count request and, if needed, a first page for the active tab.
@@ -15613,19 +15671,110 @@ impl TelegramSession {
             );
         }
     }
-    /// The chat header's overflow menu: every chat action that is not a header icon,
-    /// with the same conditions and handlers as the former inline toolbar. Kept as one
-    /// function so it can move wholesale into a "Chat settings" modal later.
-    fn chat_header_overflow_menu_ui(&mut self, ui: &mut egui::Ui, chat_id: i64) {
-        if let Some(user) = self.profile_user(chat_id)
-            && ui.button("Profile").clicked()
-        {
-            self.open_contact_profile(chat_id, user);
-            ui.close();
+    /// The chat title as the header shows it: the user's display-name override (if
+    /// any), masked by the SFW title when SFW mode is on.
+    fn chat_header_title(&self, chat_id: i64, title: &str) -> String {
+        let user_id = self.state.chats.get(&chat_id).and_then(|c| c.user_id);
+        let resolved = self.display_name_for(title, user_id).to_string();
+        if self.privacy().sfw_mode {
+            super::sfw::sfw_title(&resolved)
+        } else {
+            resolved
         }
-        if self.text_send_options_allowed() && ui.button("Scheduled").clicked() {
+    }
+    /// The Chat settings tabs that have content for the selected chat, in display order.
+    /// Info is always offered; Notifications needs the notification state to be ready.
+    fn chat_settings_tabs(&self) -> Vec<ChatSettingsTab> {
+        let mut tabs = vec![ChatSettingsTab::Info];
+        if self.favorites_ready() {
+            tabs.push(ChatSettingsTab::Notifications);
+        }
+        tabs
+    }
+    /// The tabbed "Chat settings" modal opened from the chat header's settings glyph.
+    /// Scoped to one chat: it closes itself if the selected chat no longer matches.
+    fn chat_settings_modal_ui(&mut self, ctx: &egui::Context) {
+        let Some(state) = self.chat_settings else {
+            return;
+        };
+        if self.selected_chat != Some(state.chat_id) {
+            self.chat_settings = None;
+            return;
+        }
+        let chat_id = state.chat_id;
+        let tabs = self.chat_settings_tabs();
+        let mut tab = if tabs.contains(&state.tab) {
+            state.tab
+        } else {
+            ChatSettingsTab::Info
+        };
+        let raw_title = self
+            .state
+            .chats
+            .get(&chat_id)
+            .map(|c| c.title.clone())
+            .unwrap_or_else(|| "Chat".to_string());
+        let subtitle = self.chat_header_title(chat_id, &raw_title);
+        let mut close = false;
+        let modal = egui::Modal::new(egui::Id::new("chat-settings")).show(ctx, |ui| {
+            ui.set_max_width(460.0);
+            ui.heading("Chat settings");
+            ui.weak(subtitle);
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                for t in &tabs {
+                    ui.selectable_value(&mut tab, *t, t.label());
+                }
+            });
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .id_salt("chat-settings-body")
+                .max_height(380.0)
+                .show(ui, |ui| match tab {
+                    ChatSettingsTab::Info => {
+                        if self.chat_settings_info_ui(ui, chat_id) {
+                            close = true;
+                        }
+                    }
+                    ChatSettingsTab::Notifications => {
+                        self.chat_settings_notifications_ui(ui, chat_id);
+                    }
+                    // Filled in by the next step; `chat_settings_tabs` does not offer them yet.
+                    ChatSettingsTab::Filters
+                    | ChatSettingsTab::Moderation
+                    | ChatSettingsTab::Leave => {}
+                });
+            ui.separator();
+            if ui.button("Close").clicked() {
+                close = true;
+            }
+        });
+        if close || modal.should_close() {
+            self.chat_settings = None;
+        } else if let Some(s) = self.chat_settings.as_mut() {
+            s.tab = tab;
+        }
+    }
+    /// The Info tab: profile, scheduled queue, downloads, wallpaper, secret chat and
+    /// (until the Filters tab lands) the per-chat message filters. Each item keeps the
+    /// gates and handlers of the former header overflow menu. Returns whether the modal
+    /// should close (an item handed off to another window or dialog).
+    fn chat_settings_info_ui(&mut self, ui: &mut egui::Ui, chat_id: i64) -> bool {
+        let mut close = false;
+        if let Some(user) = self.profile_user(chat_id) {
+            let profile = ui.button("View profile");
+            #[cfg(test)]
+            {
+                self.chat_settings_profile_rect = Some(profile.rect);
+            }
+            if profile.clicked() {
+                close = true;
+                self.open_contact_profile(chat_id, user);
+            }
+        }
+        if self.text_send_options_allowed() && ui.button("Scheduled messages").clicked() {
+            close = true;
             self.open_scheduled_queue(chat_id);
-            ui.close();
         }
         // Download manager panel. On open we kick a fresh search so the panel has rows
         // (the filter carries the current tab + query).
@@ -15644,39 +15793,54 @@ impl TelegramSession {
                     let cmds = self.downloads.search(filter);
                     self.route_download_commands(cmds);
                 }
-                ui.close();
             }
         }
-        if self.favorites_ready() {
-            ui.menu_button("Notifications", |ui| {
-                use super::chat_mute::{Cmd, MuteChange, MuteUiAction};
-                let outcome = super::chat_mute::chat_mute_ui(ui, self.chat_mute.status());
-                let change = match outcome.action {
-                    MuteUiAction::None => return,
-                    MuteUiAction::Mute(duration) => MuteChange::Mute(duration),
-                    MuteUiAction::Unmute => MuteChange::Unmute,
-                    MuteUiAction::RestoreDefault => MuteChange::RestoreDefault,
-                };
-                if let Some(Cmd::Send(request)) =
-                    self.chat_mute
-                        .begin(chat_id, change, self.epoch, Instant::now())
-                {
-                    self.client.send(request);
+        ui.separator();
+        ui.label(egui::RichText::new("Chat wallpaper").strong());
+        self.chat_wallpaper_picker_ui(ui, chat_id);
+        // Secret-chat affordances (key dialog, timer, close/delete), or a "Start secret
+        // chat" entry point on ordinary private user chats.
+        ui.separator();
+        match self.secret_chat_id_of(chat_id) {
+            Some(sid) => {
+                ui.label(egui::RichText::new("Secret chat").strong());
+                if self.secret_chat_controls(ui, chat_id, sid) {
+                    close = true;
                 }
-            });
+            }
+            None => self.start_secret_chat_button(ui, chat_id),
         }
-        self.chat_wallpaper_menu_ui(ui, chat_id);
-        self.chat_filters_menu_ui(ui, chat_id);
-        // Secret-chat affordances (key dialog, timer, close/delete) in a submenu, or a
-        // "Start secret chat" entry point on ordinary private user chats.
-        self.secret_chat_header_ui(ui, chat_id);
+        // The per-chat filters window (moves into its own tab in the next step).
+        if ui.button("Message filters…").clicked() {
+            close = true;
+            self.open_chat_filters_window(chat_id);
+        }
+        close
     }
-    /// The "Chat wallpaper…" header menu: a picker of preset swatches (theme, solid,
-    /// gradient, pattern) plus a "Reset to default" action. The selection is purely
-    /// local state handed to the host via [`Self::take_chat_wallpaper_change`]; no
-    /// path input here (per-chat Image wallpapers come from the global appearance
-    /// settings, and a preset chosen here is applied by the host).
-    fn chat_wallpaper_menu_ui(&mut self, ui: &mut egui::Ui, chat_id: i64) {
+    /// The Notifications tab: the per-chat mute control, dispatched through the
+    /// correlated `chat_mute.begin` request exactly as before.
+    fn chat_settings_notifications_ui(&mut self, ui: &mut egui::Ui, chat_id: i64) {
+        use super::chat_mute::{Cmd, MuteChange, MuteUiAction};
+        let outcome = super::chat_mute::chat_mute_ui(ui, self.chat_mute.status());
+        let change = match outcome.action {
+            MuteUiAction::None => return,
+            MuteUiAction::Mute(duration) => MuteChange::Mute(duration),
+            MuteUiAction::Unmute => MuteChange::Unmute,
+            MuteUiAction::RestoreDefault => MuteChange::RestoreDefault,
+        };
+        if let Some(Cmd::Send(request)) =
+            self.chat_mute
+                .begin(chat_id, change, self.epoch, Instant::now())
+        {
+            self.client.send(request);
+        }
+    }
+    /// The chat wallpaper picker: preset swatches (theme, solid, gradient, pattern) plus
+    /// a "Reset to default" action. The selection is purely local state handed to the
+    /// host via [`Self::take_chat_wallpaper_change`]; no path input here (per-chat Image
+    /// wallpapers come from the global appearance settings, and a preset chosen here is
+    /// applied by the host).
+    fn chat_wallpaper_picker_ui(&mut self, ui: &mut egui::Ui, chat_id: i64) {
         let mut options: Vec<(&'static str, Wallpaper)> = Vec::new();
         options.push(("Theme", Wallpaper::Theme));
         for preset in SolidPreset::ALL {
@@ -15688,57 +15852,39 @@ impl TelegramSession {
         for preset in PatternPreset::ALL {
             options.push((preset.label(), Wallpaper::Pattern { preset }));
         }
-        ui.menu_button("Chat wallpaper…", |ui| {
-            let palette = self.palette;
-            let mut chosen: Option<Option<Wallpaper>> = None;
-            egui::ScrollArea::vertical()
-                .max_height(280.0)
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        for (label, wallpaper) in &options {
-                            let resp = ui
-                                .vertical(|ui| {
-                                    let r = preview_swatch(
-                                        ui,
-                                        wallpaper,
-                                        &palette,
-                                        egui::vec2(56.0, 36.0),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(*label).small().color(palette.muted),
-                                    );
-                                    r
-                                })
-                                .inner;
-                            if resp.clicked() {
-                                chosen = Some(Some(wallpaper.clone()));
-                            }
-                        }
-                    });
-                });
-            // "Reset to default" clears any per-chat override so the wallpaper falls
-            // back to the global/default one.
-            if ui.button("Reset to default").clicked() {
-                chosen = Some(None);
-            }
-            if let Some(choice) = chosen {
-                self.pending_wallpaper_change = Some((chat_id, choice));
-                ui.close();
+        let palette = self.palette;
+        let mut chosen: Option<Option<Wallpaper>> = None;
+        ui.horizontal_wrapped(|ui| {
+            for (label, wallpaper) in &options {
+                // A fixed-size cell (not `ui.vertical`, which claims the whole
+                // remaining row) so the swatches wrap within the modal and line up.
+                let cell = egui::vec2(56.0, 54.0);
+                let resp = ui
+                    .allocate_ui_with_layout(cell, egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.set_min_size(cell);
+                        let r = preview_swatch(ui, wallpaper, &palette, egui::vec2(56.0, 36.0));
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(*label).small().color(palette.muted),
+                            )
+                            .truncate(),
+                        );
+                        r
+                    })
+                    .inner;
+                if resp.clicked() {
+                    chosen = Some(Some(wallpaper.clone()));
+                }
             }
         });
-    }
-    /// The "Message filters…" header menu, opened next to Notifications and Chat
-    /// wallpaper. It lists the filter rules scoped to the current chat (and topic, if
-    /// one is selected in a forum) and stages every edit through [`Self::take_filter_edits`]
-    /// so the session never mutates its read-only [`PrivacyPrefs`] `Arc`.
-    fn chat_filters_menu_ui(&mut self, ui: &mut egui::Ui, chat_id: i64) {
-        ui.menu_button("Message filters…", |ui| {
-            // A convenience entry that opens the editable per-chat window.
-            if ui.button("Edit filters for this chat…").clicked() {
-                self.open_chat_filters_window(chat_id);
-                ui.close();
-            }
-        });
+        // "Reset to default" clears any per-chat override so the wallpaper falls back to
+        // the global/default one.
+        if ui.button("Reset to default").clicked() {
+            chosen = Some(None);
+        }
+        if let Some(choice) = chosen {
+            self.pending_wallpaper_change = Some((chat_id, choice));
+        }
     }
     /// Open (and seed) the per-chat filters window for `chat_id`. The draft scope is
     /// derived from the current chat/topic, so "Add a filter" always lands in the
@@ -16326,26 +16472,15 @@ impl TelegramSession {
             _ => None,
         })
     }
-    /// Secret-chat/private-chat affordances for the chat header overflow menu. For a
-    /// secret chat: a "Secret chat" submenu with the key/fingerprint dialog trigger, a
-    /// self-destruct timer picker, and an armed close/delete. For an ordinary private
-    /// user chat: a "Start secret chat" entry point.
-    fn secret_chat_header_ui(&mut self, ui: &mut egui::Ui, chat_id: i64) {
-        match self.secret_chat_id_of(chat_id) {
-            Some(sid) => {
-                ui.menu_button("Secret chat", |ui| {
-                    self.secret_chat_controls(ui, chat_id, sid);
-                });
-            }
-            None => self.start_secret_chat_button(ui, chat_id),
-        }
-    }
-    /// The secret-chat menu controls (key dialog, timer picker, close/delete). The armed
-    /// confirmation is rendered under the header by [`Self::secret_chat_armed_ui`].
-    fn secret_chat_controls(&mut self, ui: &mut egui::Ui, chat_id: i64, sid: i32) {
+    /// The secret-chat controls in the Chat settings Info tab (key dialog, timer picker,
+    /// close/delete). The armed confirmation is rendered under the header by
+    /// [`Self::secret_chat_armed_ui`]. Returns whether "Key" was clicked, so the caller
+    /// closes the modal before the key dialog shows.
+    fn secret_chat_controls(&mut self, ui: &mut egui::Ui, chat_id: i64, sid: i32) -> bool {
+        let mut key_opened = false;
         if ui.button("🔑 Key").clicked() {
+            key_opened = true;
             self.secret_key_dialog = Some(sid);
-            ui.close();
         }
         // Self-destruct timer picker. The current value is the authoritative one TDLib
         // reported (chat.message_auto_delete_time / updateChatMessageAutoDeleteTime); until
@@ -16394,6 +16529,7 @@ impl TelegramSession {
                 }
             });
         }
+        key_opened
     }
     /// The armed secret-chat close/delete confirmation and the last secret-chat error,
     /// shown under the header so a pending destructive action is never hidden. The
@@ -16436,7 +16572,6 @@ impl TelegramSession {
         {
             let cmds = self.secret_chats.start_secret_chat(user_id);
             self.dispatch_secret_chat_commands(cmds);
-            ui.close();
         }
     }
     /// The incoming secret-chat request banner: lists pending inbound requests and offers
@@ -32717,6 +32852,179 @@ mod tests {
             }
         }
         out
+    }
+    // ------------------------------------------------------------ chat settings modal
+    /// Render `chat_view_ui` for one frame on a shared context with `events`, returning
+    /// every text string the frame painted. A modal only paints its text once its layout
+    /// has settled, so tests run a couple of warm-up frames first.
+    fn run_chat_view(
+        ctx: &egui::Context,
+        session: &mut TelegramSession,
+        events: Vec<egui::Event>,
+    ) -> String {
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 800.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| session.chat_view_ui(ui));
+            },
+        );
+        fn collect(shape: &egui::epaint::Shape, out: &mut String) {
+            match shape {
+                egui::epaint::Shape::Text(ts) if !ts.galley.job.text.is_empty() => {
+                    out.push_str(&ts.galley.job.text);
+                    out.push('\n');
+                }
+                egui::epaint::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        collect(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = String::new();
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut out);
+        }
+        out
+    }
+    fn open_chat_settings(session: &mut TelegramSession, tab: ChatSettingsTab) {
+        let chat_id = session.selected_chat.expect("a selected chat");
+        session.chat_settings = Some(ChatSettingsState { chat_id, tab });
+    }
+    /// The modal is closed by default and the chat view paints no "Chat settings" text.
+    #[test]
+    fn chat_settings_modal_closed_by_default() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        assert!(session.chat_settings.is_none());
+        let ctx = egui::Context::default();
+        let mut text = String::new();
+        for _ in 0..3 {
+            text = run_chat_view(&ctx, &mut session, vec![]);
+        }
+        assert!(text.contains("hello"), "the chat view rendered: {text}");
+        assert!(!text.contains("Chat settings"), "no modal heading: {text}");
+        assert!(!text.contains("View profile"), "no Info items: {text}");
+    }
+    /// With the modal open on Info, the heading, the subtitle and the Info items for a
+    /// regular private chat are painted.
+    #[test]
+    fn chat_settings_info_tab_renders_items() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        open_chat_settings(&mut session, ChatSettingsTab::Info);
+        let ctx = egui::Context::default();
+        let mut text = String::new();
+        for _ in 0..3 {
+            text = run_chat_view(&ctx, &mut session, vec![]);
+        }
+        for expected in [
+            "Chat settings",
+            "Alex",
+            "Info",
+            "Notifications",
+            "View profile",
+            "Scheduled messages",
+            "Downloads",
+            "Chat wallpaper",
+            "Theme",
+            "Reset to default",
+            "Start secret chat",
+            "Message filters…",
+            "Close",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?}: {text}");
+        }
+        assert_eq!(
+            session.chat_settings.map(|s| s.tab),
+            Some(ChatSettingsTab::Info),
+            "rendering keeps the modal open on Info"
+        );
+    }
+    /// The Notifications tab renders the inline mute options.
+    #[test]
+    fn chat_settings_notifications_tab_renders_mute_options() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        open_chat_settings(&mut session, ChatSettingsTab::Notifications);
+        let ctx = egui::Context::default();
+        let mut text = String::new();
+        for _ in 0..3 {
+            text = run_chat_view(&ctx, &mut session, vec![]);
+        }
+        for duration in super::super::chat_mute::MuteDuration::ALL {
+            assert!(
+                text.contains(duration.label()),
+                "missing {:?}: {text}",
+                duration.label()
+            );
+        }
+        assert!(text.contains("Unmute"), "unmute option: {text}");
+        assert!(text.contains("Default"), "default option: {text}");
+        assert!(
+            !text.contains("View profile"),
+            "Info body not shown: {text}"
+        );
+    }
+    /// The modal state belongs to one chat: switching chats or closing the chat resets
+    /// it, and a stale chat id closes it on render.
+    #[test]
+    fn chat_settings_resets_on_chat_change_and_close() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        session.apply(private_chat(6, 6));
+        session.apply(regular_user(6));
+        open_chat_settings(&mut session, ChatSettingsTab::Notifications);
+        session.open_chat(6);
+        assert!(session.chat_settings.is_none(), "reset on chat switch");
+        open_chat_settings(&mut session, ChatSettingsTab::Info);
+        session.close_selected_chat();
+        assert!(session.chat_settings.is_none(), "reset on close");
+        // A modal scoped to another chat closes itself when rendered.
+        session.open_chat(5);
+        session.chat_settings = Some(ChatSettingsState {
+            chat_id: 6,
+            tab: ChatSettingsTab::Info,
+        });
+        let ctx = egui::Context::default();
+        let _ = run_chat_view(&ctx, &mut session, vec![]);
+        assert!(session.chat_settings.is_none(), "stale chat id closes");
+    }
+    /// Clicking "View profile" closes the modal and opens the contact profile.
+    #[test]
+    fn chat_settings_view_profile_closes_modal_and_opens_profile() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        open_chat_settings(&mut session, ChatSettingsTab::Info);
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            let _ = run_chat_view(&ctx, &mut session, vec![]);
+        }
+        assert!(session.contact_profile.is_none());
+        let rect = session
+            .chat_settings_profile_rect
+            .expect("the View profile button was painted");
+        let _ = run_chat_view(&ctx, &mut session, click_at(rect.center()));
+        assert!(session.chat_settings.is_none(), "the modal closed");
+        assert!(session.contact_profile.is_some(), "the profile opened");
     }
     /// The sidebar header is one row: the search box is painted, while "Join by invite
     /// link" now lives in the overflow menu and is not painted by default.
