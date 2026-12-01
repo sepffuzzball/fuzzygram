@@ -782,6 +782,11 @@ pub enum TgEvent {
     /// `stickerSet` payload for the archived list / pack preview). Raw JSON is retained
     /// so the [`crate::telegram::packs_write`] coordinator can exact-correlate.
     PacksWrite(String),
+    /// A correlated pack-transfer reply tagged with a `fzpk` `@extra`
+    /// (`getInstalledStickerSets` / `getArchivedStickerSets` / `searchStickerSet` /
+    /// `changeStickerSet`, or an `error`). Raw JSON is retained so the
+    /// [`crate::telegram::pack_transfer`] coordinator can exact-correlate.
+    PackTransfer(String),
     /// A correlated in-chat message search reply (`fzq` `@extra`). Carries either a
     /// parsed page or a generic error marker; never causes a read receipt.
     Search(SearchReply),
@@ -1137,6 +1142,7 @@ impl fmt::Debug for TgEvent {
             TgEvent::InstalledPacks(s) => f.debug_tuple("InstalledPacks").field(s).finish(),
             TgEvent::FavoritesWrite(s) => f.debug_tuple("FavoritesWrite").field(s).finish(),
             TgEvent::PacksWrite(s) => f.debug_tuple("PacksWrite").field(s).finish(),
+            TgEvent::PackTransfer(s) => f.debug_tuple("PackTransfer").field(s).finish(),
             TgEvent::Search(r) => f.debug_tuple("Search").field(r).finish(),
             TgEvent::Actions(s) => f.debug_tuple("Actions").field(s).finish(),
             TgEvent::Transfer(s) => f.debug_tuple("Transfer").field(s).finish(),

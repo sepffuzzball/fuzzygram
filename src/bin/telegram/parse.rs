@@ -30,6 +30,7 @@ use crate::telegram::model::{
 };
 use crate::telegram::moderation::is_moderation_extra;
 use crate::telegram::network_stats::is_network_stats_extra;
+use crate::telegram::pack_transfer::is_pack_transfer_extra;
 use crate::telegram::packs_write::is_packs_write_extra;
 use crate::telegram::pins::is_pins_extra;
 use crate::telegram::playback_source;
@@ -155,6 +156,17 @@ pub fn parse_update(raw: &str) -> Option<TgEvent> {
             .is_some_and(is_packs_write_extra)
     {
         return Some(TgEvent::PacksWrite(raw.to_string()));
+    }
+    // `fzpk`-prefixed replies belong to the pack-transfer lane
+    // (`getInstalledStickerSets` / `getArchivedStickerSets` / `searchStickerSet` /
+    // `changeStickerSet` / `error`). Raw JSON is retained so the coordinator can
+    // exact-correlate the collection, resolution and apply replies by `@extra`.
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(is_pack_transfer_extra)
+    {
+        return Some(TgEvent::PackTransfer(raw.to_string()));
     }
     // `fzra`-prefixed replies belong to the reaction requests (`availableReactions` / `ok` /
     // `error`). Raw JSON is retained so the session can re-parse with the exact reaction parser.
@@ -3374,6 +3386,38 @@ mod tests {
             );
         }
         // `fzip` still routes to installed_packs.
+        let installed = serde_json::json!({"@type":"stickerSets","@extra":"fzip:0"}).to_string();
+        assert!(matches!(
+            super::parse_update(&installed),
+            Some(super::TgEvent::InstalledPacks(_))
+        ));
+    }
+    #[test]
+    fn pack_transfer_replies_route_raw_and_do_not_claim_neighbors() {
+        // `fzpk`-tagged replies always route to PackTransfer.
+        for kind in [
+            "getInstalledStickerSets",
+            "getArchivedStickerSets",
+            "searchStickerSet",
+            "changeStickerSet",
+            "stickerSets",
+            "stickerSet",
+            "ok",
+            "error",
+        ] {
+            let raw = serde_json::json!({"@type": kind, "@extra":"fzpk12"}).to_string();
+            assert!(
+                matches!(super::parse_update(&raw), Some(super::TgEvent::PackTransfer(r)) if r == raw),
+                "{kind} with fzpk @extra must route to PackTransfer"
+            );
+        }
+        // `fzx` still routes to PacksWrite and never to PackTransfer.
+        let write = serde_json::json!({"@type":"ok","@extra":"fzx7"}).to_string();
+        assert!(matches!(
+            super::parse_update(&write),
+            Some(super::TgEvent::PacksWrite(_))
+        ));
+        // `fzip:` still routes to InstalledPacks and never to PackTransfer.
         let installed = serde_json::json!({"@type":"stickerSets","@extra":"fzip:0"}).to_string();
         assert!(matches!(
             super::parse_update(&installed),

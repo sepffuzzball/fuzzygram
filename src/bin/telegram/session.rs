@@ -57,6 +57,7 @@ use crate::telegram::model::{
     ContentKind, DeleteState, EditState, Message, MessageAction, RasterPreviewRef, ReplyResult,
     ReplyTarget, SearchReply, TgEvent, TimelineMedia, UserInfo, UserKind,
 };
+use crate::telegram::pack_transfer::{self, PackTransferCoordinator};
 use crate::telegram::packs_write::{self, PacksWriteCoordinator};
 use crate::telegram::photo_pick::{PhotoPick, PhotoPickResult, PhotoStatus};
 use crate::telegram::pins::PinsCoordinator;
@@ -1829,6 +1830,74 @@ impl Default for SharedMediaExportState {
         }
     }
 }
+/// A native dialog opened by the pack-transfer lane (save destination / pick import file).
+struct PackTransferDialog {
+    kind: PackTransferDialogKind,
+    rx: mpsc::Receiver<save_dialog::DialogResult>,
+    epoch: u64,
+    request_id: u64,
+}
+
+/// Which native dialog the pack-transfer lane opened.
+#[derive(Clone)]
+enum PackTransferDialogKind {
+    /// "Save file" destination for an export (suggested file name).
+    ExportToFile { suggested_name: String },
+    /// "Open file" picker for an import.
+    ImportFromFile,
+}
+
+/// A background file read/write worker for the pack-transfer lane. File I/O never runs on
+/// the UI thread; the outcome is delivered over `rx` and polled each frame.
+struct PackTransferWorker {
+    kind: PackTransferWorkerKind,
+    rx: mpsc::Receiver<Result<String, String>>,
+}
+
+/// Which worker the pack-transfer lane spawned.
+#[derive(Clone)]
+enum PackTransferWorkerKind {
+    /// Read the user-picked import file (bounded to [`pack_transfer::MAX_FILE_SIZE`]).
+    ReadImport,
+    /// Write the already-built JSON export to the user-picked destination.
+    WriteExport,
+}
+
+/// An in-progress export run (which destination, and whether the collection was acted on).
+struct PackTransferExport {
+    mode: pack_transfer::ExportMode,
+    handled: bool,
+}
+
+/// A click inside the pack-transfer preview modal.
+enum PackTransferModalAction {
+    None,
+    Apply,
+    CancelPreview,
+    CancelApply,
+    Close,
+}
+
+/// The account-scoped pack-transfer lane: a bounded `fzpk` coordinator (one request in
+/// flight, 20 s deadline) plus session-owned dialogs, a worker thread, the paste-input text,
+/// and a generic (never a pack name/title/link/path/content) status note.
+#[derive(Default)]
+struct PackTransferState {
+    coord: PackTransferCoordinator,
+    dialog: Option<PackTransferDialog>,
+    worker: Option<PackTransferWorker>,
+    /// The user's pasted-links text, for an import-from-links run.
+    paste_input: String,
+    /// A generic status note. Never a pack name, title, link, path, or file content.
+    notice: Option<String>,
+    /// Monotonic id per dialog request (stale-result rejection).
+    request_seq: u64,
+    /// The active export run, if any.
+    export: Option<PackTransferExport>,
+    /// Text to copy to the system clipboard on the next UI frame (links-export result).
+    pending_copy: Option<String>,
+}
+
 /// An explicit, unconfirmed pin/unpin intent awaiting the user's confirmation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PinConfirm {
@@ -2852,6 +2921,9 @@ pub struct TelegramSession {
     shared_media_open: bool,
     /// Multi-select + bulk "save selected media to folder..." state for the Shared-media panel.
     shared_media_export: SharedMediaExportState,
+    /// Account-scoped pack-transfer lane (sticker/custom-emoji export & import). A bounded
+    /// `fzpk` coordinator plus session-owned dialogs/worker/status. Reset on auth/account change.
+    pack_transfer: PackTransferState,
     /// A secret chat whose key image dialog is open (`secret_chat_id`), if any.
     secret_key_dialog: Option<i32>,
     /// The full-size AV player currently open, if any.
@@ -3237,6 +3309,7 @@ impl TelegramSession {
             export_modal_draws: 0,
             shared_media_open: false,
             shared_media_export: SharedMediaExportState::default(),
+            pack_transfer: PackTransferState::default(),
             secret_key_dialog: None,
             av_player: None,
             viewer_prefs: super::av_player::ViewerPrefs::default(),
@@ -4255,6 +4328,7 @@ impl TelegramSession {
         self.poll_export_dialog();
         self.poll_bulk_save();
         self.poll_shared_media_export(now);
+        self.poll_pack_transfer(now);
         self.poll_open_note();
         // Sponsored rosters may be requested for eligible channel/bot chats each
         // frame (so they can become displayable without being opened first), and
@@ -4609,6 +4683,7 @@ impl TelegramSession {
             self.downloads_open = false;
             self.reset_bulk_save();
             self.reset_shared_media_export();
+            self.reset_pack_transfer();
             self.shared_media_open = false;
             // A folder-editor op belongs to the lost session; re-arm under a fresh epoch and
             // drop any open form/notice/delete-confirm (the folder list is re-read on the next
@@ -8960,6 +9035,7 @@ impl TelegramSession {
                     self.downloads_open = false;
                     self.reset_bulk_save();
                     self.reset_shared_media_export();
+                    self.reset_pack_transfer();
                     self.av_player = None;
                     self.av_source = None;
                     self.youtube_player = None;
@@ -9203,6 +9279,7 @@ impl TelegramSession {
             TgEvent::InstalledPacks(raw) => self.apply_installed_packs(raw),
             TgEvent::FavoritesWrite(raw) => self.apply_favorites_write(raw),
             TgEvent::PacksWrite(raw) => self.apply_packs_write(raw),
+            TgEvent::PackTransfer(raw) => self.apply_pack_transfer(raw),
             TgEvent::Search(reply) => self.apply_search(reply),
             TgEvent::Actions(raw) => self.apply_action_reply(raw),
             TgEvent::Pins(raw) => self.apply_pins(raw),
@@ -10636,6 +10713,601 @@ impl TelegramSession {
         self.shared_media_export.extra = 0;
         self.shared_media_export.collect_extra = 0;
         self.shared_media_export.seq = 0;
+    }
+    // ---------------------------------------------------------------- pack transfer
+    /// Whether the pack-transfer lane is busy (a request is in flight, a dialog is open, a
+    /// worker is running, or an export/import is mid-flight). Buttons gate on this.
+    fn pack_transfer_active(&self) -> bool {
+        self.pack_transfer.dialog.is_some()
+            || self.pack_transfer.worker.is_some()
+            || self.pack_transfer.coord.is_active()
+    }
+    /// Send any JSON the pack-transfer coordinator asks us to send (one request at a time).
+    fn send_pack_transfer_requests(&mut self, jsons: Vec<String>) {
+        for json in jsons {
+            self.client.send(json);
+        }
+    }
+    /// Begin an export of the account's sticker/emoji packs. Collects the installed and
+    /// archived lists, then (on completion) either opens a save-file dialog (File) or copies
+    /// the t.me links to the clipboard (Links). Gated on the cloud favorites being ready.
+    fn start_pack_transfer_export(&mut self, mode: pack_transfer::ExportMode, now: Instant) {
+        if !self.favorites_ready() || self.pack_transfer_active() {
+            return;
+        }
+        self.pack_transfer.notice = None;
+        self.pack_transfer.export = Some(PackTransferExport {
+            mode,
+            handled: false,
+        });
+        let outgoing = self.pack_transfer.coord.start_export(mode, now);
+        self.send_pack_transfer_requests(outgoing.into_iter().collect());
+    }
+    /// Begin an import from a JSON file: opens an "Open file" picker, reads it off the UI
+    /// thread, parses/validates it, then resolves + previews before applying.
+    fn start_pack_transfer_import_file(&mut self, now: Instant) {
+        if !self.favorites_ready() || self.pack_transfer_active() {
+            return;
+        }
+        self.pack_transfer.notice = None;
+        self.open_pack_transfer_dialog(PackTransferDialogKind::ImportFromFile, now);
+    }
+    /// Begin an import from pasted t.me links: parses the paste text and resolves each pack
+    /// before previewing. Gated on the cloud favorites being ready.
+    fn start_pack_transfer_import_links(&mut self, now: Instant) {
+        if !self.favorites_ready() || self.pack_transfer_active() {
+            return;
+        }
+        let text = self.pack_transfer.paste_input.clone();
+        let (entries, invalid) = pack_transfer::parse_link_import(&text);
+        self.pack_transfer.notice = None;
+        if entries.is_empty() {
+            self.pack_transfer.notice = Some("Nothing to import".to_string());
+            return;
+        }
+        let outgoing = self.pack_transfer.coord.start_import(entries, invalid, now);
+        self.send_pack_transfer_requests(outgoing.into_iter().collect());
+    }
+    /// Handle a raw `fzpk`-flagged pack-transfer reply. Only the exact pending `@extra` is
+    /// correlated; a stale/foreign reply is ignored. Gated on the cloud favorites being ready.
+    fn apply_pack_transfer(&mut self, raw: String) {
+        if !self.favorites_ready() {
+            return;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return;
+        };
+        let now = Instant::now();
+        let outgoing = self.pack_transfer.coord.handle(&value, now);
+        self.send_pack_transfer_requests(outgoing);
+        self.pack_transfer_on_phase(now);
+    }
+    /// Drain a finished dialog / worker outcome, drive the coordinator clock, and surface any
+    /// phase transition. Polled each frame; nothing blocks the UI thread.
+    fn poll_pack_transfer(&mut self, now: Instant) {
+        // 1. A finished native dialog.
+        if let Some(PackTransferDialog {
+            kind,
+            rx,
+            epoch,
+            request_id,
+        }) = self.pack_transfer.dialog.take()
+        {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.finish_pack_transfer_dialog(kind, result, epoch, request_id, now);
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    // Still pending: put it back and wait for a later frame.
+                    self.pack_transfer.dialog = Some(PackTransferDialog {
+                        kind,
+                        rx,
+                        epoch,
+                        request_id,
+                    });
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.finish_pack_transfer_dialog(
+                        kind,
+                        save_dialog::DialogResult::Unavailable,
+                        epoch,
+                        request_id,
+                        now,
+                    );
+                }
+            }
+        }
+        // 2. A finished worker thread.
+        if let Some(PackTransferWorker { kind, rx }) = self.pack_transfer.worker.take() {
+            let result = match rx.try_recv() {
+                Ok(r) => Some(r),
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.pack_transfer.worker = Some(PackTransferWorker {
+                        kind: kind.clone(),
+                        rx,
+                    });
+                    None
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("Couldn't read the file.".to_string()))
+                }
+            };
+            if self.pack_transfer.worker.is_none()
+                && let Some(result) = result
+            {
+                self.on_pack_transfer_worker(kind, result, now);
+            }
+        }
+        // 3. Drive the coordinator (reap deferred deadlines, issue the next request).
+        let outgoing = self.pack_transfer.coord.poll(now);
+        self.send_pack_transfer_requests(outgoing);
+        // 4. Surface any post-drive phase transition (e.g. the export listing completed).
+        self.pack_transfer_on_phase(now);
+    }
+    /// A native pack-transfer dialog completed with `result`. A result that has gone stale
+    /// (a newer epoch, or a newer dialog superseding this `request_id`) must not jam the lane:
+    /// for an export save dialog the coordinator + export state are reset so
+    /// `pack_transfer_active()` can drop to false. A live result is dispatched to
+    /// [`Self::on_pack_transfer_dialog`].
+    fn finish_pack_transfer_dialog(
+        &mut self,
+        kind: PackTransferDialogKind,
+        result: save_dialog::DialogResult,
+        epoch: u64,
+        request_id: u64,
+        now: Instant,
+    ) {
+        if epoch != self.epoch || request_id != self.pack_transfer.request_seq {
+            // Stale: the dialog belongs to a lane that is no longer current.
+            if matches!(kind, PackTransferDialogKind::ExportToFile { .. }) {
+                self.pack_transfer.coord.reset();
+                self.pack_transfer.export = None;
+            }
+            return;
+        }
+        self.on_pack_transfer_dialog(kind, result, now);
+    }
+    /// Reset all pack-transfer state (auth/account change or a full session reset). Drops any
+    /// in-flight request, pending dialog, running worker, and the generic notice. A late reply
+    /// is then ignored because the coordinator no longer has a pending `@extra`.
+    fn reset_pack_transfer(&mut self) {
+        self.pack_transfer.coord.reset();
+        self.pack_transfer.dialog = None;
+        self.pack_transfer.worker = None;
+        self.pack_transfer.export = None;
+        self.pack_transfer.notice = None;
+        self.pack_transfer.pending_copy = None;
+        self.pack_transfer.paste_input.clear();
+    }
+    /// Open a native dialog for the pack-transfer lane (save destination / pick import file).
+    fn open_pack_transfer_dialog(&mut self, kind: PackTransferDialogKind, _now: Instant) {
+        if self.pack_transfer.dialog.is_some() {
+            return;
+        }
+        self.pack_transfer.request_seq += 1;
+        let request_id = self.pack_transfer.request_seq;
+        let rx = match &kind {
+            PackTransferDialogKind::ExportToFile { suggested_name } => {
+                save_dialog::save_file(suggested_name.clone(), self.downloads_dir())
+            }
+            PackTransferDialogKind::ImportFromFile => {
+                save_dialog::pick_file(self.downloads_dir(), "JSON", &["json"])
+            }
+        };
+        self.pack_transfer.dialog = Some(PackTransferDialog {
+            kind,
+            rx,
+            epoch: self.epoch,
+            request_id,
+        });
+    }
+    /// A dialog completed with a pick (or a cancel/unavailable). Spawns the corresponding
+    /// worker thread; never does file I/O on the UI thread.
+    fn on_pack_transfer_dialog(
+        &mut self,
+        kind: PackTransferDialogKind,
+        result: save_dialog::DialogResult,
+        _now: Instant,
+    ) {
+        match result {
+            save_dialog::DialogResult::Picked(path) => match kind {
+                PackTransferDialogKind::ExportToFile { .. } => {
+                    let content = self
+                        .pack_transfer
+                        .coord
+                        .collected()
+                        .map(|c| pack_transfer::encode_packs_file(&c.to_packs_file()))
+                        .unwrap_or_default();
+                    self.spawn_pack_transfer_write(path, content);
+                }
+                PackTransferDialogKind::ImportFromFile => {
+                    self.spawn_pack_transfer_read(path);
+                }
+            },
+            save_dialog::DialogResult::Cancelled | save_dialog::DialogResult::Unavailable => {
+                match kind {
+                    PackTransferDialogKind::ExportToFile { .. } => {
+                        self.pack_transfer.coord.reset();
+                        self.pack_transfer.export = None;
+                        self.pack_transfer.notice = Some("Export cancelled".to_string());
+                    }
+                    PackTransferDialogKind::ImportFromFile => {}
+                }
+            }
+        }
+    }
+    /// Spawn a worker thread to write the export JSON atomically to `path`.
+    fn spawn_pack_transfer_write(&mut self, path: PathBuf, content: String) {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result =
+                pack_transfer::write_atomic(&path, content.as_bytes()).map(|()| String::new());
+            let _ = tx.send(result);
+        });
+        self.pack_transfer.worker = Some(PackTransferWorker {
+            kind: PackTransferWorkerKind::WriteExport,
+            rx,
+        });
+    }
+    /// Spawn a worker thread to read the user-picked import file (bounded to the 1 MiB cap).
+    /// The worker checks `metadata().len()` first and only reads through
+    /// `MAX_FILE_SIZE + 1` bytes, so an oversized file is never slurped into memory; the
+    /// read out-of-bounds condition rejects it with a generic note.
+    fn spawn_pack_transfer_read(&mut self, path: PathBuf) {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let result = (|| -> Result<String, String> {
+                let meta =
+                    std::fs::metadata(&path).map_err(|_| "Couldn't read the file.".to_string())?;
+                if meta.len() > pack_transfer::MAX_FILE_SIZE {
+                    return Err("That file is too large.".to_string());
+                }
+                let file = std::fs::File::open(&path)
+                    .map_err(|_| "Couldn't read the file.".to_string())?;
+                let mut bytes = Vec::new();
+                file.take(pack_transfer::MAX_FILE_SIZE + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|_| "Couldn't read the file.".to_string())?;
+                if bytes.len() as u64 > pack_transfer::MAX_FILE_SIZE {
+                    return Err("That file is too large.".to_string());
+                }
+                String::from_utf8(bytes).map_err(|_| "Couldn't read the file.".to_string())
+            })();
+            let _ = tx.send(result);
+        });
+        self.pack_transfer.worker = Some(PackTransferWorker {
+            kind: PackTransferWorkerKind::ReadImport,
+            rx,
+        });
+    }
+    /// A worker thread finished (read or write). Routes the outcome: a read hands the parsed
+    /// entries to the import lane; a write reports success/failure in the generic note.
+    fn on_pack_transfer_worker(
+        &mut self,
+        kind: PackTransferWorkerKind,
+        result: Result<String, String>,
+        now: Instant,
+    ) {
+        match (kind, result) {
+            (PackTransferWorkerKind::ReadImport, Ok(content)) => {
+                match pack_transfer::parse_packs_file(&content) {
+                    Ok(parsed) => {
+                        let mut entries = Vec::new();
+                        for e in parsed.sticker_sets {
+                            entries.push(pack_transfer::ImportEntry {
+                                kind: pack_transfer::PackKind::Stickers,
+                                name: e.name,
+                                archived: e.archived,
+                            });
+                        }
+                        for e in parsed.emoji_sets {
+                            entries.push(pack_transfer::ImportEntry {
+                                kind: pack_transfer::PackKind::Emoji,
+                                name: e.name,
+                                archived: e.archived,
+                            });
+                        }
+                        if entries.is_empty() {
+                            self.pack_transfer.notice = Some("Nothing to import".to_string());
+                            return;
+                        }
+                        let outgoing = self.pack_transfer.coord.start_import(
+                            entries,
+                            parsed.invalid_names,
+                            now,
+                        );
+                        self.send_pack_transfer_requests(outgoing.into_iter().collect());
+                    }
+                    Err(_) => {
+                        self.pack_transfer.notice = Some("Couldn't import those packs".to_string());
+                    }
+                }
+            }
+            (PackTransferWorkerKind::ReadImport, Err(msg)) => {
+                self.pack_transfer.notice = Some(msg);
+            }
+            (PackTransferWorkerKind::WriteExport, Ok(_)) => {
+                let (sticks, emoji) = self
+                    .pack_transfer
+                    .coord
+                    .collected()
+                    .map(|c| (c.sticker_count(), c.emoji_count()))
+                    .unwrap_or((0, 0));
+                self.pack_transfer.coord.reset();
+                self.pack_transfer.export = None;
+                self.pack_transfer.notice = Some(format!(
+                    "Exported {sticks} sticker packs and {emoji} emoji packs"
+                ));
+            }
+            (PackTransferWorkerKind::WriteExport, Err(msg)) => {
+                self.pack_transfer.coord.reset();
+                self.pack_transfer.export = None;
+                self.pack_transfer.notice = Some(msg);
+            }
+        }
+    }
+    /// After driving the coordinator, act on any phase transition that needs a session side
+    /// effect (e.g. an export listing completed: open a save dialog or copy the links).
+    fn pack_transfer_on_phase(&mut self, now: Instant) {
+        use pack_transfer::TransferPhase as Phase;
+        match self.pack_transfer.coord.phase() {
+            Phase::CollectReady => {
+                if self
+                    .pack_transfer
+                    .export
+                    .as_ref()
+                    .is_some_and(|e| !e.handled)
+                {
+                    let mode = self.pack_transfer.export.as_ref().unwrap().mode;
+                    self.pack_transfer.export.as_mut().unwrap().handled = true;
+                    match mode {
+                        pack_transfer::ExportMode::File => {
+                            self.open_pack_transfer_dialog(
+                                PackTransferDialogKind::ExportToFile {
+                                    suggested_name: "fuzzygram-packs.json".to_string(),
+                                },
+                                now,
+                            );
+                        }
+                        pack_transfer::ExportMode::Links => {
+                            let (text, count) =
+                                if let Some(collect) = self.pack_transfer.coord.collected() {
+                                    (
+                                        collect.links_text(),
+                                        collect.sticker_count() + collect.emoji_count(),
+                                    )
+                                } else {
+                                    (String::new(), 0)
+                                };
+                            if !text.is_empty() {
+                                self.pack_transfer.pending_copy = Some(text);
+                            }
+                            if count > 0 {
+                                self.pack_transfer.notice = Some(format!("Copied {count} links"));
+                            } else {
+                                self.pack_transfer.notice = Some("No packs to copy".to_string());
+                            }
+                            self.pack_transfer.coord.reset();
+                            self.pack_transfer.export = None;
+                        }
+                    }
+                }
+            }
+            Phase::Failed => {
+                self.pack_transfer.notice = Some("Couldn't load your packs".to_string());
+                self.pack_transfer.coord.reset();
+                self.pack_transfer.export = None;
+            }
+            _ => {}
+        }
+    }
+    /// The user confirmed the preview: start applying the plan.
+    fn begin_pack_transfer_apply(&mut self, now: Instant) {
+        let outgoing = self.pack_transfer.coord.begin_apply(now);
+        self.send_pack_transfer_requests(outgoing.into_iter().collect());
+    }
+    /// The user cancelled the preview (no changes applied yet).
+    fn cancel_pack_transfer_preview(&mut self) {
+        self.pack_transfer.coord.cancel_preview();
+    }
+    /// The user cancelled an in-flight apply: stop after the current `changeStickerSet`.
+    fn cancel_pack_transfer_apply(&mut self) {
+        self.pack_transfer.coord.cancel_apply();
+    }
+    /// The user dismissed the import summary modal.
+    fn finish_pack_transfer_modal(&mut self) {
+        self.pack_transfer.coord.reset();
+    }
+    /// Render the pack-transfer controls (export/import buttons + paste field). Disabled while
+    /// a transfer is busy or the cloud favorites are not ready. Also copies any pending
+    /// links-export text to the system clipboard via the frame's `ctx`.
+    fn pack_transfer_ui(&mut self, ui: &mut egui::Ui, now: Instant) {
+        if let Some(text) = self.pack_transfer.pending_copy.take() {
+            ui.ctx().copy_text(text);
+        }
+        if let Some(notice) = &self.pack_transfer.notice {
+            ui.weak(notice);
+        }
+        ui.separator();
+        let busy = self.pack_transfer_active();
+        let ready = self.favorites_ready();
+        ui.horizontal(|ui| {
+            let export = ui
+                .add_enabled(ready && !busy, egui::Button::new("Export packs to file..."))
+                .clicked();
+            let copy = ui
+                .add_enabled(ready && !busy, egui::Button::new("Copy pack links"))
+                .clicked();
+            let import_file = ui
+                .add_enabled(
+                    ready && !busy,
+                    egui::Button::new("Import packs from file..."),
+                )
+                .clicked();
+            if export {
+                self.start_pack_transfer_export(pack_transfer::ExportMode::File, now);
+            }
+            if copy {
+                self.start_pack_transfer_export(pack_transfer::ExportMode::Links, now);
+            }
+            if import_file {
+                self.start_pack_transfer_import_file(now);
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::multiline(&mut self.pack_transfer.paste_input)
+                    .desired_rows(3)
+                    .desired_width(320.0)
+                    .hint_text("Paste t.me links"),
+            );
+            let import_links = ui
+                .add_enabled(ready && !busy, egui::Button::new("Import from links..."))
+                .clicked();
+            if import_links {
+                self.start_pack_transfer_import_links(now);
+            }
+        });
+    }
+    /// Render the import preview/apply modal (shown only for import phases, never for an
+    /// export). May show pack titles; status text stays generic.
+    fn render_pack_transfer_modal(&mut self, ctx: &egui::Context) {
+        use pack_transfer::TransferPhase as Phase;
+        let phase = self.pack_transfer.coord.phase();
+        if matches!(phase, Phase::Idle | Phase::Collecting | Phase::CollectReady) {
+            return;
+        }
+        let mut action = PackTransferModalAction::None;
+        let mut open = true;
+        egui::Window::new("Import packs")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .open(&mut open)
+            .show(ctx, |ui| match phase {
+                Phase::Resolving => {
+                    ui.label("Checking your packs...");
+                    if ui.button("Cancel").clicked() {
+                        action = PackTransferModalAction::CancelPreview;
+                    }
+                }
+                Phase::Preview => {
+                    if let Some(plan) = self.pack_transfer.coord.plan() {
+                        Self::render_pack_transfer_plan(ui, plan);
+                    }
+                    let install_count = self
+                        .pack_transfer
+                        .coord
+                        .plan()
+                        .map_or(0, |p| p.to_install.len());
+                    let can_install = self
+                        .pack_transfer
+                        .coord
+                        .plan()
+                        .is_some_and(|p| !p.to_install.is_empty());
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                can_install,
+                                egui::Button::new(format!("Install {install_count} packs")),
+                            )
+                            .clicked()
+                        {
+                            action = PackTransferModalAction::Apply;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            action = PackTransferModalAction::CancelPreview;
+                        }
+                    });
+                }
+                Phase::Applying => {
+                    let (done, total) = self.pack_transfer.coord.apply_progress().unwrap_or((0, 0));
+                    ui.label(format!("Installing {done} of {total}..."));
+                    if ui.button("Cancel").clicked() {
+                        action = PackTransferModalAction::CancelApply;
+                    }
+                }
+                Phase::Finished => {
+                    if let Some(summary) = self.pack_transfer.coord.summary() {
+                        let mut text = format!(
+                            "Installed {}, already had {}",
+                            summary.installed, summary.already_installed
+                        );
+                        if summary.not_found > 0 {
+                            text.push_str(&format!(", not found {}", summary.not_found));
+                        }
+                        if summary.failed > 0 {
+                            text.push_str(&format!(", failed {}", summary.failed));
+                        }
+                        if summary.skipped > 0 {
+                            text.push_str(&format!(", skipped {}", summary.skipped));
+                        }
+                        ui.label(text);
+                        if summary.cancelled {
+                            ui.label("Cancelled.");
+                        }
+                    }
+                    if ui.button("Close").clicked() {
+                        action = PackTransferModalAction::Close;
+                    }
+                }
+                _ => {}
+            });
+        match action {
+            PackTransferModalAction::Apply => self.begin_pack_transfer_apply(Instant::now()),
+            PackTransferModalAction::CancelPreview => self.cancel_pack_transfer_preview(),
+            PackTransferModalAction::CancelApply => self.cancel_pack_transfer_apply(),
+            PackTransferModalAction::Close => self.finish_pack_transfer_modal(),
+            PackTransferModalAction::None => {}
+        }
+        if !open {
+            match phase {
+                Phase::Finished => self.finish_pack_transfer_modal(),
+                _ => self.pack_transfer.coord.reset(),
+            }
+        }
+    }
+    /// Render one import-plan row set (titles allowed; counts are generic integers). At most
+    /// [`PREVIEW_TITLE_LIMIT`] titles are shown; the remainder is summarized as "and K more".
+    fn render_pack_transfer_plan(ui: &mut egui::Ui, plan: &pack_transfer::ImportPlan) {
+        const PREVIEW_TITLE_LIMIT: usize = 50;
+        if !plan.to_install.is_empty() {
+            ui.label(format!("To install ({})", plan.to_install.len()));
+            for target in plan.to_install.iter().take(PREVIEW_TITLE_LIMIT) {
+                let title = if target.title.trim().is_empty() {
+                    "(unnamed pack)"
+                } else {
+                    target.title.as_str()
+                };
+                ui.label(title);
+            }
+            if plan.to_install.len() > PREVIEW_TITLE_LIMIT {
+                ui.label(format!(
+                    "and {} more",
+                    plan.to_install.len() - PREVIEW_TITLE_LIMIT
+                ));
+            }
+        }
+        let mut parts = Vec::new();
+        if plan.already_installed > 0 {
+            parts.push(format!("Already installed: {}", plan.already_installed));
+        }
+        if plan.not_found > 0 {
+            parts.push(format!("Not found: {}", plan.not_found));
+        }
+        if plan.wrong_type > 0 {
+            parts.push(format!("Wrong type: {}", plan.wrong_type));
+        }
+        if plan.invalid > 0 {
+            parts.push(format!("Skipped: {}", plan.invalid));
+        }
+        if plan.failed > 0 {
+            parts.push(format!("Failed: {}", plan.failed));
+        }
+        if !parts.is_empty() {
+            ui.weak(parts.join("  "));
+        }
     }
     /// Revalidate and open a downloaded file with the system opener. In-memory revalidation
     /// happens here on the UI thread; the authoritative safety check (`open_allowed`) plus the
@@ -22215,6 +22887,8 @@ impl TelegramSession {
         self.render_favorites_confirm(ui.ctx());
         // Render a pending destructive installed-pack confirmation (if any).
         self.render_packs_confirm(ui.ctx());
+        // Render the pack-transfer import preview/apply modal (if an import is active).
+        self.render_pack_transfer_modal(ui.ctx());
         let prev_section = self.cloud_section;
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(
@@ -22358,6 +23032,8 @@ impl TelegramSession {
         }
         // Install-by-name / preview: search a pack by name and install/remove it directly.
         self.install_by_name_ui(ui, now);
+        // Export/import the account's sticker & custom-emoji packs (JSON file or t.me links).
+        self.pack_transfer_ui(ui, now);
     }
     /// Maps an installed-packs UI intent onto the coordinators. Destructive archive/remove
     /// intents only stage a confirmation modal (no mutation sent yet); every other intent
@@ -30679,6 +31355,831 @@ mod tests {
         assert!(TelegramSession::shared_media_select_available(
             MediaTab::Gif
         ));
+    }
+    // ------------------------------------------------------- pack-transfer helpers
+    /// A raw `stickerSetInfo` row for a pack-transfer `stickerSets` reply.
+    fn pt_set_row(
+        id: i64,
+        name: &str,
+        installed: bool,
+        archived: bool,
+        sticker_type: &str,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "@type": "stickerSetInfo",
+            "id": id,
+            "title": "Title",
+            "name": name,
+            "is_installed": installed,
+            "is_archived": archived,
+            "is_official": false,
+            "sticker_type": { "@type": sticker_type },
+            "size": 1,
+            "covers": [],
+        })
+    }
+    /// A raw `stickerSets` reply carrying `sets`.
+    fn pt_list_reply(extra: &str, sets: Vec<serde_json::Value>) -> serde_json::Value {
+        serde_json::json!({
+            "@type": "stickerSets",
+            "@extra": extra,
+            "total_count": sets.len(),
+            "sets": sets,
+        })
+    }
+    /// A raw `stickerSet` reply for a pack-transfer `searchStickerSet` resolution.
+    fn pt_set_reply(
+        extra: &str,
+        id: i64,
+        title: &str,
+        name: &str,
+        installed: bool,
+        archived: bool,
+        sticker_type: &str,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "@type": "stickerSet", "@extra": extra, "id": id, "title": title, "name": name,
+            "is_installed": installed, "is_archived": archived, "is_official": false,
+            "sticker_type": { "@type": sticker_type }, "stickers": [], "emojis": [],
+        })
+    }
+    /// Feed a pack-transfer reply through the normal dispatch path.
+    fn pt_feed(session: &mut TelegramSession, raw: serde_json::Value) {
+        session.apply(TgEvent::PackTransfer(raw.to_string()));
+    }
+    /// Drain the pack-transfer worker thread (bounded wait).
+    fn drain_pack_transfer_worker(session: &mut TelegramSession) {
+        for _ in 0..1000 {
+            session.poll_pack_transfer(Instant::now());
+            if session.pack_transfer.worker.is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("pack-transfer worker never finished");
+    }
+    #[test]
+    fn pack_transfer_export_file_writes_json() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        session.start_pack_transfer_export(pack_transfer::ExportMode::File, Instant::now());
+
+        // Installed regular.
+        let extra = fake
+            .last_extra_of_type("getInstalledStickerSets")
+            .expect("first installed request");
+        pt_feed(
+            &mut session,
+            pt_list_reply(
+                &extra,
+                vec![pt_set_row(1, "aa", true, false, "stickerTypeRegular")],
+            ),
+        );
+        // Installed emoji.
+        let extra = fake
+            .last_extra_of_type("getInstalledStickerSets")
+            .expect("emoji installed request");
+        pt_feed(
+            &mut session,
+            pt_list_reply(
+                &extra,
+                vec![pt_set_row(2, "ee", true, false, "stickerTypeCustomEmoji")],
+            ),
+        );
+        // Archived regular.
+        let extra = fake
+            .last_extra_of_type("getArchivedStickerSets")
+            .expect("archived request");
+        pt_feed(
+            &mut session,
+            pt_list_reply(
+                &extra,
+                vec![pt_set_row(3, "zz", false, true, "stickerTypeRegular")],
+            ),
+        );
+        // Archived emoji.
+        let extra = fake
+            .last_extra_of_type("getArchivedStickerSets")
+            .expect("archived emoji request");
+        pt_feed(
+            &mut session,
+            pt_list_reply(
+                &extra,
+                vec![pt_set_row(4, "ww", false, true, "stickerTypeCustomEmoji")],
+            ),
+        );
+
+        assert!(
+            session.pack_transfer.dialog.is_some(),
+            "a completed export must open the save dialog"
+        );
+
+        let dest = tempfile::tempdir().unwrap();
+        let path = dest.path().join("fuzzygram-packs.json");
+        let (tx, rx) = std::sync::mpsc::channel();
+        session.pack_transfer.dialog.as_mut().unwrap().rx = rx;
+        tx.send(DialogResult::Picked(path.clone())).unwrap();
+        session.poll_pack_transfer(Instant::now());
+        drain_pack_transfer_worker(&mut session);
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        let parsed = pack_transfer::parse_packs_file(&content).expect("written file parses");
+        assert_eq!(parsed.sticker_sets.len(), 2);
+        assert_eq!(parsed.sticker_sets[0].name, "aa");
+        assert_eq!(parsed.sticker_sets[1].name, "zz");
+        assert_eq!(parsed.emoji_sets.len(), 2);
+        assert_eq!(parsed.emoji_sets[0].name, "ee");
+        assert_eq!(parsed.emoji_sets[1].name, "ww");
+    }
+    #[test]
+    fn pack_transfer_export_links_stages_clipboard_text() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        session.start_pack_transfer_export(pack_transfer::ExportMode::Links, Instant::now());
+
+        let extra = fake
+            .last_extra_of_type("getInstalledStickerSets")
+            .expect("first installed request");
+        pt_feed(
+            &mut session,
+            pt_list_reply(
+                &extra,
+                vec![pt_set_row(1, "aa", true, false, "stickerTypeRegular")],
+            ),
+        );
+        let extra = fake
+            .last_extra_of_type("getInstalledStickerSets")
+            .expect("emoji installed request");
+        pt_feed(
+            &mut session,
+            pt_list_reply(
+                &extra,
+                vec![pt_set_row(2, "ee", true, false, "stickerTypeCustomEmoji")],
+            ),
+        );
+        let extra = fake
+            .last_extra_of_type("getArchivedStickerSets")
+            .expect("archived request");
+        pt_feed(
+            &mut session,
+            pt_list_reply(
+                &extra,
+                vec![pt_set_row(3, "zz", false, true, "stickerTypeRegular")],
+            ),
+        );
+        let extra = fake
+            .last_extra_of_type("getArchivedStickerSets")
+            .expect("archived emoji request");
+        pt_feed(
+            &mut session,
+            pt_list_reply(
+                &extra,
+                vec![pt_set_row(4, "ww", false, true, "stickerTypeCustomEmoji")],
+            ),
+        );
+
+        assert_eq!(
+            session.pack_transfer.pending_copy.as_deref(),
+            Some(
+                "https://t.me/addstickers/aa\nhttps://t.me/addstickers/zz\nhttps://t.me/addemoji/ee\nhttps://t.me/addemoji/ww"
+            )
+        );
+        assert_eq!(
+            session.pack_transfer.notice.as_deref(),
+            Some("Copied 4 links")
+        );
+        assert_eq!(
+            session.pack_transfer.coord.phase(),
+            pack_transfer::TransferPhase::Idle
+        );
+        assert!(session.pack_transfer.export.is_none());
+    }
+    #[test]
+    fn pack_transfer_import_links_resolves_and_applies() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        session.pack_transfer.paste_input =
+            "https://t.me/addstickers/alpha\nhttps://t.me/addemoji/beta".to_string();
+        session.start_pack_transfer_import_links(Instant::now());
+
+        let extra = fake
+            .last_extra_of_type("searchStickerSet")
+            .expect("first search");
+        pt_feed(
+            &mut session,
+            serde_json::json!({
+                "@type": "stickerSet", "@extra": extra, "id": 5, "title": "Alpha", "name": "alpha",
+                "is_installed": false, "is_archived": false, "is_official": false,
+                "sticker_type": { "@type": "stickerTypeRegular" }, "stickers": [], "emojis": [],
+            }),
+        );
+        let extra = fake
+            .last_extra_of_type("searchStickerSet")
+            .expect("second search");
+        pt_feed(
+            &mut session,
+            serde_json::json!({
+                "@type": "stickerSet", "@extra": extra, "id": 6, "title": "Beta", "name": "beta",
+                "is_installed": false, "is_archived": false, "is_official": false,
+                "sticker_type": { "@type": "stickerTypeCustomEmoji" }, "stickers": [], "emojis": [],
+            }),
+        );
+        assert_eq!(
+            session.pack_transfer.coord.phase(),
+            pack_transfer::TransferPhase::Preview
+        );
+        let plan = session.pack_transfer.coord.plan().unwrap();
+        assert_eq!(plan.to_install.len(), 2);
+
+        session.begin_pack_transfer_apply(Instant::now());
+        let extra = fake
+            .last_extra_of_type("changeStickerSet")
+            .expect("first change");
+        pt_feed(
+            &mut session,
+            serde_json::json!({ "@type": "ok", "@extra": extra }),
+        );
+        let extra = fake
+            .last_extra_of_type("changeStickerSet")
+            .expect("second change");
+        pt_feed(
+            &mut session,
+            serde_json::json!({ "@type": "ok", "@extra": extra }),
+        );
+        assert_eq!(
+            session.pack_transfer.coord.phase(),
+            pack_transfer::TransferPhase::Finished
+        );
+        let summary = session.pack_transfer.coord.summary().unwrap();
+        assert_eq!(summary.installed, 2);
+        assert_eq!(summary.already_installed, 0);
+        assert_eq!(summary.skipped, 0);
+    }
+    #[test]
+    fn pack_transfer_import_file_reads_and_previews() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("packs.json");
+        std::fs::write(
+            &path,
+            r#"{"format":"fuzzygram-packs","version":1,"sticker_sets":[{"name":"aa","title":"A","archived":false}],"emoji_sets":[{"name":"ee","title":"E","archived":false}]}"#,
+        )
+        .unwrap();
+        session.start_pack_transfer_import_file(Instant::now());
+        assert!(session.pack_transfer.dialog.is_some());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        session.pack_transfer.dialog.as_mut().unwrap().rx = rx;
+        tx.send(DialogResult::Picked(path)).unwrap();
+        session.poll_pack_transfer(Instant::now());
+        drain_pack_transfer_worker(&mut session);
+
+        assert_eq!(
+            session.pack_transfer.coord.phase(),
+            pack_transfer::TransferPhase::Resolving,
+            "the read worker must hand the parsed entries to the resolving lane"
+        );
+        let extra = fake
+            .last_extra_of_type("searchStickerSet")
+            .expect("first search");
+        pt_feed(
+            &mut session,
+            serde_json::json!({
+                "@type": "stickerSet", "@extra": extra, "id": 5, "title": "A", "name": "aa",
+                "is_installed": false, "is_archived": false, "is_official": false,
+                "sticker_type": { "@type": "stickerTypeRegular" }, "stickers": [], "emojis": [],
+            }),
+        );
+        let extra = fake
+            .last_extra_of_type("searchStickerSet")
+            .expect("second search");
+        pt_feed(
+            &mut session,
+            serde_json::json!({
+                "@type": "stickerSet", "@extra": extra, "id": 6, "title": "E", "name": "ee",
+                "is_installed": false, "is_archived": false, "is_official": false,
+                "sticker_type": { "@type": "stickerTypeCustomEmoji" }, "stickers": [], "emojis": [],
+            }),
+        );
+        assert_eq!(
+            session.pack_transfer.coord.phase(),
+            pack_transfer::TransferPhase::Preview
+        );
+        let plan = session.pack_transfer.coord.plan().unwrap();
+        assert_eq!(plan.to_install.len(), 2);
+        assert_eq!(plan.to_install[0].title, "A");
+        assert_eq!(plan.to_install[1].title, "E");
+    }
+    #[test]
+    fn pack_transfer_json_import_archived_true_reaches_change_request() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("packs.json");
+        std::fs::write(
+            &path,
+            r#"{"format":"fuzzygram-packs","version":1,"sticker_sets":[{"name":"aa","title":"A","archived":true}],"emoji_sets":[]}"#,
+        )
+        .unwrap();
+        session.start_pack_transfer_import_file(Instant::now());
+        let (tx, rx) = std::sync::mpsc::channel();
+        session.pack_transfer.dialog.as_mut().unwrap().rx = rx;
+        tx.send(DialogResult::Picked(path)).unwrap();
+        session.poll_pack_transfer(Instant::now());
+        drain_pack_transfer_worker(&mut session);
+        let extra = fake
+            .last_extra_of_type("searchStickerSet")
+            .expect("a search must be sent");
+        pt_feed(
+            &mut session,
+            pt_set_reply(&extra, 5, "A", "aa", false, false, "stickerTypeRegular"),
+        );
+        assert_eq!(
+            session.pack_transfer.coord.phase(),
+            pack_transfer::TransferPhase::Preview
+        );
+        session.begin_pack_transfer_apply(Instant::now());
+        let changes = fake.sent_bodies_of_type("changeStickerSet");
+        assert_eq!(changes.len(), 1, "one pack to install");
+        assert_eq!(changes[0]["is_installed"], true);
+        assert_eq!(
+            changes[0]["is_archived"], true,
+            "a JSON archived row stays archived"
+        );
+    }
+    #[test]
+    fn pack_transfer_links_import_archived_false_reaches_change_request() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        session.pack_transfer.paste_input = "https://t.me/addstickers/cc".to_string();
+        session.start_pack_transfer_import_links(Instant::now());
+        let extra = fake
+            .last_extra_of_type("searchStickerSet")
+            .expect("a search must be sent");
+        pt_feed(
+            &mut session,
+            pt_set_reply(&extra, 5, "C", "cc", false, false, "stickerTypeRegular"),
+        );
+        session.begin_pack_transfer_apply(Instant::now());
+        let changes = fake.sent_bodies_of_type("changeStickerSet");
+        assert_eq!(changes.len(), 1, "one pack to install");
+        assert_eq!(changes[0]["is_installed"], true);
+        assert_eq!(
+            changes[0]["is_archived"], false,
+            "a links import is never archived"
+        );
+    }
+    #[test]
+    fn pack_transfer_import_already_installed_active_and_archived_skips_change() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        session.pack_transfer.paste_input =
+            "https://t.me/addstickers/activepack\nhttps://t.me/addstickers/archpack".to_string();
+        session.start_pack_transfer_import_links(Instant::now());
+        let extra = fake
+            .last_extra_of_type("searchStickerSet")
+            .expect("first search");
+        pt_feed(
+            &mut session,
+            pt_set_reply(
+                &extra,
+                1,
+                "Active",
+                "activepack",
+                true,
+                false,
+                "stickerTypeRegular",
+            ),
+        );
+        let extra = fake
+            .last_extra_of_type("searchStickerSet")
+            .expect("second search");
+        pt_feed(
+            &mut session,
+            pt_set_reply(
+                &extra,
+                2,
+                "Arch",
+                "archpack",
+                true,
+                true,
+                "stickerTypeRegular",
+            ),
+        );
+        assert_eq!(
+            session.pack_transfer.coord.phase(),
+            pack_transfer::TransferPhase::Preview
+        );
+        let plan = session.pack_transfer.coord.plan().unwrap();
+        assert!(plan.to_install.is_empty());
+        assert_eq!(plan.already_installed, 2);
+        session.begin_pack_transfer_apply(Instant::now());
+        assert!(
+            fake.sent_bodies_of_type("changeStickerSet").is_empty(),
+            "already-installed sets must not be changed"
+        );
+        assert_eq!(
+            session.pack_transfer.coord.phase(),
+            pack_transfer::TransferPhase::Finished
+        );
+        let summary = session.pack_transfer.coord.summary().unwrap();
+        assert_eq!(summary.already_installed, 2);
+        assert_eq!(summary.installed, 0);
+    }
+    #[test]
+    fn pack_transfer_cancel_mid_apply_stops_after_inflight() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        session.pack_transfer.paste_input =
+            "https://t.me/addstickers/a\nhttps://t.me/addstickers/b\nhttps://t.me/addstickers/c"
+                .to_string();
+        session.start_pack_transfer_import_links(Instant::now());
+        for (id, name) in [(5u64, "a"), (6, "b"), (7, "c")] {
+            let extra = fake
+                .last_extra_of_type("searchStickerSet")
+                .expect("search for each entry");
+            pt_feed(
+                &mut session,
+                pt_set_reply(
+                    &extra,
+                    id as i64,
+                    name,
+                    name,
+                    false,
+                    false,
+                    "stickerTypeRegular",
+                ),
+            );
+        }
+        assert_eq!(
+            session.pack_transfer.coord.plan().unwrap().to_install.len(),
+            3
+        );
+
+        session.begin_pack_transfer_apply(Instant::now());
+        let c1 = fake
+            .last_extra_of_type("changeStickerSet")
+            .expect("first change");
+        pt_feed(
+            &mut session,
+            serde_json::json!({ "@type": "ok", "@extra": c1 }),
+        );
+        let c2 = fake
+            .last_extra_of_type("changeStickerSet")
+            .expect("second change");
+        assert_ne!(c1, c2);
+        session.cancel_pack_transfer_apply();
+        pt_feed(
+            &mut session,
+            serde_json::json!({ "@type": "ok", "@extra": c2 }),
+        );
+
+        assert_eq!(
+            fake.sent_bodies_of_type("changeStickerSet").len(),
+            2,
+            "the third change must not be sent after a cancel"
+        );
+        assert_eq!(
+            session.pack_transfer.coord.phase(),
+            pack_transfer::TransferPhase::Finished
+        );
+        let summary = session.pack_transfer.coord.summary().unwrap();
+        assert_eq!(summary.installed, 2);
+        assert!(summary.cancelled);
+    }
+    #[test]
+    fn pack_transfer_stale_import_picker_dispatches_nothing() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("packs.json");
+        std::fs::write(
+            &path,
+            r#"{"format":"fuzzygram-packs","version":1,"sticker_sets":[{"name":"aa","title":"A","archived":false}],"emoji_sets":[]}"#,
+        )
+        .unwrap();
+
+        // Stale epoch: the dialog result is dropped before any worker or request.
+        session.start_pack_transfer_import_file(Instant::now());
+        let (tx, rx) = std::sync::mpsc::channel();
+        session.pack_transfer.dialog.as_mut().unwrap().rx = rx;
+        tx.send(DialogResult::Picked(path.clone())).unwrap();
+        session.epoch = session.epoch.wrapping_add(1);
+        let before = fake.sent.borrow().len();
+        session.poll_pack_transfer(Instant::now());
+        assert!(session.pack_transfer.worker.is_none());
+        assert_eq!(
+            fake.sent.borrow().len(),
+            before,
+            "nothing must be dispatched"
+        );
+        assert!(session.pack_transfer.dialog.is_none());
+        assert_eq!(
+            session.pack_transfer.coord.phase(),
+            pack_transfer::TransferPhase::Idle
+        );
+
+        // Stale request id: a newer dialog superseded this pick; still nothing dispatched.
+        session.start_pack_transfer_import_file(Instant::now());
+        let (tx, rx) = std::sync::mpsc::channel();
+        session.pack_transfer.dialog.as_mut().unwrap().rx = rx;
+        tx.send(DialogResult::Picked(path)).unwrap();
+        session.pack_transfer.request_seq += 1;
+        let before = fake.sent.borrow().len();
+        session.poll_pack_transfer(Instant::now());
+        assert!(session.pack_transfer.worker.is_none());
+        assert_eq!(
+            fake.sent.borrow().len(),
+            before,
+            "nothing must be dispatched"
+        );
+        assert_eq!(
+            session.pack_transfer.coord.phase(),
+            pack_transfer::TransferPhase::Idle
+        );
+    }
+    #[test]
+    fn pack_transfer_reset_during_resolving_drops_late_reply() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        session.pack_transfer.paste_input = "https://t.me/addstickers/alpha".to_string();
+        session.start_pack_transfer_import_links(Instant::now());
+        let extra = fake
+            .last_extra_of_type("searchStickerSet")
+            .expect("a search must be sent");
+        let before = fake.sent.borrow().len();
+        session.reset_pack_transfer();
+        assert_eq!(
+            session.pack_transfer.coord.phase(),
+            pack_transfer::TransferPhase::Idle
+        );
+        pt_feed(
+            &mut session,
+            pt_set_reply(&extra, 5, "A", "alpha", false, false, "stickerTypeRegular"),
+        );
+        assert_eq!(
+            fake.sent.borrow().len(),
+            before,
+            "a late reply must be ignored"
+        );
+        assert_eq!(
+            session.pack_transfer.coord.phase(),
+            pack_transfer::TransferPhase::Idle
+        );
+    }
+    #[test]
+    fn pack_transfer_search_timeout_marks_failed_and_moves_on() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        let t0 = Instant::now();
+        session.pack_transfer.paste_input =
+            "https://t.me/addstickers/alpha\nhttps://t.me/addemoji/beta".to_string();
+        session.start_pack_transfer_import_links(t0);
+        assert_eq!(fake.sent_bodies_of_type("searchStickerSet").len(), 1);
+        session.poll_pack_transfer(t0 + Duration::from_secs(21));
+        let searches = fake.sent_bodies_of_type("searchStickerSet");
+        assert_eq!(searches.len(), 2, "a timed-out search moves the lane on");
+        assert_eq!(searches[1]["name"], "beta");
+        let beta_extra = searches[1]["@extra"].as_str().unwrap().to_string();
+        pt_feed(
+            &mut session,
+            pt_set_reply(
+                &beta_extra,
+                6,
+                "B",
+                "beta",
+                false,
+                false,
+                "stickerTypeCustomEmoji",
+            ),
+        );
+        assert_eq!(
+            session.pack_transfer.coord.phase(),
+            pack_transfer::TransferPhase::Preview
+        );
+        let plan = session.pack_transfer.coord.plan().unwrap();
+        assert_eq!(plan.to_install.len(), 1, "only beta is installable");
+        assert_eq!(plan.failed, 1, "alpha timed out and was marked failed");
+    }
+    #[test]
+    fn pack_transfer_wrong_type_resolutions_land_in_skip() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        // An emoji link resolving to a regular set, and a sticker link resolving to a mask
+        // set, both land in wrong_type (skipped), never installed.
+        session.pack_transfer.paste_input =
+            "https://t.me/addemoji/emopack\nhttps://t.me/addstickers/maskpack".to_string();
+        session.start_pack_transfer_import_links(Instant::now());
+        let extra = fake
+            .last_extra_of_type("searchStickerSet")
+            .expect("first search");
+        pt_feed(
+            &mut session,
+            pt_set_reply(
+                &extra,
+                5,
+                "E",
+                "emopack",
+                false,
+                false,
+                "stickerTypeRegular",
+            ),
+        );
+        let extra = fake
+            .last_extra_of_type("searchStickerSet")
+            .expect("second search");
+        pt_feed(
+            &mut session,
+            pt_set_reply(&extra, 6, "M", "maskpack", false, false, "stickerTypeMask"),
+        );
+        assert_eq!(
+            session.pack_transfer.coord.phase(),
+            pack_transfer::TransferPhase::Preview
+        );
+        let plan = session.pack_transfer.coord.plan().unwrap();
+        assert!(plan.to_install.is_empty());
+        assert_eq!(plan.wrong_type, 2);
+        session.begin_pack_transfer_apply(Instant::now());
+        assert!(
+            fake.sent_bodies_of_type("changeStickerSet").is_empty(),
+            "wrong-type entries must not be changed"
+        );
+        let summary = session.pack_transfer.coord.summary().unwrap();
+        assert_eq!(summary.skipped, 2);
+    }
+    #[test]
+    fn pack_transfer_stale_export_dialog_does_not_jam_lane() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        session.start_pack_transfer_export(pack_transfer::ExportMode::File, Instant::now());
+
+        let extra = fake
+            .last_extra_of_type("getInstalledStickerSets")
+            .expect("installed regular request");
+        pt_feed(
+            &mut session,
+            pt_list_reply(
+                &extra,
+                vec![pt_set_row(1, "a", true, false, "stickerTypeRegular")],
+            ),
+        );
+        let extra = fake
+            .last_extra_of_type("getInstalledStickerSets")
+            .expect("installed emoji request");
+        pt_feed(
+            &mut session,
+            pt_list_reply(
+                &extra,
+                vec![pt_set_row(2, "e", true, false, "stickerTypeCustomEmoji")],
+            ),
+        );
+        let extra = fake
+            .last_extra_of_type("getArchivedStickerSets")
+            .expect("archived request");
+        pt_feed(
+            &mut session,
+            pt_list_reply(
+                &extra,
+                vec![pt_set_row(3, "z", false, true, "stickerTypeRegular")],
+            ),
+        );
+        let extra = fake
+            .last_extra_of_type("getArchivedStickerSets")
+            .expect("archived emoji request");
+        pt_feed(
+            &mut session,
+            pt_list_reply(
+                &extra,
+                vec![pt_set_row(4, "w", false, true, "stickerTypeCustomEmoji")],
+            ),
+        );
+        assert!(
+            session.pack_transfer.dialog.is_some(),
+            "save dialog must open"
+        );
+        assert!(session.pack_transfer_active());
+
+        // Make the dialog stale and deliver a pick: the lane must not stay busy.
+        session.epoch = session.epoch.wrapping_add(1);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("packs.json");
+        let (tx, rx) = std::sync::mpsc::channel();
+        session.pack_transfer.dialog.as_mut().unwrap().rx = rx;
+        tx.send(DialogResult::Picked(path)).unwrap();
+        session.poll_pack_transfer(Instant::now());
+
+        assert!(session.pack_transfer.dialog.is_none());
+        assert!(session.pack_transfer.worker.is_none());
+        assert!(
+            !session.pack_transfer_active(),
+            "lane must not be stuck busy"
+        );
+        assert_eq!(
+            session.pack_transfer.coord.phase(),
+            pack_transfer::TransferPhase::Idle
+        );
+        assert!(session.pack_transfer.export.is_none());
+    }
+    #[test]
+    fn pack_transfer_archived_paging_at_session_level() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        session.start_pack_transfer_export(pack_transfer::ExportMode::File, Instant::now());
+
+        let inst_re = fake
+            .last_extra_of_type("getInstalledStickerSets")
+            .expect("installed regular request");
+        pt_feed(
+            &mut session,
+            pt_list_reply(
+                &inst_re,
+                vec![pt_set_row(1, "a", true, false, "stickerTypeRegular")],
+            ),
+        );
+        let inst_emoji_re = fake
+            .last_extra_of_type("getInstalledStickerSets")
+            .expect("installed emoji request");
+        pt_feed(
+            &mut session,
+            pt_list_reply(
+                &inst_emoji_re,
+                vec![pt_set_row(2, "e", true, false, "stickerTypeCustomEmoji")],
+            ),
+        );
+
+        // First archived regular page is FULL (100 sets, ids 10..=109).
+        let arch_re = fake
+            .last_extra_of_type("getArchivedStickerSets")
+            .expect("archived request");
+        let full: Vec<serde_json::Value> = (0..100)
+            .map(|i| pt_set_row(i + 10, &format!("p{i}"), false, true, "stickerTypeRegular"))
+            .collect();
+        pt_feed(&mut session, pt_list_reply(&arch_re, full));
+
+        // The next archived request must page again, offset = the last set id (109).
+        let archived = fake.sent_bodies_of_type("getArchivedStickerSets");
+        assert!(archived.len() >= 2, "a full page must page again");
+        assert_eq!(archived[1]["offset_sticker_set_id"], "109");
+
+        // A short second page stops the regular paging; archived emoji still fetches.
+        let arch_re2 = archived[1]["@extra"].as_str().unwrap().to_string();
+        pt_feed(
+            &mut session,
+            pt_list_reply(
+                &arch_re2,
+                vec![pt_set_row(110, "q", false, true, "stickerTypeRegular")],
+            ),
+        );
+        let arch_emoji_re = fake
+            .last_extra_of_type("getArchivedStickerSets")
+            .expect("archived emoji request");
+        pt_feed(
+            &mut session,
+            pt_list_reply(
+                &arch_emoji_re,
+                vec![pt_set_row(111, "w", false, true, "stickerTypeCustomEmoji")],
+            ),
+        );
+        assert_eq!(
+            session.pack_transfer.coord.phase(),
+            pack_transfer::TransferPhase::CollectReady
+        );
+        let before = fake.sent.borrow().len();
+        session.poll_pack_transfer(Instant::now());
+        assert_eq!(
+            fake.sent.borrow().len(),
+            before,
+            "a short page stops the paging"
+        );
     }
     #[test]
     fn shared_media_selection_cleared_on_tab_change() {

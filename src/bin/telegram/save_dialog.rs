@@ -76,6 +76,34 @@ mod imp {
         });
         rx
     }
+
+    pub(super) fn pick_file(
+        start_dir: Option<PathBuf>,
+        filter_name: &'static str,
+        extensions: &[&'static str],
+    ) -> Receiver<DialogResult> {
+        let (tx, rx) = channel();
+        let extensions_owned = extensions.to_vec();
+        std::thread::spawn(move || {
+            let result = catch_unwind(AssertUnwindSafe(move || {
+                let mut dialog = rfd::FileDialog::new();
+                dialog = dialog.add_filter(filter_name, &extensions_owned);
+                if let Some(dir) = start_dir {
+                    dialog = dialog.set_directory(dir);
+                }
+                match dialog.pick_file() {
+                    Some(path) => DialogResult::Picked(path),
+                    None => DialogResult::Cancelled,
+                }
+            }));
+            let result = match result {
+                Ok(value) => value,
+                Err(_) => DialogResult::Unavailable,
+            };
+            let _ = tx.send(result);
+        });
+        rx
+    }
 }
 
 #[cfg(not(all(feature = "desktop", target_os = "linux")))]
@@ -97,6 +125,14 @@ mod imp {
     pub(super) fn pick_folder(_: Option<PathBuf>) -> Receiver<DialogResult> {
         unavailable()
     }
+
+    pub(super) fn pick_file(
+        _: Option<PathBuf>,
+        _: &'static str,
+        _: &[&'static str],
+    ) -> Receiver<DialogResult> {
+        unavailable()
+    }
 }
 
 /// Open a native "Save file" dialog on a worker thread with the given suggested name
@@ -110,4 +146,14 @@ pub fn save_file(suggested_name: String, start_dir: Option<PathBuf>) -> Receiver
 /// the receiver for the outcome.
 pub fn pick_folder(start_dir: Option<PathBuf>) -> Receiver<DialogResult> {
     imp::pick_folder(start_dir)
+}
+
+/// Open a native "Open file" dialog on a worker thread, filtered to the given extensions.
+/// Returns immediately; poll the receiver for the outcome.
+pub fn pick_file(
+    start_dir: Option<PathBuf>,
+    filter_name: &'static str,
+    extensions: &[&'static str],
+) -> Receiver<DialogResult> {
+    imp::pick_file(start_dir, filter_name, extensions)
 }

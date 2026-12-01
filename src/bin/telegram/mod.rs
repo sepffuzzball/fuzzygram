@@ -161,6 +161,10 @@ mod open_file;
 /// `getArchivedStickerSets`, `getStickerSet` and `searchStickerSet` requests; never
 /// holds the authoritative installed order (the read-only `installed_packs` module
 /// does, refreshed by the server push). Self-contained; the lead owns the gate.
+/// Versioned, credential-free export/import of the account's sticker and custom-emoji
+/// packs (JSON file or t.me links). Pure model + request builders + import planner +
+/// a bounded `fzpk` lane coordinator; self-contained, the session wires it.
+pub mod pack_transfer;
 pub mod packs_write;
 pub mod parse;
 mod participation;

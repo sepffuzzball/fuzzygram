@@ -32,6 +32,20 @@
 
 use std::fmt;
 
+/// The kind of a t.me pack link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackLinkKind {
+    Stickers,
+    Emoji,
+}
+
+/// A parsed t.me `addstickers` / `addemoji` pack link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackLinkRef {
+    pub kind: PackLinkKind,
+    pub name: String,
+}
+
 /// A classified Telegram link.
 #[derive(Clone, PartialEq, Eq)]
 pub enum TgLink {
@@ -108,6 +122,85 @@ pub fn classify(url: &str) -> TgLink {
         ));
     }
     TgLink::Other
+}
+
+/// Parse a t.me `addstickers` / `addemoji` pack link into a typed reference, or `None`
+/// for any shape that is not exactly a sticker/emoji pack link.
+///
+/// Accepted forms (scheme/host case-insensitive): `https://`, `http://`, or no scheme,
+/// followed by the exact host `t.me`, `telegram.me` or `telegram.dog`. The path must be
+/// exactly `/addstickers/<name>` or `/addemoji/<name>` with an optional single trailing
+/// `/`. A query, fragment, userinfo, port, extra path segment, or a foreign host is
+/// rejected. `<name>` must be 1..=64 characters from `[A-Za-z0-9_]`.
+#[must_use]
+pub fn parse_pack_link(s: &str) -> Option<PackLinkRef> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    // Strip an optional scheme (https:// / http://), case-insensitively. No scheme is
+    // accepted (a bare `t.me/addstickers/<name>` form).
+    let rest = if let Some(r) = strip_ci_prefix(s, "https://") {
+        r
+    } else if let Some(r) = strip_ci_prefix(s, "http://") {
+        r
+    } else {
+        s
+    };
+    // A query or fragment is never part of an exact pack link.
+    if rest.contains(['?', '#']) {
+        return None;
+    }
+    // Split authority / path at the first '/'. Authority carries nothing but the host
+    // (a `userinfo@` or `:port` suffix makes it a non-pack link).
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    if authority.contains('@') || authority.contains(':') {
+        return None;
+    }
+    let host_lower = authority.to_ascii_lowercase();
+    if !is_tg_host(&host_lower) {
+        return None;
+    }
+    let path = path.strip_prefix('/').unwrap_or(path);
+    let path = path.strip_suffix('/').unwrap_or(path);
+    let (kind, name) = if path_prefix_ci(path, "addstickers/") {
+        (PackLinkKind::Stickers, &path["addstickers/".len()..])
+    } else if path_prefix_ci(path, "addemoji/") {
+        (PackLinkKind::Emoji, &path["addemoji/".len()..])
+    } else {
+        return None;
+    };
+    if !is_pack_name_valid(name) {
+        return None;
+    }
+    Some(PackLinkRef {
+        kind,
+        name: name.to_string(),
+    })
+}
+
+/// A strict pack-name check shared by [`parse_pack_link`]: 1..=64 chars from
+/// `[A-Za-z0-9_]`.
+fn is_pack_name_valid(name: &str) -> bool {
+    let b = name.as_bytes();
+    !b.is_empty() && b.len() <= 64 && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+}
+
+/// Whether `path` starts with `prefix`, case-insensitively (ASCII-only). Requires `path`
+/// to be at least as long as `prefix`; never panics on a multi-byte boundary because the
+/// compared byte range is ASCII.
+fn path_prefix_ci(path: &str, prefix: &str) -> bool {
+    path.len() >= prefix.len() && path[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+/// Return `s` with `prefix` removed if it starts with `prefix`, case-insensitively.
+fn strip_ci_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &s[prefix.len()..])
 }
 
 /// Whether `host_lower` is an exact Telegram link host (case-insensitive input).
@@ -356,5 +449,68 @@ mod tests {
         );
         // Other variant has no query to leak.
         assert_eq!(format!("{:?}", TgLink::Other), "Other");
+    }
+
+    #[test]
+    fn parses_valid_pack_links_on_all_hosts_and_forms() {
+        for host in ["t.me", "telegram.me", "telegram.dog"] {
+            for scheme in ["https://", "http://", ""] {
+                for slash in ["", "/"] {
+                    let url = format!("{scheme}{host}/addstickers/my_pack{slash}");
+                    let r = parse_pack_link(&url).expect("valid sticker link");
+                    assert_eq!(r.kind, PackLinkKind::Stickers);
+                    assert_eq!(r.name, "my_pack");
+
+                    let url = format!("{scheme}{host}/addemoji/emoji_set{slash}");
+                    let r = parse_pack_link(&url).expect("valid emoji link");
+                    assert_eq!(r.kind, PackLinkKind::Emoji);
+                    assert_eq!(r.name, "emoji_set");
+                }
+            }
+        }
+        // Scheme/host/path are case-insensitive.
+        let r = parse_pack_link("HTTPS://T.ME/AddStickers/My_Pack").expect("case-insensitive");
+        assert_eq!(r.kind, PackLinkKind::Stickers);
+        assert_eq!(r.name, "My_Pack");
+    }
+
+    #[test]
+    fn rejects_invalid_pack_links() {
+        let bad = [
+            "https://t.me/addstickers",  // no name
+            "https://t.me/addstickers/", // empty name (trailing slash with nothing)
+            "https://t.me/addstickers/name/extra",
+            "https://t.me/addstickers/name?x=1",
+            "https://t.me/addsticksers/name#frag",
+            "https://t.me:443/addstickers/name",
+            "https://user:pass@t.me/addstickers/name",
+            "https://user@t.me/addstickers/name",
+            "https://t.me.evil.com/addstickers/name",
+            "https://www.t.me/addstickers/name",
+            "https://t.me/addtheme/name",
+            "https://t.me/addstickers/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "https://t.me/addstickers/bad-name",
+            "not a link",
+            "",
+            "   ",
+        ];
+        for url in bad {
+            assert!(
+                parse_pack_link(url).is_none(),
+                "expected reject for {url:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_pack_names_over_64_or_with_bad_chars() {
+        // 65 chars.
+        let long = "a".repeat(65);
+        let url = format!("https://t.me/addstickers/{long}");
+        assert!(parse_pack_link(&url).is_none());
+        // 64 chars is fine.
+        let ok = "a".repeat(64);
+        let url = format!("https://t.me/addstickers/{ok}");
+        assert!(parse_pack_link(&url).is_some());
     }
 }
