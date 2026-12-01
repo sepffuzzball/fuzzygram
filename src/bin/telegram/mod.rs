@@ -149,6 +149,8 @@ pub mod moderation;
 pub mod network_stats;
 /// Per-account desktop notifications: mute and sound.
 pub mod notifications;
+/// Fail-closed safety check + launch for the Downloads "Open file" action.
+mod open_file;
 /// Bounded, typed **write** coordinator for the account's installed regular sticker
 /// packs (install / archive / uninstall / reorder / archived list / pack preview).
 /// Emits correlated `changeStickerSet`, `reorderInstalledStickerSets`,

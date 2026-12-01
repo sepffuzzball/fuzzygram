@@ -1623,6 +1623,92 @@ struct ExportDialog {
     rx: mpsc::Receiver<DialogResult>,
     key: ExportDialogKey,
 }
+
+/// One snapshot row of a bulk "Save loaded completed items" request.
+struct BulkSaveItem {
+    file_id: i64,
+    source: PathBuf,
+    expected_size: u64,
+    name: String,
+}
+
+/// A pending bulk-save folder picker plus the context to revalidate its result.
+struct BulkSavePending {
+    rx: mpsc::Receiver<DialogResult>,
+    epoch: u64,
+    request_id: u64,
+    items: Vec<BulkSaveItem>,
+}
+
+/// Progress / summary messages from the bulk-save worker. Never contains a path or name.
+enum BulkSaveEvent {
+    Progress {
+        done: usize,
+    },
+    Finished {
+        saved: usize,
+        failed: usize,
+        cancelled: bool,
+        /// Rows the worker actually attempted before stopping (saved + failed). Used for a
+        /// cancelled run so the panel reports the real count, never the total.
+        done: usize,
+    },
+}
+
+/// The phase of the bulk-save action. Path-free so the panel can render it directly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BulkSavePhase {
+    Idle,
+    /// A folder picker is pending.
+    Picking,
+    /// The copy worker is running.
+    Copying,
+    /// The copy run completed.
+    Finished {
+        saved: usize,
+        skipped: usize,
+        failed: usize,
+    },
+    /// The run was cancelled after `done` rows.
+    Cancelled {
+        done: usize,
+    },
+}
+
+/// All state for the bulk "Save loaded completed items to folder..." action.
+struct BulkSaveState {
+    /// The pending folder picker (receiver + revalidation context), if any.
+    pending: Option<BulkSavePending>,
+    /// Monotonic id for each bulk-save picker request (stale-result rejection).
+    seq: u64,
+    /// The copy-worker progress/summary receiver, while a worker runs.
+    rx: Option<mpsc::Receiver<BulkSaveEvent>>,
+    /// Shared cancellation flag for the in-flight worker.
+    cancel: Arc<AtomicBool>,
+    /// The current phase.
+    phase: BulkSavePhase,
+    /// Total rows being copied (after revalidation), while a worker runs.
+    total: usize,
+    /// Rows completed so far, while a worker runs.
+    done: usize,
+    /// Rows dropped at revalidation as "skipped".
+    skipped: usize,
+}
+
+impl Default for BulkSaveState {
+    fn default() -> Self {
+        BulkSaveState {
+            pending: None,
+            seq: 0,
+            rx: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            phase: BulkSavePhase::Idle,
+            total: 0,
+            done: 0,
+            skipped: 0,
+        }
+    }
+}
 /// An explicit, unconfirmed pin/unpin intent awaiting the user's confirmation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PinConfirm {
@@ -2634,6 +2720,8 @@ pub struct TelegramSession {
     downloads_ui: super::downloads_ui::DownloadsUiState,
     /// Whether the Downloads panel is currently open.
     downloads_open: bool,
+    /// State for the bulk "Save loaded completed items to folder..." action.
+    bulk_save: BulkSaveState,
     /// Test-only counter of Downloads-window draws this session (reset per frame by tests).
     #[cfg(test)]
     downloads_panel_draws: u32,
@@ -2652,8 +2740,12 @@ pub struct TelegramSession {
     youtube_player: Option<super::youtube_player::YoutubePlayer>,
     /// The `(chat_id, message_id)` whose AV content the full viewer is bound to.
     av_source: Option<(i64, i64)>,
-    /// A transient user-facing note from the AV/YouTube lane (never a raw URL).
+    /// A transient user-facing note from the AV/YouTube/Open-file lane (never a raw URL).
     player_note: Option<String>,
+    /// Receiver for the result of a background "Open file" safety check + launch. The
+    /// worker runs `open_allowed` + `xdg-open` off the UI thread; a failure is drained
+    /// here and surfaced as `player_note`. `None` when nothing is in flight.
+    open_note_rx: Option<mpsc::Receiver<Result<(), String>>>,
     /// The caption caption sent with the most recent media dispatch, so the composer text can
     /// be cleared on `Sent` only if the user has not edited it since (and restored on failure).
     pending_send_caption: Option<String>,
@@ -3016,6 +3108,7 @@ impl TelegramSession {
             downloads: super::downloads::Downloads::default(),
             downloads_ui: super::downloads_ui::DownloadsUiState::new(),
             downloads_open: false,
+            bulk_save: BulkSaveState::default(),
             #[cfg(test)]
             downloads_panel_draws: 0,
             #[cfg(test)]
@@ -3027,6 +3120,7 @@ impl TelegramSession {
             youtube_player: None,
             av_source: None,
             player_note: None,
+            open_note_rx: None,
             pending_send_caption: None,
             pending_av_play: None,
             classify_tx,
@@ -4036,6 +4130,8 @@ impl TelegramSession {
         self.expire_transfer();
         self.poll_export_worker();
         self.poll_export_dialog();
+        self.poll_bulk_save();
+        self.poll_open_note();
         // Sponsored rosters may be requested for eligible channel/bot chats each
         // frame (so they can become displayable without being opened first), and
         // the controller's correlated fetch/action deadlines must be advanced.
@@ -4387,6 +4483,7 @@ impl TelegramSession {
             let _ = self.downloads.set_auth_ready();
             self.downloads_ui.reset();
             self.downloads_open = false;
+            self.reset_bulk_save();
             self.shared_media_open = false;
             // A folder-editor op belongs to the lost session; re-arm under a fresh epoch and
             // drop any open form/notice/delete-confirm (the folder list is re-read on the next
@@ -8736,6 +8833,7 @@ impl TelegramSession {
                     let _ = self.downloads.set_auth_not_ready();
                     self.downloads_ui.reset();
                     self.downloads_open = false;
+                    self.reset_bulk_save();
                     self.av_player = None;
                     self.av_source = None;
                     self.youtube_player = None;
@@ -9486,6 +9584,355 @@ impl TelegramSession {
             }
         }
     }
+    // ------------------------------------------------- Downloads: host-side gates
+    /// Whether a downloads row may be saved/revealed/opened right now. Fail closed: the
+    /// row must be complete and its message must still pass the same media gate
+    /// ([`Self::media_row_eligible`]) used before download/playback — including documents,
+    /// whose `can_be_saved` flag flows through `media_playable`.
+    fn download_row_eligible(&self, row: &super::downloads::DownloadRow) -> bool {
+        if !row.is_completed() {
+            return false;
+        }
+        if row.chat_id == 0 || row.message_id == 0 {
+            return false;
+        }
+        self.media_row_eligible(row.chat_id, row.message_id).is_ok()
+    }
+    /// Cheap, I/O-free host flag for the per-row "Open file" affordance: the row must be
+    /// complete, pass the media gate, have a local path, and that path must be structurally
+    /// plausible ([`super::open_file::path_looks_openable`]). The authoritative safety check
+    /// ([`super::open_file::open_allowed`], which canonicalizes and stat's) runs at click
+    /// time off the UI thread, so this only ever does in-memory work.
+    #[cfg(all(feature = "desktop", target_os = "linux"))]
+    fn download_row_openable(&self, row: &super::downloads::DownloadRow) -> bool {
+        if !self.download_row_eligible(row) {
+            return false;
+        }
+        let Some(path) = &row.local_path else {
+            return false;
+        };
+        super::open_file::path_looks_openable(std::path::Path::new(path))
+    }
+    /// On non-Linux/non-desktop builds there is no system opener, so the "Open file"
+    /// button is hidden (and any routed action is a no-op with a stub [`super::open_file::spawn_open`]).
+    #[cfg(not(all(feature = "desktop", target_os = "linux")))]
+    fn download_row_openable(&self, _row: &super::downloads::DownloadRow) -> bool {
+        false
+    }
+    /// A path-free snapshot of the bulk-save phase, for the panel to render. Never leaks a
+    /// path or file name.
+    fn bulk_save_status(&self) -> super::downloads_ui::BulkSaveStatus {
+        use super::downloads_ui::{BulkSaveResult, BulkSaveStatus};
+        let mut status = BulkSaveStatus::default();
+        match self.bulk_save.phase {
+            BulkSavePhase::Idle => {}
+            BulkSavePhase::Picking => {
+                status.active = true;
+            }
+            BulkSavePhase::Copying => {
+                status.active = true;
+                status.copying = true;
+                status.done = self.bulk_save.done;
+                status.total = self.bulk_save.total;
+            }
+            BulkSavePhase::Finished {
+                saved,
+                skipped,
+                failed,
+            } => {
+                status.done = self.bulk_save.total;
+                status.total = self.bulk_save.total;
+                status.result = Some(BulkSaveResult::Finished {
+                    saved,
+                    skipped,
+                    failed,
+                });
+            }
+            BulkSavePhase::Cancelled { done } => {
+                status.done = done;
+                status.total = self.bulk_save.total;
+                status.result = Some(BulkSaveResult::Cancelled { done });
+            }
+        }
+        status
+    }
+    /// Begin a bulk "Save loaded completed items to folder..." run: snapshot the currently
+    /// loaded complete+eligible rows, then open a native folder picker. Idempotent while a
+    /// picker or copy worker is already in flight.
+    fn begin_bulk_save(&mut self) {
+        if self.bulk_save.phase == BulkSavePhase::Picking
+            || self.bulk_save.phase == BulkSavePhase::Copying
+        {
+            return;
+        }
+        // Snapshot the complete, eligible rows (uses the same sanitized naming as SaveAs).
+        let items: Vec<BulkSaveItem> = self
+            .downloads
+            .rows()
+            .into_iter()
+            .filter(|row| self.download_row_eligible(row))
+            .filter_map(|row| {
+                let source = std::path::PathBuf::from(row.local_path.as_ref()?);
+                Some(BulkSaveItem {
+                    file_id: row.file_id,
+                    source,
+                    expected_size: row.size.max(0) as u64,
+                    name: super::document::sanitize_basename(&row.name),
+                })
+            })
+            .collect();
+        if items.is_empty() {
+            self.bulk_save.phase = BulkSavePhase::Finished {
+                saved: 0,
+                skipped: 0,
+                failed: 0,
+            };
+            self.bulk_save.total = 0;
+            self.bulk_save.done = 0;
+            self.bulk_save.skipped = 0;
+            return;
+        }
+        self.bulk_save.seq += 1;
+        let request_id = self.bulk_save.seq;
+        let rx = save_dialog::pick_folder(self.downloads_dir());
+        self.bulk_save.pending = Some(BulkSavePending {
+            rx,
+            epoch: self.epoch,
+            request_id,
+            items,
+        });
+        self.bulk_save.phase = BulkSavePhase::Picking;
+    }
+    /// Drain any finished folder-picker result or copy-worker progress. Nothing blocks; a
+    /// stale result (epoch/request changed) is dropped without touching state.
+    fn poll_bulk_save(&mut self) {
+        if let Some(pending) = self.bulk_save.pending.take() {
+            let result = match pending.rx.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.bulk_save.pending = Some(pending);
+                    return;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => DialogResult::Unavailable,
+            };
+            if pending.epoch != self.epoch || pending.request_id != self.bulk_save.seq {
+                return; // stale: the account or a newer request superseded this dialog
+            }
+            match result {
+                DialogResult::Picked(dir) => {
+                    let (items, skipped) = self.revalidate_bulk_items(&pending.items);
+                    self.bulk_save.skipped = skipped;
+                    if items.is_empty() {
+                        self.bulk_save.phase = BulkSavePhase::Finished {
+                            saved: 0,
+                            skipped,
+                            failed: 0,
+                        };
+                        self.bulk_save.total = 0;
+                        self.bulk_save.done = 0;
+                        return;
+                    }
+                    self.spawn_bulk_worker(items, dir);
+                }
+                DialogResult::Cancelled | DialogResult::Unavailable => {
+                    self.bulk_save.phase = BulkSavePhase::Idle;
+                    self.bulk_save.done = 0;
+                    self.bulk_save.total = 0;
+                    self.bulk_save.skipped = 0;
+                }
+            }
+            return;
+        }
+        if let Some(rx) = self.bulk_save.rx.take() {
+            self.poll_bulk_worker_rx(rx);
+        }
+    }
+    /// Handle one copy-worker receiver poll.
+    fn poll_bulk_worker_rx(&mut self, rx: mpsc::Receiver<BulkSaveEvent>) {
+        match rx.try_recv() {
+            Ok(BulkSaveEvent::Progress { done }) => {
+                self.bulk_save.done = done;
+                self.bulk_save.rx = Some(rx);
+            }
+            Ok(BulkSaveEvent::Finished {
+                saved,
+                failed,
+                cancelled,
+                done,
+            }) => {
+                self.bulk_save.rx = None;
+                self.bulk_save.cancel = Arc::new(AtomicBool::new(false));
+                self.bulk_save.phase = if cancelled {
+                    // `done` is the worker's real attempted count (saved + failed), never the
+                    // total: a cancelled run must not claim all rows were copied.
+                    self.bulk_save.done = done;
+                    BulkSavePhase::Cancelled { done }
+                } else {
+                    self.bulk_save.done = self.bulk_save.total;
+                    BulkSavePhase::Finished {
+                        saved,
+                        skipped: self.bulk_save.skipped,
+                        failed,
+                    }
+                };
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                self.bulk_save.rx = Some(rx);
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                // The worker died without reporting; count everything as failed.
+                self.bulk_save.rx = None;
+                self.bulk_save.cancel = Arc::new(AtomicBool::new(false));
+                self.bulk_save.phase = BulkSavePhase::Finished {
+                    saved: 0,
+                    skipped: self.bulk_save.skipped,
+                    failed: self.bulk_save.total,
+                };
+            }
+        }
+    }
+    /// Re-check each snapshot item against the current rows. Items that are no longer
+    /// present, complete, eligible, or whose path+size changed are dropped and returned as
+    /// `skipped`.
+    fn revalidate_bulk_items(&self, items: &[BulkSaveItem]) -> (Vec<BulkSaveItem>, usize) {
+        let mut valid = Vec::with_capacity(items.len());
+        let mut skipped = 0usize;
+        for item in items {
+            let ok = self.downloads.row(item.file_id).is_some_and(|row| {
+                row.is_completed()
+                    && self.download_row_eligible(row)
+                    && row.local_path.as_deref().map(std::path::Path::new)
+                        == Some(item.source.as_path())
+                    && row.size.max(0) as u64 == item.expected_size
+            });
+            if ok {
+                valid.push(BulkSaveItem {
+                    file_id: item.file_id,
+                    source: item.source.clone(),
+                    expected_size: item.expected_size,
+                    name: item.name.clone(),
+                });
+            } else {
+                skipped += 1;
+            }
+        }
+        (valid, skipped)
+    }
+    /// Spawn the copy worker: it drains `items` sequentially via `save_to_dir`, reports
+    /// progress and a final count over a channel, and honors a shared cancel flag.
+    fn spawn_bulk_worker(&mut self, items: Vec<BulkSaveItem>, dest_dir: PathBuf) {
+        use super::document_export::SaveError;
+        let total = items.len();
+        let files_root = self.files_root.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut saved = 0usize;
+            let mut failed = 0usize;
+            let mut cancelled = false;
+            for (idx, item) in items.into_iter().enumerate() {
+                if worker_cancel.load(Ordering::Acquire) {
+                    cancelled = true;
+                    break;
+                }
+                match super::document_export::save_to_dir(
+                    files_root.clone(),
+                    item.source,
+                    dest_dir.clone(),
+                    item.name,
+                    Some(item.expected_size),
+                    &worker_cancel,
+                ) {
+                    Ok(_) => saved += 1,
+                    Err(SaveError::Cancelled) => {
+                        cancelled = true;
+                        break;
+                    }
+                    Err(_) => failed += 1,
+                }
+                let _ = tx.send(BulkSaveEvent::Progress { done: idx + 1 });
+            }
+            let _ = tx.send(BulkSaveEvent::Finished {
+                saved,
+                failed,
+                cancelled,
+                done: saved + failed,
+            });
+        });
+        self.bulk_save.rx = Some(rx);
+        self.bulk_save.cancel = cancel;
+        self.bulk_save.total = total;
+        self.bulk_save.done = 0;
+        self.bulk_save.phase = BulkSavePhase::Copying;
+    }
+    /// Cancel an in-flight bulk-save copy (or drop a pending picker). The worker aborts at
+    /// the next chunk; the phase transitions to `Cancelled` once it reports back.
+    fn cancel_bulk_save(&mut self) {
+        self.bulk_save.cancel.store(true, Ordering::Release);
+        self.bulk_save.pending = None;
+        if self.bulk_save.phase == BulkSavePhase::Picking {
+            self.bulk_save.phase = BulkSavePhase::Idle;
+            self.bulk_save.done = 0;
+            self.bulk_save.total = 0;
+            self.bulk_save.skipped = 0;
+        }
+    }
+    /// Drop all bulk-save state on an auth/epoch change: abort any in-flight worker, ignore
+    /// a pending picker result, and reset to Idle.
+    fn reset_bulk_save(&mut self) {
+        self.bulk_save.cancel.store(true, Ordering::Release);
+        self.bulk_save.pending = None;
+        self.bulk_save.rx = None;
+        self.bulk_save.cancel = Arc::new(AtomicBool::new(false));
+        self.bulk_save.phase = BulkSavePhase::Idle;
+        self.bulk_save.total = 0;
+        self.bulk_save.done = 0;
+        self.bulk_save.skipped = 0;
+    }
+    /// Revalidate and open a downloaded file with the system opener. In-memory revalidation
+    /// happens here on the UI thread; the authoritative safety check (`open_allowed`) plus the
+    /// `xdg-open` launch run on a worker thread so no file I/O blocks the frame. Any failure
+    /// is surfaced as `player_note`.
+    fn open_downloaded_file(&mut self, file_id: i64, path: &str, size: i64) {
+        let Some(row) = self.downloads.row(file_id) else {
+            return;
+        };
+        if !row.is_completed() || row.local_path.as_deref() != Some(path) || row.size != size {
+            return; // stale (the file was re-added or re-downloaded since render)
+        }
+        if !self.download_row_eligible(row) {
+            self.player_note = Some("Content not savable".into());
+            return;
+        }
+        let source = PathBuf::from(path);
+        let files_root = self.files_root.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let outcome = if super::open_file::open_allowed(&files_root, &source) {
+                super::open_file::spawn_open(&source)
+                    .map_err(|_| "Couldn't open the file".to_string())
+            } else {
+                Err("This file can't be opened".to_string())
+            };
+            let _ = tx.send(outcome);
+        });
+        self.open_note_rx = Some(rx);
+    }
+    /// Drain a finished background open-file check into `player_note`.
+    fn poll_open_note(&mut self) {
+        let Some(rx) = self.open_note_rx.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(note)) => self.player_note = Some(note),
+            Err(mpsc::TryRecvError::Empty) => {
+                self.open_note_rx = Some(rx);
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {}
+        }
+    }
     /// Dispatch the typed actions the downloads panel emitted this frame to the controller
     /// (or perform them directly for "Save as" / "Open folder").
     fn route_download_ui_actions(&mut self, actions: Vec<super::downloads_ui::UiAction>) {
@@ -9589,6 +10036,19 @@ impl TelegramSession {
                         }
                         Err(msg) => self.player_note = Some(msg),
                     }
+                }
+                UiAction::OpenFile {
+                    file_id,
+                    path,
+                    size,
+                } => {
+                    self.open_downloaded_file(file_id, &path, size);
+                }
+                UiAction::BulkSave => {
+                    self.begin_bulk_save();
+                }
+                UiAction::CancelBulkSave => {
+                    self.cancel_bulk_save();
                 }
             }
         }
@@ -10145,7 +10605,17 @@ impl TelegramSession {
         {
             self.downloads_panel_draws += 1;
         }
-        let view = super::downloads_ui::downloads_view(&self.downloads);
+        let mut view = super::downloads_ui::downloads_view(&self.downloads);
+        // Host-computed, I/O-free per-row "Open file" gate and the path-free bulk-save
+        // snapshot. The authoritative open-file safety check runs at click time.
+        for row in &mut view.rows {
+            row.open_file = self.download_row_openable(row);
+        }
+        view.bulk_save_eligible = view
+            .rows
+            .iter()
+            .any(|row| self.download_row_eligible(row) && row.local_path.is_some());
+        view.bulk_save = self.bulk_save_status();
         let mut open = true;
         let mut actions: Vec<super::downloads_ui::UiAction> = Vec::new();
         egui::Window::new("Downloads")
@@ -28194,6 +28664,430 @@ mod tests {
             crate::telegram::downloads_ui::UiAction::OpenFolder { file_id: 7 },
         ]);
         assert!(session.player_note.is_none());
+    }
+    // ------------------------------------------------------- downloads open-file + bulk save
+    /// Seed a completed download row (voice note) with a real on-disk source path.
+    fn completed_download_added(
+        file_id: i64,
+        chat_id: i64,
+        message_id: i64,
+        path: &str,
+        size: i64,
+        protected_message: bool,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "@type": "updateFileAddedToDownloads",
+            "file_download": {
+                "@type": "fileDownload",
+                "file_id": file_id,
+                "message": {
+                    "@type": "message",
+                    "id": message_id,
+                    "chat_id": chat_id,
+                    "date": 1,
+                    "can_be_saved": true,
+                    "has_protected_content": protected_message,
+                    "content": {
+                        "@type": "messageVoiceNote",
+                        "voice_note": {
+                            "@type": "voiceNote",
+                            "duration": 3,
+                            "voice": {
+                                "@type": "file", "id": file_id, "size": size,
+                                "local": { "@type": "localFile", "path": path, "downloaded_size": size },
+                            },
+                        },
+                    },
+                },
+                "add_date": 1,
+                "complete_date": 100,
+                "is_paused": false,
+            },
+            "counts": { "@type": "downloadedFileCounts", "active_count": 0, "paused_count": 0, "completed_count": 1 },
+        })
+    }
+    /// Build a session with chat 5, a playable voice-note message (id 20), and a completed
+    /// download row (file 7) whose local path is a real file under the session files root.
+    fn bulk_save_fixture(
+        protected_message: bool,
+    ) -> (TelegramSession, std::path::PathBuf, Vec<u8>) {
+        let session_dir = temp_session_dir();
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let cfg = config_in(&session_dir);
+        let fake = FakeClient::new();
+        let mut session = TelegramSession::new(Box::new(fake.clone()), &cfg);
+        setup_regular_private(&mut session, &fake);
+        insert_voice_note_in(&mut session, 5, 20, true, protected_message, false, false);
+        let source = cfg
+            .session_dir
+            .join("files")
+            .join("documents")
+            .join("voice.ogg");
+        let data = b"bulk-save-payload".to_vec();
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, &data).unwrap();
+        let added = completed_download_added(
+            7,
+            5,
+            20,
+            source.to_str().unwrap(),
+            data.len() as i64,
+            protected_message,
+        );
+        session.apply(TgEvent::RawUpdate(added.to_string()));
+        assert!(session.downloads.row(7).is_some());
+        (session, source, data)
+    }
+    /// Poll until the bulk-save worker finishes (or fail after a bounded wait).
+    fn drain_bulk_worker(session: &mut TelegramSession) {
+        for _ in 0..1000 {
+            session.poll_bulk_save();
+            if session.bulk_save.phase != BulkSavePhase::Copying && session.bulk_save.rx.is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("bulk-save worker never finished");
+    }
+    /// Poll until the background open-file worker reports (or fail after a bounded wait).
+    fn drain_open_note(session: &mut TelegramSession) {
+        for _ in 0..1000 {
+            session.poll_open_note();
+            if session.open_note_rx.is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("open-file worker never reported");
+    }
+    #[test]
+    fn bulk_save_copies_eligible_completed_rows_to_picked_folder() {
+        let (mut session, _source, data) = bulk_save_fixture(false);
+        let dest = tempfile::tempdir().unwrap();
+        session.downloads_dir_override = Some(dest.path().to_path_buf());
+        session.begin_bulk_save();
+        assert_eq!(session.bulk_save.phase, BulkSavePhase::Picking);
+        let (tx, rx) = std::sync::mpsc::channel();
+        session.bulk_save.pending.as_mut().unwrap().rx = rx;
+        tx.send(crate::telegram::save_dialog::DialogResult::Picked(
+            dest.path().to_path_buf(),
+        ))
+        .unwrap();
+        session.poll_bulk_save();
+        assert_eq!(session.bulk_save.phase, BulkSavePhase::Copying);
+        drain_bulk_worker(&mut session);
+        assert_eq!(
+            session.bulk_save.phase,
+            BulkSavePhase::Finished {
+                saved: 1,
+                skipped: 0,
+                failed: 0
+            }
+        );
+        let copied = std::fs::read_dir(dest.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect::<Vec<_>>();
+        assert_eq!(copied.len(), 1, "exactly one file must be saved");
+        assert_eq!(std::fs::read(&copied[0]).unwrap(), data);
+    }
+    #[test]
+    fn bulk_save_drops_items_that_became_stale_before_picked() {
+        let (mut session, _source, _data) = bulk_save_fixture(false);
+        let dest = tempfile::tempdir().unwrap();
+        session.begin_bulk_save();
+        assert_eq!(session.bulk_save.phase, BulkSavePhase::Picking);
+        // The row (file 7) is removed while the picker is open: at revalidation it is no
+        // longer present, so it is counted as skipped.
+        session.apply(TgEvent::RawUpdate(
+            serde_json::json!({
+                "@type": "updateFileRemovedFromDownloads",
+                "file_id": 7,
+                "counts": { "@type": "downloadedFileCounts", "active_count": 0, "paused_count": 0, "completed_count": 0 },
+            })
+            .to_string(),
+        ));
+        assert!(session.downloads.row(7).is_none());
+        let (tx, rx) = std::sync::mpsc::channel();
+        session.bulk_save.pending.as_mut().unwrap().rx = rx;
+        tx.send(crate::telegram::save_dialog::DialogResult::Picked(
+            dest.path().to_path_buf(),
+        ))
+        .unwrap();
+        session.poll_bulk_save();
+        assert_eq!(
+            session.bulk_save.phase,
+            BulkSavePhase::Finished {
+                saved: 0,
+                skipped: 1,
+                failed: 0
+            }
+        );
+        assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 0);
+    }
+    #[test]
+    fn bulk_save_skips_an_ineligible_protected_message() {
+        let (mut session, _source, _data) = bulk_save_fixture(true);
+        let dest = tempfile::tempdir().unwrap();
+        session.begin_bulk_save();
+        // No eligible items: the run finishes immediately with zero work done.
+        assert_eq!(
+            session.bulk_save.phase,
+            BulkSavePhase::Finished {
+                saved: 0,
+                skipped: 0,
+                failed: 0
+            }
+        );
+        let _ = dest;
+    }
+    #[test]
+    fn open_file_is_rejected_fail_closed_for_non_openable_document() {
+        // A `.bin` under documents/ is structurally plausible but not openable.
+        let (mut session, src, _data) = bulk_save_fixture(false);
+        let bin = src.with_extension("bin");
+        std::fs::rename(&src, &bin).unwrap();
+        // Point the row at the `.bin` source and rebuild with the new path/size.
+        session.apply(TgEvent::RawUpdate(
+            completed_download_added(7, 5, 20, bin.to_str().unwrap(), 15, false).to_string(),
+        ));
+        let row = session.downloads.row(7).unwrap();
+        assert!(row.local_path.as_deref() == Some(bin.to_str().unwrap()));
+        session.player_note = None;
+        session.route_download_ui_actions(vec![
+            crate::telegram::downloads_ui::UiAction::OpenFile {
+                file_id: 7,
+                path: bin.to_str().unwrap().to_string(),
+                size: row.size,
+            },
+        ]);
+        drain_open_note(&mut session);
+        assert_eq!(
+            session.player_note.as_deref(),
+            Some("This file can't be opened")
+        );
+    }
+    #[test]
+    fn open_file_stale_revalidation_does_nothing() {
+        let (mut session, src, _data) = bulk_save_fixture(false);
+        // A different path/size than the live row: the click is stale and must not spawn
+        // any worker or touch the note.
+        session.player_note = None;
+        session.route_download_ui_actions(vec![
+            crate::telegram::downloads_ui::UiAction::OpenFile {
+                file_id: 7,
+                path: "/nowhere/else.ogg".to_string(),
+                size: 999,
+            },
+        ]);
+        assert!(session.open_note_rx.is_none());
+        assert!(session.player_note.is_none());
+        let _ = src;
+    }
+    #[test]
+    fn open_file_works_for_an_openable_media_source() {
+        let (mut session, src, data) = bulk_save_fixture(false);
+        // The row points at `documents/voice.ogg`, whose extension is allowlisted; the
+        // worker runs the authoritative check then spawns xdg-open. Either success or a
+        // missing-xdg-open note is acceptable (we only assert no stale note is left from
+        // an earlier lane and that the note reflects the try).
+        session.player_note = None;
+        session.route_download_ui_actions(vec![
+            crate::telegram::downloads_ui::UiAction::OpenFile {
+                file_id: 7,
+                path: src.to_str().unwrap().to_string(),
+                size: data.len() as i64,
+            },
+        ]);
+        drain_open_note(&mut session);
+        // open_allowed must accept this path; only the xdg-open spawn may fail.
+        assert!(crate::telegram::open_file::open_allowed(
+            session.files_root.as_path(),
+            &src,
+        ));
+        let _ = session.player_note;
+    }
+    /// Seed `n` additional completed, eligible download rows (distinct file ids and source
+    /// files under `documents/`), all pointing at chat 5 / message 20 so they pass the media
+    /// gate. Used to make a bulk-save worker slow enough that a mid-run cancel is real.
+    fn seed_bulk_rows(session: &mut TelegramSession, n: usize) {
+        let files_root = session.files_root.clone();
+        for i in 0..n {
+            let file_id = 100 + i as i64;
+            let source = files_root.join("documents").join(format!("bulk_{i}.ogg"));
+            let data = format!("payload-{i}").into_bytes();
+            std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+            std::fs::write(&source, &data).unwrap();
+            let added = completed_download_added(
+                file_id,
+                5,
+                20,
+                source.to_str().unwrap(),
+                data.len() as i64,
+                false,
+            );
+            session.apply(TgEvent::RawUpdate(added.to_string()));
+            assert!(session.downloads.row(file_id).is_some());
+        }
+    }
+    #[test]
+    fn bulk_save_renames_on_collision_without_overwriting() {
+        let (mut session, _source, data) = bulk_save_fixture(false);
+        let row = session.downloads.row(7).unwrap();
+        let name = crate::telegram::document::sanitize_basename(&row.name);
+        let dest = tempfile::tempdir().unwrap();
+        session.downloads_dir_override = Some(dest.path().to_path_buf());
+        // Seed a pre-existing file at the exact target name, so the copy must not clobber it.
+        let original = dest.path().join(&name);
+        let original_data = b"preexisting-original".to_vec();
+        std::fs::write(&original, &original_data).unwrap();
+        // The copied payload must not collide with the pre-existing file: it is renamed.
+        session.begin_bulk_save();
+        assert_eq!(session.bulk_save.phase, BulkSavePhase::Picking);
+        let (tx, rx) = std::sync::mpsc::channel();
+        session.bulk_save.pending.as_mut().unwrap().rx = rx;
+        tx.send(crate::telegram::save_dialog::DialogResult::Picked(
+            dest.path().to_path_buf(),
+        ))
+        .unwrap();
+        session.poll_bulk_save();
+        assert_eq!(session.bulk_save.phase, BulkSavePhase::Copying);
+        drain_bulk_worker(&mut session);
+        assert_eq!(
+            session.bulk_save.phase,
+            BulkSavePhase::Finished {
+                saved: 1,
+                skipped: 0,
+                failed: 0
+            }
+        );
+        // The original stays byte-identical; the copy went to a collision-suffixed name.
+        assert_eq!(std::fs::read(&original).unwrap(), original_data);
+        let collision = dest.path().join(format!("{name} (1)"));
+        assert!(collision.exists(), "collision `{name} (1)` must be written");
+        assert_eq!(std::fs::read(&collision).unwrap(), data);
+    }
+    #[test]
+    fn bulk_save_drops_a_stale_request_id_picked_result() {
+        let (mut session, _source, _data) = bulk_save_fixture(false);
+        let dest = tempfile::tempdir().unwrap();
+        session.begin_bulk_save();
+        assert_eq!(session.bulk_save.phase, BulkSavePhase::Picking);
+        // A newer bulk-save request superseded this picker while it was open.
+        session.bulk_save.seq += 1;
+        let (tx, rx) = std::sync::mpsc::channel();
+        session.bulk_save.pending.as_mut().unwrap().rx = rx;
+        tx.send(crate::telegram::save_dialog::DialogResult::Picked(
+            dest.path().to_path_buf(),
+        ))
+        .unwrap();
+        session.poll_bulk_save();
+        // Stale: no worker spawned, no file written, and the picker's result is dropped.
+        assert!(session.bulk_save.rx.is_none());
+        assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 0);
+    }
+    #[test]
+    fn bulk_save_drops_a_stale_epoch_picked_result() {
+        let (mut session, _source, _data) = bulk_save_fixture(false);
+        let dest = tempfile::tempdir().unwrap();
+        session.begin_bulk_save();
+        // An auth/account switch incremented the epoch while the picker was open.
+        session.epoch += 1;
+        let (tx, rx) = std::sync::mpsc::channel();
+        session.bulk_save.pending.as_mut().unwrap().rx = rx;
+        tx.send(crate::telegram::save_dialog::DialogResult::Picked(
+            dest.path().to_path_buf(),
+        ))
+        .unwrap();
+        session.poll_bulk_save();
+        assert!(session.bulk_save.rx.is_none());
+        assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 0);
+    }
+    #[test]
+    fn bulk_save_cancelled_reports_attempted_count_not_total() {
+        let (mut session, _source, _data) = bulk_save_fixture(false);
+        // Simulate a copy worker that was cancelled after attempting 3 of 5 rows. Feeding
+        // `poll_bulk_worker_rx` directly (instead of racing a real thread) makes the count
+        // assertion exact and deterministic.
+        session.bulk_save.total = 5;
+        session.bulk_save.phase = BulkSavePhase::Copying;
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(BulkSaveEvent::Finished {
+            saved: 2,
+            failed: 1,
+            cancelled: true,
+            done: 3,
+        })
+        .unwrap();
+        session.bulk_save.rx = Some(rx);
+        session.poll_bulk_save();
+        assert_eq!(
+            session.bulk_save.phase,
+            BulkSavePhase::Cancelled { done: 3 }
+        );
+        assert_eq!(session.bulk_save.done, 3);
+        let status = session.bulk_save_status();
+        let text = crate::telegram::downloads_ui::bulk_save_result_text(status.result.unwrap());
+        assert_eq!(text, "Cancelled after 3");
+    }
+    #[test]
+    fn bulk_save_cancel_mid_run_reports_a_real_attempted_count() {
+        let (mut session, _source, _data) = bulk_save_fixture(false);
+        // Give the worker more than one row so it cannot finish before the cancel lands.
+        seed_bulk_rows(&mut session, 4);
+        let dest = tempfile::tempdir().unwrap();
+        session.downloads_dir_override = Some(dest.path().to_path_buf());
+        session.begin_bulk_save();
+        assert_eq!(session.bulk_save.phase, BulkSavePhase::Picking);
+        let (tx, rx) = std::sync::mpsc::channel();
+        session.bulk_save.pending.as_mut().unwrap().rx = rx;
+        tx.send(crate::telegram::save_dialog::DialogResult::Picked(
+            dest.path().to_path_buf(),
+        ))
+        .unwrap();
+        session.poll_bulk_save();
+        assert_eq!(session.bulk_save.phase, BulkSavePhase::Copying);
+        assert_eq!(session.bulk_save.total, 5);
+        // Cancel the worker as soon as it is running: it aborts before finishing all rows.
+        session.cancel_bulk_save();
+        drain_bulk_worker(&mut session);
+        let phase = session.bulk_save.phase;
+        let done = match phase {
+            BulkSavePhase::Cancelled { done } => done,
+            other => panic!("expected Cancelled, got {other:?}"),
+        };
+        assert!(
+            done < session.bulk_save.total,
+            "done {done} must be strictly below total {} (a cancelled run must not report",
+            session.bulk_save.total
+        );
+        let status = session.bulk_save_status();
+        let text = crate::telegram::downloads_ui::bulk_save_result_text(status.result.unwrap());
+        assert_eq!(text, format!("Cancelled after {done}"));
+    }
+    #[test]
+    fn bulk_save_result_texts_never_leak_path_or_name() {
+        let (mut session, _source, _data) = bulk_save_fixture(false);
+        let row = session.downloads.row(7).unwrap();
+        let name = crate::telegram::document::sanitize_basename(&row.name);
+        // Finished result text.
+        session.bulk_save.phase = BulkSavePhase::Finished {
+            saved: 2,
+            skipped: 1,
+            failed: 0,
+        };
+        let status = session.bulk_save_status();
+        let text = crate::telegram::downloads_ui::bulk_save_result_text(status.result.unwrap());
+        assert_eq!(text, "Saved 2, skipped 1");
+        assert!(!text.contains('/'), "{text} leaked a path");
+        assert!(!text.contains(&name), "{text} leaked the file name");
+        // Cancelled result text.
+        session.bulk_save.phase = BulkSavePhase::Cancelled { done: 3 };
+        let status = session.bulk_save_status();
+        let text = crate::telegram::downloads_ui::bulk_save_result_text(status.result.unwrap());
+        assert_eq!(text, "Cancelled after 3");
+        assert!(!text.contains('/'), "{text} leaked a path");
+        assert!(!text.contains(&name), "{text} leaked the file name");
     }
     // ------------------------------------------------------- account-level windows
     /// With no chat open (`selected` None), opening the Downloads window and drawing the

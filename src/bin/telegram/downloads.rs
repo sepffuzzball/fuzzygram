@@ -89,6 +89,8 @@
 //! serialize large ids as strings), see [`i64_at`].
 
 use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use super::document;
 use super::lru_map::LruMap;
@@ -108,6 +110,15 @@ pub const DEFAULT_PAGE_LIMIT: i32 = 50;
 /// Default `addFileToDownloads` priority when sequential mode is off. Higher = scheduled
 /// earlier, so a user-initiated add is prioritized.
 pub const DEFAULT_PRIORITY: i32 = 32;
+
+/// EMA smoothing factor for the per-file download-rate estimate (0..1).
+const RATE_ALPHA: f64 = 0.3;
+/// Minimum samples in a run before a speed is shown.
+const RATE_MIN_SAMPLES: usize = 2;
+/// Minimum wall-clock span (seconds) of a run before a speed is shown.
+const RATE_MIN_SPAN_SECS: f64 = 0.5;
+/// A gap between consecutive samples longer than this invalidates the rate run.
+const RATE_STALE_GAP: Duration = Duration::from_secs(10);
 
 /// Whether `extra` is one of this module's own correlation tokens (a `fzdl` hex token).
 #[must_use]
@@ -168,7 +179,7 @@ pub struct Filter {
 
 /// One row of the download list. This is the authoritative per-file state; the UI never
 /// mutates it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DownloadRow {
     /// TDLib `file.id` (int32), stored as `i64`; the list key.
     pub file_id: i64,
@@ -193,6 +204,14 @@ pub struct DownloadRow {
     pub is_paused: bool,
     /// The TDLib cache path of the downloaded file, when known.
     pub local_path: Option<String>,
+    /// Measured download throughput (bytes/sec), when a stable estimate is available.
+    /// Host-side only: never derived from TDLib rows. `None` until at least two samples
+    /// spanning 0.5 s have been observed, and after a pause/regression/complete reset.
+    pub rate: Option<f64>,
+    /// Whether the host may offer an "Open file" affordance for this row. Host-side only:
+    /// set by the session from the file path + provenance + privacy gates. `false` for
+    /// a not-yet-complete row or a path/failed-gate row.
+    pub open_file: bool,
 }
 
 impl DownloadRow {
@@ -201,6 +220,127 @@ impl DownloadRow {
     #[must_use]
     pub fn is_completed(&self) -> bool {
         self.complete_date > 0
+    }
+}
+
+/// A bounded, per-file estimate of download throughput (bytes/sec).
+///
+/// Pure: every time-dependent decision is injected as an `Instant`, so the estimator is
+/// deterministic and unit-testable. A run is seeded by [`RateEstimator::observe`]; the
+/// smoothed rate is an exponentially weighted moving average ([`RATE_ALPHA`]) of the
+/// instantaneous byte delta between consecutive samples.
+///
+/// The estimator resets itself (dropping the smoothed rate) when the download is not
+/// active or has completed, when the byte count regresses, or when the gap between
+/// samples exceeds [`RATE_STALE_GAP`]. A speed is only reported once at least
+/// [`RATE_MIN_SAMPLES`] samples span at least [`RATE_MIN_SPAN_SECS`] seconds.
+#[derive(Debug, Clone)]
+pub struct RateEstimator {
+    last_bytes: i64,
+    last_time: Option<Instant>,
+    first_time: Option<Instant>,
+    rate: f64,
+    count: usize,
+}
+
+impl Default for RateEstimator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RateEstimator {
+    /// An empty estimator with no recorded run.
+    #[must_use]
+    pub fn new() -> Self {
+        RateEstimator {
+            last_bytes: 0,
+            last_time: None,
+            first_time: None,
+            rate: 0.0,
+            count: 0,
+        }
+    }
+
+    /// Feed one sample and update the estimate, applying the fail-closed reset rules.
+    ///
+    /// `active` and `completed` come from the TDLib `localFile` flags; the estimator
+    /// resets (rather than samples) when the download is paused/not active, when the file
+    /// has completed, when the byte count regresses, or when the gap since the last
+    /// sample is stale (over [`RATE_STALE_GAP`]).
+    pub fn observe(&mut self, bytes: i64, active: bool, completed: bool, now: Instant) {
+        let Some(last_time) = self.last_time else {
+            // No samples yet: seed the run.
+            self.reset(bytes, now);
+            return;
+        };
+        let stale = now.duration_since(last_time) > RATE_STALE_GAP;
+        let regressed = bytes < self.last_bytes;
+        if !active || completed || stale || regressed {
+            self.reset(bytes, now);
+            return;
+        }
+        let dt = now.duration_since(last_time).as_secs_f64();
+        if dt <= 0.0 {
+            // Same instant: keep the anchor, no new contribution.
+            self.last_bytes = bytes;
+            self.last_time = Some(now);
+            return;
+        }
+        let instantaneous = (bytes - self.last_bytes) as f64 / dt;
+        self.rate = RATE_ALPHA * instantaneous.max(0.0) + (1.0 - RATE_ALPHA) * self.rate;
+        self.last_bytes = bytes;
+        self.last_time = Some(now);
+        self.count += 1;
+    }
+
+    /// Begin a fresh run anchored at `now` with `bytes`, dropping any prior rate. The
+    /// anchoring observation itself is the first sample of the run (it provides the
+    /// baseline from which the first inter-sample delta is measured), so a subsequent
+    /// delta is the second sample.
+    pub fn reset(&mut self, bytes: i64, now: Instant) {
+        self.last_bytes = bytes;
+        self.last_time = Some(now);
+        self.first_time = Some(now);
+        self.rate = 0.0;
+        self.count = 1;
+    }
+
+    /// The smoothed throughput (bytes/sec), or `None` until a run is long enough.
+    #[must_use]
+    pub fn rate(&self) -> Option<f64> {
+        if self.count < RATE_MIN_SAMPLES {
+            return None;
+        }
+        let (Some(first), Some(last)) = (self.first_time, self.last_time) else {
+            return None;
+        };
+        let span = last.duration_since(first).as_secs_f64();
+        if span < RATE_MIN_SPAN_SECS {
+            return None;
+        }
+        if self.rate <= 0.0 {
+            return None;
+        }
+        Some(self.rate)
+    }
+
+    /// The remaining download time (a `Duration`), when it can be estimated: only when
+    /// the expected total size is known (`> 0`), the rate is available and positive, and
+    /// bytes remain. `None` otherwise. The panel computes its own ETA from the row's rate
+    /// and byte counts, so this convenience method is kept as a tested pure helper.
+    #[must_use]
+    #[allow(dead_code)]
+    pub fn eta(&self, expected_size: i64) -> Option<Duration> {
+        if expected_size <= 0 {
+            return None;
+        }
+        let rate = self.rate()?;
+        let remaining = (expected_size - self.last_bytes).max(0) as f64;
+        if remaining <= 0.0 {
+            return None;
+        }
+        Some(Duration::from_secs_f64(remaining / rate))
     }
 }
 
@@ -270,6 +410,8 @@ pub struct Downloads {
     ready: bool,
     epoch: Epoch,
     rows: LruMap<i64, DownloadRow>,
+    /// Per-file throughput estimators, keyed by `file_id`. Bounded by the row cap.
+    rates: HashMap<i64, RateEstimator>,
     applied: Option<Filter>,
     next_offset: Option<String>,
     totals: Option<DownloadTotals>,
@@ -296,6 +438,7 @@ impl Downloads {
             ready: false,
             epoch: Epoch(0),
             rows: LruMap::new(max_rows),
+            rates: HashMap::new(),
             applied: None,
             next_offset: None,
             totals: None,
@@ -313,6 +456,7 @@ impl Downloads {
     pub fn set_auth_not_ready(&mut self) -> Vec<Command> {
         self.ready = false;
         self.rows.clear();
+        self.rates.clear();
         self.applied = None;
         self.next_offset = None;
         self.totals = None;
@@ -327,6 +471,7 @@ impl Downloads {
         self.epoch = self.epoch.next();
         self.ready = true;
         self.rows.clear();
+        self.rates.clear();
         self.applied = None;
         self.next_offset = None;
         self.totals = None;
@@ -517,6 +662,14 @@ impl Downloads {
     /// `searchFileDownloads` reply with a foreign/stale token is discarded, and an `error`
     /// search reply leaves the list as it was.
     pub fn on_reply(&mut self, raw: &str) -> Vec<Command> {
+        self.on_reply_at(raw, Instant::now())
+    }
+
+    /// Route a raw reply, injecting the observation time for the rate estimator.
+    ///
+    /// The exported [`on_reply`](Self::on_reply) uses `Instant::now()`; tests can call
+    /// this form directly for deterministic timing. All other behavior is identical.
+    pub fn on_reply_at(&mut self, raw: &str, now: Instant) -> Vec<Command> {
         if !self.ready {
             return Vec::new();
         }
@@ -531,16 +684,17 @@ impl Downloads {
                 self.apply_update_file_added(&v);
             }
             "updateFileDownload" => {
-                self.apply_update_file_download(&v);
+                self.apply_update_file_download(&v, now);
             }
             "updateFileRemovedFromDownloads" => {
                 self.apply_update_file_removed(&v);
             }
             "updateFile" => {
-                self.apply_update_file(&v);
+                self.apply_update_file(&v, now);
             }
             _ => self.apply_correlated(&v),
         }
+        self.bound_rates();
         Vec::new()
     }
 
@@ -619,7 +773,7 @@ impl Downloads {
         }
     }
 
-    fn apply_update_file_download(&mut self, v: &Value) {
+    fn apply_update_file_download(&mut self, v: &Value, now: Instant) {
         let Some(file_id) = i64_at(v, "file_id") else {
             return;
         };
@@ -629,8 +783,11 @@ impl Downloads {
             row.complete_date = complete_date;
             row.is_paused = is_paused;
             if complete_date > 0 {
-                // A completed download holds every byte.
+                // A completed download holds every byte, and no further rate applies.
                 row.downloaded_size = row.size;
+                if let Some(est) = self.rates.get_mut(&file_id) {
+                    est.reset(row.downloaded_size, now);
+                }
             }
         }
     }
@@ -638,33 +795,61 @@ impl Downloads {
     fn apply_update_file_removed(&mut self, v: &Value) {
         if let Some(file_id) = i64_at(v, "file_id") {
             self.rows.remove(&file_id);
+            self.rates.remove(&file_id);
             if self.remove_pending == Some(file_id) {
                 self.remove_pending = None;
             }
         }
     }
 
-    fn apply_update_file(&mut self, v: &Value) {
+    fn apply_update_file(&mut self, v: &Value, now: Instant) {
         let Some(file) = v.get("file") else {
             return;
         };
         let Some(file_id) = i64_at(file, "id") else {
             return;
         };
-        let Some(row) = self.rows.get_mut(&file_id) else {
-            return; // a file we are not tracking
-        };
-        if let Some(size) = i64_at(file, "size") {
-            row.size = size;
-        }
-        if let Some(local) = file.get("local") {
-            if let Some(ds) = i64_at(local, "downloaded_size") {
-                row.downloaded_size = ds;
+        // A deferred feed: the mutable `row` borrow must end before `feed_rate` (which
+        // needs `&mut self`) can run.
+        let mut feed: Option<(i64, i64, bool, bool, Instant)> = None;
+        if let Some(row) = self.rows.get_mut(&file_id) {
+            if let Some(size) = i64_at(file, "size") {
+                row.size = size;
             }
-            if let Some(path) = str_at(local, "path").filter(|p| !p.is_empty()) {
-                row.local_path = Some(path.to_string());
+            if let Some(local) = file.get("local") {
+                if let Some(ds) = i64_at(local, "downloaded_size") {
+                    row.downloaded_size = ds;
+                }
+                if let Some(path) = str_at(local, "path").filter(|p| !p.is_empty()) {
+                    row.local_path = Some(path.to_string());
+                }
+                // Feed the per-file throughput estimator so the panel can show speed/ETA.
+                let active = bool_at(local, "is_downloading_active");
+                let completed = bool_at(local, "is_downloading_completed");
+                feed = Some((file_id, row.downloaded_size, active, completed, now));
             }
         }
+        if let Some((file_id, bytes, active, completed, now)) = feed {
+            self.feed_rate(file_id, bytes, active, completed, now);
+        }
+    }
+
+    /// Feed the rate estimator for `file_id`. The estimator applies its own fail-closed
+    /// reset rules; the controller only relays the TDLib local-file activity flags.
+    fn feed_rate(&mut self, file_id: i64, bytes: i64, active: bool, completed: bool, now: Instant) {
+        self.rates
+            .entry(file_id)
+            .or_default()
+            .observe(bytes, active, completed, now);
+    }
+
+    /// Drop estimator entries for rows that are no longer tracked, so the estimator map
+    /// never exceeds the row cap.
+    fn bound_rates(&mut self) {
+        if self.rates.len() <= self.cfg.max_rows {
+            return;
+        }
+        self.rates.retain(|id, _| self.rows.contains_key(id));
     }
 
     // ------------------------------------------------------------------ getters
@@ -673,7 +858,15 @@ impl Downloads {
     /// *snapshot clone* for building a UI view.
     #[must_use]
     pub fn rows(&self) -> Vec<DownloadRow> {
-        let mut out: Vec<DownloadRow> = self.rows.iter().map(|(_, r)| r.clone()).collect();
+        let mut out: Vec<DownloadRow> = self
+            .rows
+            .iter()
+            .map(|(_, r)| {
+                let mut row = r.clone();
+                row.rate = self.rates.get(&row.file_id).and_then(RateEstimator::rate);
+                row
+            })
+            .collect();
         out.sort_by(|a, b| {
             b.add_date
                 .cmp(&a.add_date)
@@ -801,6 +994,8 @@ fn parse_file_download(v: &Value) -> Option<DownloadRow> {
         complete_date: i64_at(v, "complete_date").unwrap_or(0),
         is_paused: bool_at(v, "is_paused"),
         local_path: info.local_path,
+        rate: None,
+        open_file: false,
     })
 }
 
@@ -1718,5 +1913,126 @@ mod tests {
         assert_ne!(c.epoch, e0);
         // (The exact numeric value is the module-private epoch; just ensure it advanced.)
         assert_eq!(c.epoch.0, e0.0 + 1);
+    }
+
+    // --------------------------------------------------------- rate estimation
+
+    fn t(secs: f64) -> Instant {
+        // A deterministic origin, advancing only by the provided seconds.
+        let origin = Instant::now();
+        origin + Duration::from_secs_f64(secs)
+    }
+
+    #[test]
+    fn steady_growth_converges_on_the_expected_rate() {
+        let mut est = RateEstimator::new();
+        let mut secs = 0.0;
+        let mut bytes = 0i64;
+        // 1000 bytes gained every 1 s = 1000 bytes/s.
+        for _ in 0..12 {
+            est.observe(bytes, true, false, t(secs));
+            secs += 1.0;
+            bytes += 1000;
+        }
+        let rate = est.rate().expect("a steady growth must yield a rate");
+        assert!(
+            (rate - 1000.0).abs() < 100.0,
+            "expected ~1000 B/s, got {rate}"
+        );
+    }
+
+    #[test]
+    fn speed_is_hidden_until_enough_samples_spread_out() {
+        let mut est = RateEstimator::new();
+        est.observe(0, true, false, t(0.0));
+        assert_eq!(est.rate(), None, "one sample is not enough");
+        est.observe(1000, true, false, t(0.4)); // span 0.4 s < 0.5
+        assert_eq!(est.rate(), None, "span below 0.5 s is hidden");
+        est.observe(2000, true, false, t(1.0)); // span 1.0 s
+        assert!(est.rate().is_some(), "two samples over 0.5 s show a rate");
+    }
+
+    #[test]
+    fn pause_resets_the_estimate() {
+        let mut est = RateEstimator::new();
+        est.observe(0, true, false, t(0.0));
+        est.observe(1000, true, false, t(1.0));
+        assert!(est.rate().is_some());
+        // Pausing the download resets; no speed is shown while paused.
+        est.observe(1000, false, false, t(2.0));
+        assert_eq!(est.rate(), None, "paused download must reset the estimate");
+        // Resuming starts a fresh run: no rate until enough new samples.
+        est.observe(1000, true, false, t(3.0));
+        assert_eq!(est.rate(), None, "a fresh run starts hidden");
+    }
+
+    #[test]
+    fn regression_resets_the_estimate() {
+        let mut est = RateEstimator::new();
+        est.observe(2000, true, false, t(0.0));
+        est.observe(4000, true, false, t(1.0));
+        assert!(est.rate().is_some());
+        // A byte count going DOWN (regression) resets the run.
+        est.observe(2500, true, false, t(2.0));
+        assert_eq!(est.rate(), None, "regression must reset the estimate");
+    }
+
+    #[test]
+    fn stale_gap_resets_the_estimate() {
+        let mut est = RateEstimator::new();
+        est.observe(0, true, false, t(0.0));
+        est.observe(1000, true, false, t(1.0));
+        assert!(est.rate().is_some());
+        // A gap over the 10 s staleness bound resets the run.
+        est.observe(2000, true, false, t(12.0));
+        assert_eq!(est.rate(), None, "a stale gap must reset the estimate");
+    }
+
+    #[test]
+    fn completion_resets_the_estimate() {
+        let mut est = RateEstimator::new();
+        est.observe(0, true, false, t(0.0));
+        est.observe(1000, true, false, t(1.0));
+        assert!(est.rate().is_some());
+        est.observe(1000, true, true, t(2.0));
+        assert_eq!(est.rate(), None, "a completed download must reset");
+    }
+
+    #[test]
+    fn eta_requires_known_size_and_positive_rate() {
+        let mut est = RateEstimator::new();
+        // No rate yet -> no ETA regardless of size.
+        est.observe(0, true, false, t(0.0));
+        assert_eq!(est.eta(1000), None);
+        // A known, positive rate + remaining bytes -> an ETA.
+        est.observe(100, true, false, t(0.5));
+        est.observe(200, true, false, t(1.5));
+        assert!(est.eta(1000).is_some());
+        // Unknown size -> no ETA.
+        assert_eq!(est.eta(0), None, "unknown size must hide the ETA");
+        // No remaining bytes -> no ETA.
+        assert_eq!(est.eta(200), None, "nothing remaining must hide the ETA");
+    }
+
+    #[test]
+    fn rate_estimator_entries_are_dropped_when_the_row_vanishes() {
+        let mut c = controller();
+        ready(&mut c);
+        let fd = file_download(7, 1, 2, 100, "photo");
+        c.on_reply(&json!({"@type":"updateFileAddedToDownloads","file_download":fd,
+            "counts":{"@type":"downloadedFileCounts","active_count":1,"paused_count":0,"completed_count":0}}).to_string());
+        let update = json!({
+            "@type": "updateFile",
+            "file": {"@type": "file", "id": 7, "size": 1000,
+                "local": {"@type": "localFile", "path": "/tmp/p.jpg", "downloaded_size": "100",
+                    "is_downloading_active": true, "is_downloading_completed": false}},
+        })
+        .to_string();
+        c.on_reply_at(&update, t(0.0));
+        assert_eq!(c.rates.len(), 1);
+        // Removing the row drops its estimator.
+        c.on_reply(&json!({"@type":"updateFileRemovedFromDownloads","file_id":7,
+            "counts":{"@type":"downloadedFileCounts","active_count":0,"paused_count":0,"completed_count":0}}).to_string());
+        assert_eq!(c.rates.len(), 0);
     }
 }

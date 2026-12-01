@@ -34,7 +34,8 @@ use super::downloads::{self, DownloadKind, DownloadRow, DownloadTab, Downloads};
 #[derive(Debug, Clone, Default)]
 pub struct DownloadsView {
     /// The download rows (snapshot clone), newest first. The panel filters further by tab
-    /// and type.
+    /// and type. Each row carries a `rate` (when measurable) and an `open_file` flag set
+    /// by the host.
     pub rows: Vec<DownloadRow>,
     /// Whether a further page of results remains.
     pub has_more: bool,
@@ -44,9 +45,15 @@ pub struct DownloadsView {
     pub remove_pending: Option<i64>,
     /// Whether sequential-mode priority assignment is enabled.
     pub sequential_mode: bool,
+    /// Whether at least one loaded, completed row is eligible for a bulk save.
+    pub bulk_save_eligible: bool,
+    /// Read-only bulk-save status snapshot (progress / final result, never a path).
+    pub bulk_save: BulkSaveStatus,
 }
 
-/// Build a read-only [`DownloadsView`] snapshot from a controller.
+/// Build a read-only [`DownloadsView`] snapshot from a controller. Host-computed flags
+/// (`open_file`, `bulk_save_eligible`, `bulk_save`) are left at their conservative
+/// defaults; the host fills them in when it builds the panel view.
 #[must_use]
 pub fn downloads_view(controller: &Downloads) -> DownloadsView {
     DownloadsView {
@@ -55,6 +62,8 @@ pub fn downloads_view(controller: &Downloads) -> DownloadsView {
         totals: controller.totals(),
         remove_pending: controller.remove_pending(),
         sequential_mode: controller.sequential_mode(),
+        bulk_save_eligible: false,
+        bulk_save: BulkSaveStatus::default(),
     }
 }
 
@@ -82,8 +91,51 @@ pub enum UiAction {
     SaveAs { file_id: i64 },
     /// Open the folder containing the completed file (lead: reveal in file manager).
     OpenFolder { file_id: i64 },
+    /// Open the completed file with the system opener (lead: revalidate + `open_file`).
+    OpenFile {
+        file_id: i64,
+        /// The local path captured at render time, for click-time revalidation.
+        path: String,
+        /// The expected size captured at render time, for click-time revalidation.
+        size: i64,
+    },
+    /// Save every loaded, completed, eligible row to a user-chosen folder.
+    BulkSave,
+    /// Cancel an in-flight bulk-save copy.
+    CancelBulkSave,
     /// Toggle sequential-mode priority assignment.
     SetSequentialMode { enabled: bool },
+}
+
+/// A read-only snapshot of the bulk-save action, passed to the panel so it can disable
+/// the button while a picker/worker runs and show progress or a final count. Never
+/// contains a path or a file name.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BulkSaveStatus {
+    /// Whether a folder picker or a copy worker is currently in flight.
+    pub active: bool,
+    /// Whether a copy worker is running (a Cancel button is offered).
+    pub copying: bool,
+    /// Number of rows completed so far (saved or failed), while copying.
+    pub done: usize,
+    /// Total rows being copied (after revalidation), while copying.
+    pub total: usize,
+    /// The final outcome, once a copy run has finished.
+    pub result: Option<BulkSaveResult>,
+}
+
+/// The terminal outcome of a bulk-save run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BulkSaveResult {
+    /// The run completed. `skipped` rows were dropped at revalidation; `failed` could
+    /// not be copied.
+    Finished {
+        saved: usize,
+        skipped: usize,
+        failed: usize,
+    },
+    /// The user (or an auth/epoch reset) cancelled the run after `done` rows.
+    Cancelled { done: usize },
 }
 
 /// Ephemeral, host-owned UI state. Holds the editable query/tab/type filter. Reset it
@@ -129,6 +181,10 @@ const ALL_KINDS: [DownloadKind; 7] = [
     DownloadKind::Animation,
     DownloadKind::Other,
 ];
+
+/// Whether the "Open file" action is available on this build. It is gated to the Linux
+/// desktop target like the native file dialogs; elsewhere the button is simply hidden.
+const OPEN_FILE_ENABLED: bool = cfg!(all(feature = "desktop", target_os = "linux"));
 
 /// Render the download-manager panel and return the typed user actions.
 ///
@@ -263,6 +319,10 @@ fn show_inner(
         }
     }
 
+    // Bulk "Save loaded completed items to folder..." (panel-level; accounts for the
+    // currently loaded rows only).
+    render_bulk_save(ui, view, &mut actions, rects);
+
     // Destructive-removal confirm modal.
     render_remove_modal(ui, view, &mut actions, rects);
 
@@ -356,6 +416,7 @@ fn row_ui(
                 format_size(row.size)
             )));
         }
+        render_speed_eta(ui, row);
     });
 
     // Actions.
@@ -407,7 +468,103 @@ fn row_ui(
                 file_id: row.file_id,
             });
         }
+        if row.open_file && OPEN_FILE_ENABLED {
+            let resp = ui
+                .button("Open file")
+                .on_hover_text("Open the downloaded file with the system viewer.");
+            record(resp.rect, rects);
+            if resp.clicked() {
+                actions.push(UiAction::OpenFile {
+                    file_id: row.file_id,
+                    path: row.local_path.clone().unwrap_or_default(),
+                    size: row.size,
+                });
+            }
+        }
     });
+}
+
+/// Render the live speed and ETA for an active download, when a stable estimate exists.
+/// Shows nothing until the estimator has a run of at least two samples spanning 0.5 s,
+/// and never shows an ETA without a known total size, a positive rate, and bytes left.
+fn render_speed_eta(ui: &mut egui::Ui, row: &DownloadRow) {
+    let Some(rate) = row.rate else {
+        return;
+    };
+    if rate <= 0.0 || row.is_completed() {
+        return;
+    }
+    ui.label(egui::RichText::new(format_speed(rate)).weak());
+    if row.size > 0 {
+        let remaining = (row.size - row.downloaded_size).max(0);
+        if remaining > 0 {
+            let secs = remaining as f64 / rate;
+            ui.label(egui::RichText::new(format_eta(secs)).weak());
+        }
+    }
+}
+
+/// Render the panel-level bulk-save affordance: a "Save loaded completed items to
+/// folder..." button (disabled when there is nothing eligible or a bulk save is already
+/// running), and while running a progress line plus a Cancel button, then a final count.
+fn render_bulk_save(
+    ui: &mut egui::Ui,
+    view: &DownloadsView,
+    actions: &mut Vec<UiAction>,
+    rects: &mut Vec<egui::Rect>,
+) {
+    let busy = view.bulk_save.active;
+    if !busy {
+        if let Some(result) = view.bulk_save.result {
+            ui.label(egui::RichText::new(bulk_save_result_text(result)).weak());
+        }
+        let enabled = view.bulk_save_eligible;
+        let resp = ui
+            .add_enabled(
+                enabled,
+                egui::Button::new("Save loaded completed items to folder..."),
+            )
+            .on_hover_text("Save every loaded, completed download to a folder you choose.");
+        record(resp.rect, rects);
+        if resp.clicked() {
+            actions.push(UiAction::BulkSave);
+        }
+        return;
+    }
+    if view.bulk_save.copying {
+        ui.label(
+            egui::RichText::new(format!(
+                "Saving {} of {}...",
+                view.bulk_save.done, view.bulk_save.total
+            ))
+            .weak(),
+        );
+        let resp = ui.button("Cancel");
+        record(resp.rect, rects);
+        if resp.clicked() {
+            actions.push(UiAction::CancelBulkSave);
+        }
+    } else {
+        ui.label(egui::RichText::new("Choose a folder...").weak());
+    }
+}
+
+/// A short, path-free summary of a finished bulk-save run.
+pub(crate) fn bulk_save_result_text(result: BulkSaveResult) -> String {
+    match result {
+        BulkSaveResult::Finished {
+            saved,
+            skipped,
+            failed,
+        } => {
+            if failed > 0 {
+                format!("Saved {saved}, skipped {skipped}, failed {failed}")
+            } else {
+                format!("Saved {saved}, skipped {skipped}")
+            }
+        }
+        BulkSaveResult::Cancelled { done } => format!("Cancelled after {done}"),
+    }
 }
 
 fn render_remove_modal(
@@ -478,6 +635,37 @@ fn format_size(bytes: i64) -> String {
     }
 }
 
+/// Human-readable download rate, e.g. `1.2 MB/s` or `512 KB/s`.
+fn format_speed(rate: f64) -> String {
+    let units = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = rate.max(0.0);
+    let mut idx = 0;
+    while value >= 1024.0 && idx < units.len() - 1 {
+        value /= 1024.0;
+        idx += 1;
+    }
+    let number = if idx == 0 {
+        format!("{value:.0}")
+    } else {
+        format!("{value:.1}")
+    };
+    format!("{number} {}/s", units[idx])
+}
+
+/// Human-readable time remaining, one of `~40 s` / `~3 min` / `~2 h` / `~1 d`.
+fn format_eta(secs: f64) -> String {
+    let secs = secs.max(0.0).round() as u64;
+    if secs < 60 {
+        format!("~{secs} s left")
+    } else if secs < 3600 {
+        format!("~{} min left", secs / 60)
+    } else if secs < 86400 {
+        format!("~{} h left", secs / 3600)
+    } else {
+        format!("~{} d left", secs / 86400)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -507,6 +695,8 @@ mod tests {
             } else {
                 None
             },
+            rate: None,
+            open_file: false,
         }
     }
 
@@ -517,6 +707,8 @@ mod tests {
             totals: None,
             remove_pending: None,
             sequential_mode: false,
+            bulk_save_eligible: false,
+            bulk_save: BulkSaveStatus::default(),
         }
     }
 
@@ -556,6 +748,56 @@ mod tests {
         assert_eq!(format_size(500), "500 B");
         assert!(format_size(2048).ends_with("KB"));
         assert!(format_size(5 * 1024 * 1024).ends_with("MB"));
+    }
+
+    #[test]
+    fn format_speed_is_human_readable() {
+        assert_eq!(format_speed(500.0), "500 B/s");
+        assert_eq!(format_speed(2048.0), "2.0 KB/s");
+        assert!(format_speed(1.2 * 1024.0 * 1024.0).ends_with("MB/s"));
+        assert!(format_speed(0.0).starts_with("0"));
+    }
+
+    #[test]
+    fn format_eta_matches_expected_shapes() {
+        assert_eq!(format_eta(40.0), "~40 s left");
+        assert_eq!(format_eta(180.0), "~3 min left");
+        assert_eq!(format_eta(7200.0), "~2 h left");
+        assert_eq!(format_eta(0.0), "~0 s left");
+    }
+
+    #[test]
+    fn bulk_save_result_text_never_leaks_a_path() {
+        assert_eq!(
+            bulk_save_result_text(BulkSaveResult::Finished {
+                saved: 3,
+                skipped: 2,
+                failed: 0,
+            }),
+            "Saved 3, skipped 2"
+        );
+        assert_eq!(
+            bulk_save_result_text(BulkSaveResult::Finished {
+                saved: 3,
+                skipped: 2,
+                failed: 1,
+            }),
+            "Saved 3, skipped 2, failed 1"
+        );
+        assert_eq!(
+            bulk_save_result_text(BulkSaveResult::Cancelled { done: 4 }),
+            "Cancelled after 4"
+        );
+        for text in [
+            bulk_save_result_text(BulkSaveResult::Finished {
+                saved: 1,
+                skipped: 1,
+                failed: 0,
+            }),
+            bulk_save_result_text(BulkSaveResult::Cancelled { done: 1 }),
+        ] {
+            assert!(!text.contains('/'), "{text} leaked a path");
+        }
     }
 
     #[test]

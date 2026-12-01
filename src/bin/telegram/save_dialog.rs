@@ -55,8 +55,6 @@ mod imp {
         rx
     }
 
-    // Keep warning-free until Phase 4 wires the Choose-folder path (not yet used).
-    #[allow(dead_code)]
     pub(super) fn pick_folder(start_dir: Option<PathBuf>) -> Receiver<DialogResult> {
         let (tx, rx) = channel();
         std::thread::spawn(move || {
@@ -96,8 +94,6 @@ mod imp {
         unavailable()
     }
 
-    // Keep warning-free until Phase 4 wires the Choose-folder path (not yet used).
-    #[allow(dead_code)]
     pub(super) fn pick_folder(_: Option<PathBuf>) -> Receiver<DialogResult> {
         unavailable()
     }
@@ -112,8 +108,6 @@ pub fn save_file(suggested_name: String, start_dir: Option<PathBuf>) -> Receiver
 
 /// Open a native "Choose folder" dialog on a worker thread. Returns immediately; poll
 /// the receiver for the outcome.
-// Keep warning-free until Phase 4 wires the Choose-folder path (not yet used).
-#[allow(dead_code)]
 pub fn pick_folder(start_dir: Option<PathBuf>) -> Receiver<DialogResult> {
     imp::pick_folder(start_dir)
 }
