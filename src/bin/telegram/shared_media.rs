@@ -52,8 +52,24 @@ use serde_json::{Value, json};
 /// routing and `KNOWN_PREFIXES`; it must stay unique.
 pub const TOKEN_PREFIX: &str = "fzhm";
 
-/// Messages requested per page.
-const PAGE_LIMIT: i64 = 60;
+/// `@extra` prefix dedicated to the shared-media **export** collection lane (the "Export this tab"
+/// flow). It is deliberately distinct from [`TOKEN_PREFIX`] so the panel's own paging handler never
+/// claims these replies and the media-export `fzme` download lane never confuses them.
+pub const EXPORT_COLLECT_PREFIX: &str = "fzmt";
+
+/// Whether an `@extra` was allocated by the shared-media export collection lane. Replies carrying
+/// these tokens are `searchChatMessages` pages owned by the export, not the panel's coordinator.
+#[must_use]
+pub fn is_export_collect_extra(extra: &str) -> bool {
+    extra
+        .strip_prefix(EXPORT_COLLECT_PREFIX)
+        .is_some_and(|suffix| {
+            !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+}
+
+/// Messages requested per page (shared by the panel coordinator and the export collection lane).
+pub const PAGE_LIMIT: i64 = 60;
 
 /// Hard bound on retained messages per tab.
 const MAX_PER_TAB: usize = 2000;
@@ -121,7 +137,10 @@ impl MediaTab {
         }
     }
 
-    fn filter_value(self) -> Value {
+    /// The exact pinned `SearchMessagesFilter` value for this tab, reused verbatim so a page (or an
+    /// export collection page) never drifts to a different filter.
+    #[must_use]
+    pub fn filter_value(self) -> Value {
         match self {
             MediaTab::PhotoAndVideo => json!({"@type": "searchMessagesFilterPhotoAndVideo"}),
             MediaTab::Video => json!({"@type": "searchMessagesFilterVideo"}),
@@ -407,7 +426,6 @@ impl SharedMedia {
     }
 
     /// The chat id of the open scope.
-    #[cfg(test)]
     #[must_use]
     pub fn chat_id(&self) -> i64 {
         self.chat_id
@@ -538,6 +556,49 @@ fn build_search_request(
     .to_string()
 }
 
+/// Build a `searchChatMessages` page for the **export collection** lane. It mirrors the panel's own
+/// request exactly (same filter, topic scope, `from_message_id` paging, blank query) but carries a
+/// caller-allocated `@extra` token on the export collection prefix, so the reply is never claimed by
+/// the panel coordinator. Pure; the host sends the returned JSON as-is.
+#[must_use]
+pub fn build_export_collect_request(
+    extra: &str,
+    chat_id: i64,
+    topic_id: Option<i32>,
+    from_message_id: i64,
+    limit: i64,
+    filter: &Value,
+) -> String {
+    let topic_value = match topic_id {
+        Some(topic_id) => json!({"@type": "messageTopicForum", "forum_topic_id": topic_id}),
+        None => Value::Null,
+    };
+    build_search_request(extra, chat_id, topic_value, from_message_id, limit, filter)
+}
+
+/// Parse a `foundChatMessages` reply belonging to the export collection lane into `(messages,
+/// next_from_message_id, total_count)`. Malformed fields degrade safely: a missing/invalid cursor
+/// becomes `0` (exhausted), a missing/invalid `total_count` becomes `None`.
+#[must_use]
+pub fn parse_export_collect_page(v: &Value) -> (Vec<Value>, i64, Option<i32>) {
+    let messages = v
+        .get("messages")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let next_from = v
+        .get("next_from_message_id")
+        .and_then(Value::as_i64)
+        .filter(|n| *n >= 0)
+        .unwrap_or(0);
+    let total = v
+        .get("total_count")
+        .and_then(Value::as_i64)
+        .and_then(|t| i32::try_from(t).ok())
+        .filter(|t| *t >= 0);
+    (messages, next_from, total)
+}
+
 /// The pinned `getChatMessageCounts` request body (`return_local: false`).
 fn build_counts_request(
     extra: &str,
@@ -597,6 +658,97 @@ mod tests {
         assert!(!is_shared_media_extra("fzhm")); // empty suffix
         assert!(!is_shared_media_extra("fzhs0")); // global-search prefix
         assert!(!is_shared_media_extra("fzg0")); // filing prefix
+    }
+
+    #[test]
+    fn is_export_collect_extra_is_distinct() {
+        assert!(is_export_collect_extra("fzmt0"));
+        assert!(is_export_collect_extra("fzmt1a2b"));
+        assert!(!is_export_collect_extra("fzmt")); // empty suffix
+        // Never confused with the panel coordinator or the media-export download lane.
+        assert!(!is_export_collect_extra("fzhm0"));
+        assert!(!is_export_collect_extra("fzme0"));
+        assert!(!is_export_collect_extra("fzmx0"));
+    }
+
+    #[test]
+    fn export_collect_request_matches_pinned_schema() {
+        let req = build_export_collect_request(
+            "fzmt7",
+            5,
+            Some(7),
+            42,
+            PAGE_LIMIT,
+            &MediaTab::PhotoAndVideo.filter_value(),
+        );
+        let v: Value = serde_json::from_str(&req).unwrap();
+        assert_eq!(v["@type"], "searchChatMessages");
+        assert_eq!(v["@extra"], "fzmt7");
+        assert_eq!(v["chat_id"], 5);
+        assert_eq!(v["topic_id"]["@type"], "messageTopicForum");
+        assert_eq!(v["topic_id"]["forum_topic_id"], 7);
+        assert_eq!(v["query"], "");
+        assert_eq!(v["sender_id"], Value::Null);
+        assert_eq!(v["from_message_id"], 42);
+        assert_eq!(v["offset"], 0);
+        assert_eq!(v["limit"], PAGE_LIMIT);
+        assert_eq!(v["filter"]["@type"], "searchMessagesFilterPhotoAndVideo");
+    }
+
+    #[test]
+    fn export_collect_request_null_topic_when_none() {
+        let req = build_export_collect_request(
+            "fzmt8",
+            5,
+            None,
+            0,
+            PAGE_LIMIT,
+            &MediaTab::File.filter_value(),
+        );
+        let v: Value = serde_json::from_str(&req).unwrap();
+        assert_eq!(v["topic_id"], Value::Null);
+        assert_eq!(v["filter"]["@type"], "searchMessagesFilterDocument");
+    }
+
+    #[test]
+    fn export_collect_page_parses_messages_cursor_and_total() {
+        let reply = json!({
+            "@type": "foundChatMessages",
+            "@extra": "fzmt9",
+            "total_count": 250,
+            "messages": [msg(1, 5), msg(2, 5)],
+            "next_from_message_id": 3,
+        });
+        let (messages, next_from, total) = parse_export_collect_page(&reply);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(next_from, 3);
+        assert_eq!(total, Some(250));
+    }
+
+    #[test]
+    fn export_collect_page_degrades_safely() {
+        let reply = json!({
+            "@type": "foundChatMessages",
+            "@extra": "fzmt9",
+            "messages": [],
+            "next_from_message_id": -5,
+        });
+        let (messages, next_from, total) = parse_export_collect_page(&reply);
+        assert!(messages.is_empty());
+        assert_eq!(next_from, 0);
+        assert_eq!(total, None);
+    }
+
+    #[test]
+    fn tab_filter_value_is_exposed_and_unique() {
+        assert_eq!(
+            MediaTab::PhotoAndVideo.filter_value()["@type"],
+            "searchMessagesFilterPhotoAndVideo"
+        );
+        assert_eq!(
+            MediaTab::Link.filter_value()["@type"],
+            "searchMessagesFilterUrl"
+        );
     }
 
     #[test]

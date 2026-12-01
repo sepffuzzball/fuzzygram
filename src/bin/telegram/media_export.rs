@@ -419,9 +419,9 @@ impl ExportEngine {
             || self.copying.contains_key(&file_id)
     }
 
-    /// Begin an export run with `items`. Resets any previous run, drops items past
-    /// [`MAX_EXPORT_ITEMS`], immediately skips no-target items, and emits download/copy commands
-    /// up to the concurrency cap. Returns the commands to route.
+    /// Begin an export run. Resets any previous run, drops items past [`MAX_EXPORT_ITEMS`],
+    /// immediately skips no-target items, and emits download/copy commands up to the concurrency cap.
+    /// Returns the commands to route.
     pub fn start(&mut self, items: Vec<ExportItem>, now: Instant) -> Vec<ExportCmd> {
         self.items.clear();
         self.queue.clear();
@@ -475,6 +475,24 @@ impl ExportEngine {
             }
         }
         cmds.extend(self.pump_at(now));
+        cmds
+    }
+
+    /// Begin an export run and override the reported truncation count with a host-known value.
+    ///
+    /// Identical to [`ExportEngine::start`] except that `extra_truncated` replaces whatever the
+    /// engine would compute internally from the item count. Used when the host stopped collecting
+    /// before reaching the item cap (e.g. because the server's `total_count` exceeds the collected
+    /// count, or collection was cut short by an error), so the status text can report how many
+    /// items were known to exist but were never exported.
+    pub fn start_with_truncated(
+        &mut self,
+        items: Vec<ExportItem>,
+        extra_truncated: usize,
+        now: Instant,
+    ) -> Vec<ExportCmd> {
+        let cmds = self.start(items, now);
+        self.truncated = extra_truncated;
         cmds
     }
 
@@ -1014,6 +1032,28 @@ mod tests {
         let st = engine.status();
         assert_eq!(st.truncated, 5);
         assert_eq!(st.total, MAX_EXPORT_ITEMS);
+    }
+
+    #[test]
+    fn start_with_truncated_overrides_engine_count() {
+        let mut engine = ExportEngine::new();
+        let now = Instant::now();
+        // A stream that reached the cap exactly: no internal truncation, but the host knows the
+        // server listed more items than were collected.
+        let items: Vec<ExportItem> = (0..MAX_EXPORT_ITEMS)
+            .map(|i| item(target(i as i32, "x")))
+            .collect();
+        let _cmds = engine.start_with_truncated(items, 500, now);
+        let st = engine.status();
+        assert_eq!(st.total, MAX_EXPORT_ITEMS);
+        assert_eq!(st.truncated, 500);
+        // A partial collection must also honor the host-known count over the item-based one.
+        let mut engine = ExportEngine::new();
+        let partial: Vec<ExportItem> = (0..300).map(|i| item(target(i, "x"))).collect();
+        let _cmds = engine.start_with_truncated(partial, 200, now);
+        let st = engine.status();
+        assert_eq!(st.total, 300);
+        assert_eq!(st.truncated, 200);
     }
 
     #[test]

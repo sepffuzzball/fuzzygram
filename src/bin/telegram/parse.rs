@@ -524,6 +524,18 @@ pub fn parse_update(raw: &str) -> Option<TgEvent> {
     {
         return Some(TgEvent::SharedMedia(raw.to_string()));
     }
+    // `fzmt`-prefixed replies belong to the shared-media **export** collection lane
+    // (`searchChatMessages` → `foundChatMessages`, or a correlated `error`) for the "Export this
+    // tab to folder..." flow. They are routed into the same `SharedMedia` event as the panel, which
+    // drops them (correct token mismatch) while the session's export collection handler consumes
+    // them by exact token.
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(super::shared_media::is_export_collect_extra)
+    {
+        return Some(TgEvent::SharedMedia(raw.to_string()));
+    }
     // `fzfe`-prefixed replies belong to the chat-folder editor coordinator
     // (`chatFolder` / `chatFolderInfo` / `ok` / `error` for load/create/edit/delete). Raw
     // JSON is retained for exact correlation and revalidation.

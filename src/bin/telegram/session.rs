@@ -346,6 +346,11 @@ const REACTION_TIMEOUT: Duration = Duration::from_secs(20);
 /// arrives (or a stale callback is dropped), we re-arm after this so the user is
 /// not left without a catalog. Uses the same bounded-timing pattern as history.
 const ME_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long an in-flight export collection page may remain unanswered before the "Export this tab"
+/// run gives up on the rest of the tab (surfacing either nothing-collected or a partial count).
+const EXPORT_COLLECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Query-free terminal note shown when an export collection could not load the tab.
+const EXPORT_COLLECT_FAILED: &str = "Couldn't load this tab";
 /// Bound on stashed early send events (a send outcome that arrived before its
 /// `sendMessage` reply bound the temporary id). Bounded so it can never grow.
 const EARLY_EVENT_LIMIT: usize = 64;
@@ -1721,12 +1726,46 @@ struct SharedMediaExportItem {
     /// Whether another consumer is already downloading this file (never cancelled by us).
     already_downloading: bool,
 }
-/// A pending "save selected media to folder..." folder picker.
+/// A pending "save selected media to folder..." or "export this tab to folder..." folder picker.
 struct SharedMediaExportPending {
     rx: mpsc::Receiver<save_dialog::DialogResult>,
     epoch: u64,
     request_id: u64,
-    items: Vec<SharedMediaExportItem>,
+    source: SharedMediaExportSource,
+}
+/// What the pending shared-media export intends to save.
+enum SharedMediaExportSource {
+    /// "Save selected to folder..." — the already-resolved selected items.
+    Selected(Vec<SharedMediaExportItem>),
+    /// "Export this tab to folder..." — collect every item of the snapshotted tab before export.
+    Tab {
+        chat_id: i64,
+        topic_id: Option<i32>,
+        tab: super::shared_media::MediaTab,
+    },
+}
+/// The snapshotted scope (chat/topic/tab) plus the picker's destination driving one export
+/// collection. Snapshot fields are captured before the picker and revalidated against the live
+/// epoch/request id so a late page reply from a stale scope is never applied.
+struct SharedMediaExportCollect {
+    epoch: u64,
+    request_id: u64,
+    chat_id: i64,
+    topic_id: Option<i32>,
+    filter_value: serde_json::Value,
+    dest_dir: PathBuf,
+    /// Collection stop cap (defaults to the engine's item limit; injectable in tests).
+    cap: usize,
+    /// The `@extra` token of the in-flight `searchChatMessages` page (empty when idle).
+    active_extra: String,
+    /// `from_message_id` cursor for the next page; `0` means start/exhausted.
+    next_from: i64,
+    /// Raw messages collected so far (never resolved until collection ends).
+    messages: Vec<serde_json::Value>,
+    /// Server-reported `total_count` (0 when unknown).
+    total_count: i32,
+    /// Deadline for the in-flight page request.
+    deadline: Option<Instant>,
 }
 /// One copy job handed to the single dedicated copy worker.
 struct SharedMediaCopyJob {
@@ -1739,6 +1778,8 @@ struct SharedMediaCopyJob {
 struct SharedMediaExportState {
     /// The pending folder picker (receiver + revalidation context), if any.
     pending: Option<SharedMediaExportPending>,
+    /// The running export collection ("Export this tab"), if any.
+    collect: Option<SharedMediaExportCollect>,
     /// Monotonic id for each picker request (stale-result rejection).
     seq: u64,
     /// The running export engine (`None` when idle / never started this session).
@@ -1759,12 +1800,19 @@ struct SharedMediaExportState {
     file_msg: HashMap<i32, crate::telegram::model::Message>,
     /// Monotonic counter for the `@extra` tokens allocated for our downloadFile requests.
     extra: u64,
+    /// Monotonic counter for the `@extra` tokens allocated for our export-collection pages.
+    collect_extra: u64,
+    /// Collection stop cap (defaults to the engine item limit; tests may inject a smaller one).
+    collect_cap: usize,
+    /// A query-free terminal note (e.g. the collection failed to load the tab).
+    status_note: Option<&'static str>,
 }
 
 impl Default for SharedMediaExportState {
     fn default() -> Self {
         SharedMediaExportState {
             pending: None,
+            collect: None,
             seq: 0,
             engine: None,
             copy_tx: None,
@@ -1775,6 +1823,9 @@ impl Default for SharedMediaExportState {
             selection: BTreeSet::new(),
             file_msg: HashMap::new(),
             extra: 0,
+            collect_extra: 0,
+            collect_cap: super::media_export::MAX_EXPORT_ITEMS,
+            status_note: None,
         }
     }
 }
@@ -9202,6 +9253,9 @@ impl TelegramSession {
                     && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
                 {
                     self.shared_media.on_reply(&v, Instant::now());
+                    // The export collection lane also consumes `fzmt`-tagged replies (the panel
+                    // coordinator drops them as a token mismatch); route them now.
+                    self.route_shared_media_export_collect_reply(&v);
                 }
             }
             TgEvent::FolderEdit(raw) => {
@@ -10003,15 +10057,52 @@ impl TelegramSession {
             }
         }
     }
-    /// Whether a shared-media export or its picker is in flight (one at a time per session). A
-    /// finished engine is not "active": its final counts stay on screen but a new run may begin.
+    /// Whether a shared-media export, its picker, or its collection is in flight (one at a time per
+    /// session). A finished engine is not "active": its final counts stay on screen but a new run may
+    /// begin.
     fn shared_media_export_active(&self) -> bool {
         self.shared_media_export.pending.is_some()
+            || self.shared_media_export.collect.is_some()
             || self
                 .shared_media_export
                 .engine
                 .as_ref()
                 .is_some_and(|e| !e.status().finished)
+    }
+    /// Resolve a raw shared-media message into an export item (original attachment, known local path,
+    /// already-downloading flag), reusing the exact resolution the "Save selected" path uses.
+    fn shared_media_export_item_from_raw(
+        &self,
+        raw: &serde_json::Value,
+    ) -> Option<SharedMediaExportItem> {
+        let m = crate::telegram::parse::message_from(raw)?;
+        let target = raw
+            .get("content")
+            .and_then(|c| super::media_export::export_target(c, m.id));
+        let (known_local_path, already_downloading) = match &target {
+            Some(t) => match self.downloads.row(t.file_id as i64) {
+                Some(r) if r.is_completed() => (r.local_path.as_ref().map(PathBuf::from), false),
+                Some(_) => (None, true),
+                None => (None, false),
+            },
+            None => (None, false),
+        };
+        Some(SharedMediaExportItem {
+            message: m,
+            target,
+            known_local_path,
+            already_downloading,
+        })
+    }
+    /// Resolve every collected raw message into an export item, dropping any that fail to parse.
+    fn resolve_shared_media_export_items(
+        &self,
+        raw_messages: &[serde_json::Value],
+    ) -> Vec<SharedMediaExportItem> {
+        raw_messages
+            .iter()
+            .filter_map(|raw| self.shared_media_export_item_from_raw(raw))
+            .collect()
     }
     /// Begin a "Save selected to folder..." run: snapshot the selected items of the active tab
     /// (resolving original attachments), then open a native folder picker. Items with no
@@ -10022,6 +10113,7 @@ impl TelegramSession {
         if self.shared_media_export_active() {
             return;
         }
+        self.shared_media_export.status_note = None;
         let tab = self.shared_media.current_tab();
         let loaded = self.shared_media.tab_messages(tab).to_vec();
         let mut out: Vec<SharedMediaExportItem> = Vec::new();
@@ -10033,25 +10125,9 @@ impl TelegramSession {
             if !self.shared_media_export.selection.contains(&key) {
                 continue;
             }
-            let target = raw
-                .get("content")
-                .and_then(|c| super::media_export::export_target(c, m.id));
-            let (known_local_path, already_downloading) = match &target {
-                Some(t) => match self.downloads.row(t.file_id as i64) {
-                    Some(r) if r.is_completed() => {
-                        (r.local_path.as_ref().map(PathBuf::from), false)
-                    }
-                    Some(_) => (None, true),
-                    None => (None, false),
-                },
-                None => (None, false),
-            };
-            out.push(SharedMediaExportItem {
-                message: m,
-                target,
-                known_local_path,
-                already_downloading,
-            });
+            if let Some(item) = self.shared_media_export_item_from_raw(raw) {
+                out.push(item);
+            }
         }
         // If nothing is copyable (no selected exportable media / no matches), report a finished
         // run with zero copies and no folder picker. The no-target items still count as skipped.
@@ -10077,7 +10153,34 @@ impl TelegramSession {
             rx,
             epoch: self.epoch,
             request_id,
-            items: out,
+            source: SharedMediaExportSource::Selected(out),
+        });
+    }
+    /// Begin an "Export this tab to folder..." run for the active tab: snapshot the chat/topic/tab
+    /// scope, open a native folder picker, and (once picked) collect every item of the tab before
+    /// exporting. Available only on tabs whose items are exportable (never Links), and idempotent
+    /// while a run (or its picker/collection) is in flight.
+    fn begin_shared_media_export_tab(&mut self) {
+        let tab = self.shared_media.current_tab();
+        if !Self::shared_media_select_available(tab) {
+            return;
+        }
+        if self.shared_media_export_active() {
+            return;
+        }
+        self.shared_media_export.status_note = None;
+        self.shared_media_export.seq += 1;
+        let request_id = self.shared_media_export.seq;
+        let rx = save_dialog::pick_folder(self.downloads_dir());
+        self.shared_media_export.pending = Some(SharedMediaExportPending {
+            rx,
+            epoch: self.epoch,
+            request_id,
+            source: SharedMediaExportSource::Tab {
+                chat_id: self.shared_media.chat_id(),
+                topic_id: self.shared_media.topic_id(),
+                tab,
+            },
         });
     }
     /// Drain any finished folder-picker result or copy-worker outcome, and advance the export
@@ -10097,15 +10200,34 @@ impl TelegramSession {
                 return; // stale: a newer request or a different account superseded this dialog
             }
             match result {
-                save_dialog::DialogResult::Picked(dir) => {
-                    self.start_shared_media_export_engine(pending.items, dir);
-                }
+                save_dialog::DialogResult::Picked(dir) => match pending.source {
+                    SharedMediaExportSource::Selected(items) => {
+                        self.start_shared_media_export_engine(items, dir, 0);
+                    }
+                    SharedMediaExportSource::Tab {
+                        chat_id,
+                        topic_id,
+                        tab,
+                    } => {
+                        self.start_shared_media_export_collecting(
+                            pending.epoch,
+                            pending.request_id,
+                            chat_id,
+                            topic_id,
+                            tab,
+                            dir,
+                        );
+                    }
+                },
                 save_dialog::DialogResult::Cancelled | save_dialog::DialogResult::Unavailable => {
                     self.shared_media_export.pending = None;
                 }
             }
             return;
         }
+        // 1b. Advance the export collection clock: a page that has been silent for too long ends
+        // collection (failing if nothing was collected, otherwise continuing with what we have).
+        self.advance_shared_media_export_collect(now);
         // 2. Copy-worker results, polled each frame.
         let result = self
             .shared_media_export
@@ -10148,10 +10270,13 @@ impl TelegramSession {
         }
     }
     /// Start the export engine for the resolved items and begin copying into `dest_dir`.
+    /// `extra_truncated` is a host-known count of items that existed but were never exported (used
+    /// by the "Export this tab" collection path when it stopped short of the item cap).
     fn start_shared_media_export_engine(
         &mut self,
         items: Vec<SharedMediaExportItem>,
         dest_dir: PathBuf,
+        extra_truncated: usize,
     ) {
         use super::media_export::{ExportEngine, ExportItem};
         let mut file_msg: HashMap<i32, crate::telegram::model::Message> = HashMap::new();
@@ -10167,11 +10292,157 @@ impl TelegramSession {
             });
         }
         let mut engine = ExportEngine::new();
-        let cmds = engine.start(engine_items, Instant::now());
+        let cmds = engine.start_with_truncated(engine_items, extra_truncated, Instant::now());
         self.spawn_shared_media_copy_worker(dest_dir);
         self.shared_media_export.file_msg = file_msg;
         self.shared_media_export.engine = Some(engine);
         self.route_shared_media_export_cmds(cmds);
+    }
+    /// Allocate the next `@extra` token for a `searchChatMessages` collection page on the export
+    /// lane. Kept on the `fzmt` prefix so neither the panel coordinator nor the `fzme` download lane
+    /// ever claims the reply.
+    fn next_collect_extra(&mut self) -> String {
+        self.shared_media_export.collect_extra += 1;
+        format!(
+            "{}{}",
+            super::shared_media::EXPORT_COLLECT_PREFIX,
+            self.shared_media_export.collect_extra
+        )
+    }
+    /// Begin collecting every item of a snapshotted tab for the "Export this tab" flow. Issues the
+    /// first `searchChatMessages` page on a dedicated paging lane owned by the export; the panel's
+    /// own tab cache is untouched. On collection completion the resolved items are handed to the
+    /// export engine (failing with a query-free note if nothing was collected).
+    fn start_shared_media_export_collecting(
+        &mut self,
+        epoch: u64,
+        request_id: u64,
+        chat_id: i64,
+        topic_id: Option<i32>,
+        tab: super::shared_media::MediaTab,
+        dest_dir: PathBuf,
+    ) {
+        let mut collect = SharedMediaExportCollect {
+            epoch,
+            request_id,
+            chat_id,
+            topic_id,
+            filter_value: tab.filter_value(),
+            dest_dir,
+            cap: self.shared_media_export.collect_cap,
+            active_extra: String::new(),
+            next_from: 0,
+            messages: Vec::new(),
+            total_count: 0,
+            deadline: None,
+        };
+        let extra = self.next_collect_extra();
+        collect.active_extra = extra.clone();
+        collect.deadline = Some(Instant::now() + EXPORT_COLLECT_TIMEOUT);
+        let req = super::shared_media::build_export_collect_request(
+            &extra,
+            collect.chat_id,
+            collect.topic_id,
+            0,
+            super::shared_media::PAGE_LIMIT,
+            &collect.filter_value,
+        );
+        self.shared_media_export.collect = Some(collect);
+        self.client.send(req);
+    }
+    /// Advance the export collection clock: if the in-flight page has been silent for more than
+    /// [`EXPORT_COLLECT_TIMEOUT`], end collection. Nothing collected -> a query-free failure note;
+    /// otherwise the partial results are exported and the rest reported as not-exported.
+    fn advance_shared_media_export_collect(&mut self, now: Instant) {
+        if self
+            .shared_media_export
+            .collect
+            .as_ref()
+            .is_some_and(|c| c.deadline.is_some_and(|d| d <= now))
+        {
+            self.finish_shared_media_export_collect(now);
+        }
+    }
+    /// Route an export-collection reply. The panel coordinator ignores `fzmt` tokens (mismatch), so
+    /// this lane must consume them by exact token. A stale token (a late reply for a page we already
+    /// advanced past, or a reply for a superseded scope) is dropped without touching the collection.
+    fn route_shared_media_export_collect_reply(&mut self, reply: &serde_json::Value) {
+        let Some(extra) = reply.get("@extra").and_then(serde_json::Value::as_str) else {
+            return;
+        };
+        if !super::shared_media::is_export_collect_extra(extra) {
+            return;
+        }
+        let Some(mut collect) = self.shared_media_export.collect.take() else {
+            return; // no active collection: ignore the late reply
+        };
+        if collect.epoch != self.epoch
+            || collect.request_id != self.shared_media_export.seq
+            || collect.active_extra != extra
+        {
+            // Stale scope/token: leave the (possibly still in flight) collection intact.
+            self.shared_media_export.collect = Some(collect);
+            return;
+        }
+        let now = Instant::now();
+        let is_page =
+            reply.get("@type").and_then(serde_json::Value::as_str) == Some("foundChatMessages");
+        if !is_page {
+            // A correlated error reply: end collection (partial results still exported).
+            collect.deadline = None;
+            self.shared_media_export.collect = Some(collect);
+            self.finish_shared_media_export_collect(now);
+            return;
+        }
+        let (messages, next_from, total) = super::shared_media::parse_export_collect_page(reply);
+        let page_empty = messages.is_empty();
+        let room = collect.cap.saturating_sub(collect.messages.len());
+        collect.messages.extend(messages.into_iter().take(room));
+        if let Some(t) = total {
+            collect.total_count = t;
+        }
+        collect.next_from = next_from;
+        collect.deadline = None;
+        let count = collect.messages.len();
+        if page_empty || next_from == 0 || count >= collect.cap {
+            // Exhausted (empty page / cursor 0) or reached the cap: collection is done.
+            self.shared_media_export.collect = Some(collect);
+            self.finish_shared_media_export_collect(now);
+            return;
+        }
+        // More to page: issue the next page from the returned cursor.
+        let next_extra = self.next_collect_extra();
+        collect.active_extra = next_extra.clone();
+        collect.deadline = Some(now + EXPORT_COLLECT_TIMEOUT);
+        let req = super::shared_media::build_export_collect_request(
+            &next_extra,
+            collect.chat_id,
+            collect.topic_id,
+            collect.next_from,
+            super::shared_media::PAGE_LIMIT,
+            &collect.filter_value,
+        );
+        self.shared_media_export.collect = Some(collect);
+        self.client.send(req);
+    }
+    /// End the export collection and transition to the engine. If nothing was collected, finish as
+    /// a query-free failure; otherwise resolve the collected messages into export items, honoring the
+    /// server `total_count` (the known-but-unattempted rest is reported as truncated), and start the
+    /// engine into the picked folder.
+    fn finish_shared_media_export_collect(&mut self, _now: Instant) {
+        let Some(collect) = self.shared_media_export.collect.take() else {
+            return;
+        };
+        if collect.messages.is_empty() {
+            self.shared_media_export.status_note = Some(EXPORT_COLLECT_FAILED);
+            return;
+        }
+        let collected = collect.messages.len();
+        let total = usize::try_from(collect.total_count.max(0)).unwrap_or(0);
+        let extra_truncated = total.saturating_sub(collected);
+        let dest_dir = collect.dest_dir;
+        let items = self.resolve_shared_media_export_items(&collect.messages);
+        self.start_shared_media_export_engine(items, dest_dir, extra_truncated);
     }
     /// Spawn the single dedicated copy worker (channel-fed). It drains jobs sequentially via
     /// `save_to_dir`, honors the shared cancel flag, and reports `(file_id, result)` back over
@@ -10313,25 +10584,39 @@ impl TelegramSession {
     }
     /// Cancel an in-flight shared-media export (or drop a pending picker). Owned, incomplete
     /// downloads we started are cancelled; the shared copy-cancel flag aborts the in-flight copy.
+    /// Cancelling while collecting stops the paging lane and reports a finished cancelled run.
     fn cancel_shared_media_export(&mut self) {
+        use super::media_export::ExportEngine;
         self.shared_media_export
             .copy_cancel
             .store(true, Ordering::Release);
         self.shared_media_export.pending = None;
-        let cmds = if let Some(engine) = &mut self.shared_media_export.engine {
-            engine.cancel()
+        self.shared_media_export.status_note = None;
+        if let Some(_collect) = self.shared_media_export.collect.take() {
+            // Cancelled during collection: no download or copy is in flight, so report a finished
+            // (zero-work) cancelled run. Late page replies are ignored because the collect is gone.
+            let mut engine = ExportEngine::new();
+            engine.cancel();
+            self.shared_media_export.engine = Some(engine);
         } else {
-            Vec::new()
-        };
-        self.route_shared_media_export_cmds(cmds);
+            let cmds = if let Some(engine) = &mut self.shared_media_export.engine {
+                engine.cancel()
+            } else {
+                Vec::new()
+            };
+            self.route_shared_media_export_cmds(cmds);
+        }
     }
     /// Drop all shared-media export state on an auth/epoch change or session reset: abort any
-    /// in-flight copy, cancel owned downloads, ignore a pending picker, and reset to idle.
+    /// in-flight copy, cancel owned downloads, ignore a pending picker, drop any collection (late
+    /// page replies are ignored), and reset to idle.
     fn reset_shared_media_export(&mut self) {
         self.shared_media_export
             .copy_cancel
             .store(true, Ordering::Release);
         self.shared_media_export.pending = None;
+        self.shared_media_export.collect = None;
+        self.shared_media_export.status_note = None;
         // Route any cancellation commands for owned, incomplete downloads we started before the
         // engine (and its ownership info) is dropped.
         let cmds = if let Some(engine) = &mut self.shared_media_export.engine {
@@ -10349,6 +10634,7 @@ impl TelegramSession {
         self.shared_media_export.selection.clear();
         self.shared_media_export.selecting = false;
         self.shared_media_export.extra = 0;
+        self.shared_media_export.collect_extra = 0;
         self.shared_media_export.seq = 0;
     }
     /// Revalidate and open a downloaded file with the system opener. In-memory revalidation
@@ -11227,10 +11513,25 @@ impl TelegramSession {
                     {
                         self.begin_shared_media_export();
                     }
+                    if select_available
+                        && !self.shared_media_export_active()
+                        && ui.button("Export this tab to folder...").clicked()
+                    {
+                        self.begin_shared_media_export_tab();
+                    }
                 });
                 // Export progress / outcome, never leaking a path or file name.
-                if self.shared_media_export.pending.is_some() {
+                if let Some(note) = self.shared_media_export.status_note {
+                    ui.weak(note);
+                } else if self.shared_media_export.pending.is_some() {
                     ui.weak("Waiting for the folder...");
+                } else if let Some(collect) = &self.shared_media_export.collect {
+                    ui.horizontal(|ui| {
+                        ui.weak(format!("Finding items... {}", collect.messages.len()));
+                        if ui.button("Cancel").clicked() {
+                            cancel_export = true;
+                        }
+                    });
                 } else if let Some(engine) = &self.shared_media_export.engine {
                     let st = engine.status();
                     if st.cancelled {
@@ -29882,6 +30183,502 @@ mod tests {
         );
         assert!(session.shared_media_export.copy_rx.is_none());
         assert!(session.shared_media_export.pending.is_none());
+    }
+    /// A raw `messageVoiceNote` value for the export collection/test seam.
+    fn raw_voice_note(message_id: i64, chat_id: i64, file_id: i64, size: u64) -> serde_json::Value {
+        serde_json::json!({
+            "@type": "message",
+            "id": message_id,
+            "chat_id": chat_id,
+            "is_outgoing": false,
+            "date": 1,
+            "can_be_saved": true,
+            "has_protected_content": false,
+            "self_destruct_in": 0.0,
+            "auto_delete_in": 0.0,
+            "ephemeral_message_id": 0,
+            "content": {
+                "@type": "messageVoiceNote",
+                "voice_note": {
+                    "@type": "voiceNote",
+                    "duration": 3,
+                    "voice": { "@type": "file", "id": file_id, "size": size },
+                },
+            },
+        })
+    }
+    /// A raw plain-text message value (never an exportable target -> always skipped).
+    fn raw_text_message(message_id: i64, chat_id: i64) -> serde_json::Value {
+        serde_json::json!({
+            "@type": "message",
+            "id": message_id,
+            "chat_id": chat_id,
+            "is_outgoing": false,
+            "date": 1,
+            "can_be_saved": true,
+            "has_protected_content": false,
+            "content": {
+                "@type": "messageText",
+                "text": { "@type": "formattedText", "text": "" },
+            },
+        })
+    }
+    /// A `foundChatMessages` reply routed through the same `SharedMedia` event path as the 4a tests.
+    fn export_collect_page(
+        extra: &str,
+        messages: Vec<serde_json::Value>,
+        total: i32,
+        next_from: i64,
+    ) -> TgEvent {
+        TgEvent::SharedMedia(
+            serde_json::json!({
+                "@type": "foundChatMessages",
+                "@extra": extra,
+                "total_count": total,
+                "messages": messages,
+                "next_from_message_id": next_from,
+            })
+            .to_string(),
+        )
+    }
+    /// Every `searchChatMessages` request issued by the export collection lane (fzmt prefix).
+    fn export_collect_requests(fake: &FakeClient) -> Vec<serde_json::Value> {
+        fake.sent_bodies_of_type("searchChatMessages")
+            .into_iter()
+            .filter(|v| {
+                v.get("@extra")
+                    .and_then(|e| e.as_str())
+                    .is_some_and(crate::telegram::shared_media::is_export_collect_extra)
+            })
+            .collect()
+    }
+    /// The `@extra` of the in-flight export collection page (the last fzmt request), if any.
+    fn current_export_collect_extra(fake: &FakeClient) -> Option<String> {
+        export_collect_requests(fake)
+            .last()
+            .and_then(|v| v.get("@extra").and_then(|e| e.as_str()).map(str::to_string))
+    }
+    /// Answer the pending shared-media folder picker with Picked(dest) and poll once.
+    fn pick_shared_media_folder(session: &mut TelegramSession, dest: &std::path::Path) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        session.shared_media_export.pending.as_mut().unwrap().rx = rx;
+        tx.send(crate::telegram::save_dialog::DialogResult::Picked(
+            dest.to_path_buf(),
+        ))
+        .unwrap();
+        session.poll_shared_media_export(Instant::now());
+    }
+    /// The tab-scope export helper used by the "Export this tab to folder..." tests.
+    fn open_export_scope(session: &mut TelegramSession) {
+        session.shared_media.open(5, None);
+        assert!(session.shared_media_export.collect.is_none());
+    }
+    #[test]
+    fn export_tab_collects_two_pages_then_copies_to_folder() {
+        let session_dir = temp_session_dir();
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let cfg = config_in(&session_dir);
+        let fake = FakeClient::new();
+        let mut session = TelegramSession::new(Box::new(fake.clone()), &cfg);
+        setup_regular_private(&mut session, &fake);
+        open_export_scope(&mut session);
+        // Stage two real source files and register completed download rows, so the engine copies
+        // them straight away (no download) once collection resolves them.
+        let base = cfg.session_dir.join("files").join("documents");
+        std::fs::create_dir_all(&base).unwrap();
+        let source1 = base.join("voice_100.ogg");
+        let source2 = base.join("voice_101.ogg");
+        let data1 = b"export-tab-page-1".to_vec();
+        let data2 = b"export-tab-page-2".to_vec();
+        std::fs::write(&source1, &data1).unwrap();
+        std::fs::write(&source2, &data2).unwrap();
+        session.apply(TgEvent::RawUpdate(
+            completed_download_added(
+                100,
+                5,
+                100,
+                source1.to_str().unwrap(),
+                data1.len() as i64,
+                false,
+            )
+            .to_string(),
+        ));
+        session.apply(TgEvent::RawUpdate(
+            completed_download_added(
+                101,
+                5,
+                101,
+                source2.to_str().unwrap(),
+                data2.len() as i64,
+                false,
+            )
+            .to_string(),
+        ));
+        // Begin the tab export and pick a destination: collection must start with the first page.
+        session.begin_shared_media_export_tab();
+        assert!(session.shared_media_export.pending.is_some());
+        let dest = tempfile::tempdir().unwrap();
+        pick_shared_media_folder(&mut session, dest.path());
+        let first = export_collect_requests(&fake);
+        assert_eq!(first.len(), 1, "the first collection page must be sent");
+        let first_req = &first[0];
+        assert_eq!(first_req["chat_id"], 5);
+        assert_eq!(first_req["topic_id"], serde_json::Value::Null);
+        assert_eq!(first_req["from_message_id"], 0);
+        assert_eq!(
+            first_req["limit"],
+            crate::telegram::shared_media::PAGE_LIMIT
+        );
+        assert_eq!(
+            first_req["filter"]["@type"],
+            "searchMessagesFilterPhotoAndVideo"
+        );
+        // First page: one item, cursor 42 (more to follow).
+        let extra1 = first_req["@extra"].as_str().unwrap().to_string();
+        session.apply(export_collect_page(
+            &extra1,
+            vec![raw_voice_note(100, 5, 100, data1.len() as u64)],
+            2,
+            42,
+        ));
+        // The second page must resume from the cursor with the snapshotted filter/topic.
+        let second = export_collect_requests(&fake);
+        assert_eq!(second.len(), 2);
+        let second_req = &second[1];
+        assert_eq!(second_req["from_message_id"], 42);
+        assert_eq!(second_req["topic_id"], serde_json::Value::Null);
+        assert_eq!(
+            second_req["filter"]["@type"],
+            "searchMessagesFilterPhotoAndVideo"
+        );
+        assert_eq!(second_req["chat_id"], 5);
+        // Second page: cursor 0 ends collection.
+        let extra2 = second_req["@extra"].as_str().unwrap().to_string();
+        session.apply(export_collect_page(
+            &extra2,
+            vec![raw_voice_note(101, 5, 101, data2.len() as u64)],
+            2,
+            0,
+        ));
+        // Collection finished into the engine; both items must be copied into the picked folder.
+        assert!(session.shared_media_export.collect.is_none());
+        assert!(session.shared_media_export.engine.is_some());
+        drain_shared_media_export(&mut session);
+        let st = session
+            .shared_media_export
+            .engine
+            .as_ref()
+            .unwrap()
+            .status();
+        assert_eq!(st.saved, 2);
+        assert_eq!(st.skipped, 0);
+        assert_eq!(st.failed, 0);
+        assert_eq!(st.truncated, 0);
+        let copied = std::fs::read_dir(dest.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect::<Vec<_>>();
+        assert_eq!(copied.len(), 2, "both collected items must be exported");
+        let mut contents: Vec<Vec<u8>> = copied.iter().map(|p| std::fs::read(p).unwrap()).collect();
+        contents.sort();
+        let mut expected = vec![data1, data2];
+        expected.sort();
+        assert_eq!(contents, expected);
+    }
+    #[test]
+    fn export_tab_does_not_touch_panel_cache() {
+        use crate::telegram::shared_media::MediaTab;
+        let session_dir = temp_session_dir();
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let cfg = config_in(&session_dir);
+        let fake = FakeClient::new();
+        let mut session = TelegramSession::new(Box::new(fake.clone()), &cfg);
+        setup_regular_private(&mut session, &fake);
+        // Open the panel, which primes the active tab with a page request.
+        session.open_shared_media(5, None);
+        let panel_extra = fake
+            .last_extra_of_type("searchChatMessages")
+            .expect("a panel searchChatMessages request must be sent");
+        session.apply(export_collect_page(
+            &panel_extra,
+            vec![raw_text_message(1, 5), raw_text_message(2, 5)],
+            2,
+            0,
+        ));
+        assert_eq!(
+            session
+                .shared_media
+                .tab_messages(MediaTab::PhotoAndVideo)
+                .len(),
+            2,
+            "the panel tab must be seeded"
+        );
+        // Run the tab export (independent fzmt collection lane). Stage two real source files and
+        // register completed download rows so the engine copies them straight away (no download) and
+        // the drain can finish.
+        let base = cfg.session_dir.join("files").join("documents");
+        std::fs::create_dir_all(&base).unwrap();
+        let src200 = base.join("voice_200.ogg");
+        let src201 = base.join("voice_201.ogg");
+        let data200 = b"panel-cache-200".to_vec();
+        let data201 = b"panel-cache-201".to_vec();
+        std::fs::write(&src200, &data200).unwrap();
+        std::fs::write(&src201, &data201).unwrap();
+        session.apply(TgEvent::RawUpdate(
+            completed_download_added(
+                200,
+                5,
+                200,
+                src200.to_str().unwrap(),
+                data200.len() as i64,
+                false,
+            )
+            .to_string(),
+        ));
+        session.apply(TgEvent::RawUpdate(
+            completed_download_added(
+                201,
+                5,
+                201,
+                src201.to_str().unwrap(),
+                data201.len() as i64,
+                false,
+            )
+            .to_string(),
+        ));
+        session.begin_shared_media_export_tab();
+        let dest = tempfile::tempdir().unwrap();
+        pick_shared_media_folder(&mut session, dest.path());
+        let extra = current_export_collect_extra(&fake).expect("a collection page requested");
+        session.apply(export_collect_page(
+            &extra,
+            vec![
+                raw_voice_note(200, 5, 200, data200.len() as u64),
+                raw_voice_note(201, 5, 201, data201.len() as u64),
+            ],
+            2,
+            0,
+        ));
+        // Collection finished; the panel's own cache is untouched.
+        assert!(session.shared_media_export.collect.is_none());
+        assert!(session.shared_media_export.engine.is_some());
+        drain_shared_media_export(&mut session);
+        assert_eq!(
+            session
+                .shared_media
+                .tab_messages(MediaTab::PhotoAndVideo)
+                .len(),
+            2,
+            "the export lane must never disturb the panel's tab cache"
+        );
+    }
+    #[test]
+    fn export_tab_stops_at_cap_and_reports_truncation() {
+        // A single page carrying MAX_EXPORT_ITEMS messages with a larger server total exercises the
+        // cap without generating dozens of pages; the injectable `collect_cap` is also settable but
+        // the default (2000) is used here.
+        let session_dir = temp_session_dir();
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let cfg = config_in(&session_dir);
+        let fake = FakeClient::new();
+        let mut session = TelegramSession::new(Box::new(fake.clone()), &cfg);
+        setup_regular_private(&mut session, &fake);
+        open_export_scope(&mut session);
+        session.begin_shared_media_export_tab();
+        let dest = tempfile::tempdir().unwrap();
+        pick_shared_media_folder(&mut session, dest.path());
+        let extra = current_export_collect_extra(&fake).expect("a collection page requested");
+        assert_eq!(export_collect_requests(&fake).len(), 1);
+        let messages: Vec<serde_json::Value> = (0..crate::telegram::media_export::MAX_EXPORT_ITEMS)
+            .map(|i| raw_text_message(i as i64 + 1, 5))
+            .collect();
+        session.apply(export_collect_page(&extra, messages, 2500, 2500));
+        // Paging stopped at the cap: no follow-up request was issued.
+        assert_eq!(
+            export_collect_requests(&fake).len(),
+            1,
+            "no collection page past the cap may be issued"
+        );
+        assert!(session.shared_media_export.collect.is_none());
+        let st = session
+            .shared_media_export
+            .engine
+            .as_ref()
+            .unwrap()
+            .status();
+        assert_eq!(st.total, crate::telegram::media_export::MAX_EXPORT_ITEMS);
+        assert_eq!(st.truncated, 500);
+    }
+    #[test]
+    fn export_tab_cancel_during_collecting_stops_paging() {
+        let session_dir = temp_session_dir();
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let cfg = config_in(&session_dir);
+        let fake = FakeClient::new();
+        let mut session = TelegramSession::new(Box::new(fake.clone()), &cfg);
+        setup_regular_private(&mut session, &fake);
+        open_export_scope(&mut session);
+        session.begin_shared_media_export_tab();
+        let dest = tempfile::tempdir().unwrap();
+        pick_shared_media_folder(&mut session, dest.path());
+        let first_extra = current_export_collect_extra(&fake).expect("first page requested");
+        // The first page asks for more (cursor 10) -> a second page is issued.
+        session.apply(export_collect_page(
+            &first_extra,
+            vec![raw_text_message(1, 5)],
+            2,
+            10,
+        ));
+        assert_eq!(
+            export_collect_requests(&fake).len(),
+            2,
+            "a second page is requested"
+        );
+        // Cancel during collection: no further pages and a zero-work cancelled run.
+        session.cancel_shared_media_export();
+        assert!(session.shared_media_export.collect.is_none());
+        let st = session
+            .shared_media_export
+            .engine
+            .as_ref()
+            .unwrap()
+            .status();
+        assert!(st.cancelled);
+        assert_eq!(st.done, 0);
+        assert!(st.finished);
+        // A late reply for the in-flight page is ignored: no third page.
+        let late_extra = current_export_collect_extra(&fake).expect("second page requested");
+        session.apply(export_collect_page(
+            &late_extra,
+            vec![raw_text_message(2, 5)],
+            2,
+            0,
+        ));
+        assert_eq!(
+            export_collect_requests(&fake).len(),
+            2,
+            "a late page reply after cancel must issue no further page"
+        );
+        assert!(session.shared_media_export.collect.is_none());
+    }
+    #[test]
+    fn export_tab_stale_request_id_dispatches_nothing() {
+        let session_dir = temp_session_dir();
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let cfg = config_in(&session_dir);
+        let fake = FakeClient::new();
+        let mut session = TelegramSession::new(Box::new(fake.clone()), &cfg);
+        setup_regular_private(&mut session, &fake);
+        open_export_scope(&mut session);
+        session.begin_shared_media_export_tab();
+        assert!(session.shared_media_export.pending.is_some());
+        // A newer picker superseded this one: its result must dispatch nothing.
+        session.shared_media_export.seq += 1;
+        let dest = tempfile::tempdir().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        session.shared_media_export.pending.as_mut().unwrap().rx = rx;
+        tx.send(crate::telegram::save_dialog::DialogResult::Picked(
+            dest.path().to_path_buf(),
+        ))
+        .unwrap();
+        session.poll_shared_media_export(Instant::now());
+        assert!(session.shared_media_export.collect.is_none());
+        assert_eq!(
+            export_collect_requests(&fake).len(),
+            0,
+            "a stale picker result must not start a collection"
+        );
+        assert!(session.shared_media_export.pending.is_none());
+    }
+    #[test]
+    fn export_tab_reset_during_collecting_drops_late_reply() {
+        let session_dir = temp_session_dir();
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let cfg = config_in(&session_dir);
+        let fake = FakeClient::new();
+        let mut session = TelegramSession::new(Box::new(fake.clone()), &cfg);
+        setup_regular_private(&mut session, &fake);
+        open_export_scope(&mut session);
+        session.begin_shared_media_export_tab();
+        let dest = tempfile::tempdir().unwrap();
+        pick_shared_media_folder(&mut session, dest.path());
+        let extra = current_export_collect_extra(&fake).expect("a collection page requested");
+        assert!(session.shared_media_export.collect.is_some());
+        // Auth/epoch reset drops the collection and ignores the late page reply.
+        session.reset_shared_media_export();
+        assert!(session.shared_media_export.collect.is_none());
+        session.apply(export_collect_page(
+            &extra,
+            vec![raw_text_message(1, 5)],
+            1,
+            0,
+        ));
+        assert!(session.shared_media_export.collect.is_none());
+        assert!(session.shared_media_export.engine.is_none());
+        assert_eq!(
+            export_collect_requests(&fake).len(),
+            1,
+            "no follow-up page may be issued after a reset"
+        );
+    }
+    #[test]
+    fn export_tab_page_error_with_nothing_collected_fails() {
+        let session_dir = temp_session_dir();
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let cfg = config_in(&session_dir);
+        let fake = FakeClient::new();
+        let mut session = TelegramSession::new(Box::new(fake.clone()), &cfg);
+        setup_regular_private(&mut session, &fake);
+        open_export_scope(&mut session);
+        session.begin_shared_media_export_tab();
+        let dest = tempfile::tempdir().unwrap();
+        pick_shared_media_folder(&mut session, dest.path());
+        let extra = current_export_collect_extra(&fake).expect("a collection page requested");
+        // A correlated error reply with nothing collected -> query-free failure note.
+        session.apply(TgEvent::SharedMedia(
+            serde_json::json!({
+                "@type": "error",
+                "@extra": extra,
+                "code": 500,
+                "message": "boom",
+            })
+            .to_string(),
+        ));
+        assert!(session.shared_media_export.collect.is_none());
+        assert!(session.shared_media_export.engine.is_none());
+        assert_eq!(
+            session.shared_media_export.status_note,
+            Some(EXPORT_COLLECT_FAILED)
+        );
+        assert!(
+            !session.shared_media_export_active(),
+            "a failed collection is not active"
+        );
+    }
+    #[test]
+    fn export_tab_unavailable_on_links() {
+        use crate::telegram::shared_media::MediaTab;
+        assert!(!TelegramSession::shared_media_select_available(
+            MediaTab::Link
+        ));
+        assert!(TelegramSession::shared_media_select_available(
+            MediaTab::PhotoAndVideo
+        ));
+        assert!(TelegramSession::shared_media_select_available(
+            MediaTab::Video
+        ));
+        assert!(TelegramSession::shared_media_select_available(
+            MediaTab::File
+        ));
+        assert!(TelegramSession::shared_media_select_available(
+            MediaTab::Music
+        ));
+        assert!(TelegramSession::shared_media_select_available(
+            MediaTab::Voice
+        ));
+        assert!(TelegramSession::shared_media_select_available(
+            MediaTab::Gif
+        ));
     }
     #[test]
     fn shared_media_selection_cleared_on_tab_change() {
