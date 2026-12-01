@@ -125,6 +125,9 @@ pub mod link_media;
 pub mod local_chats;
 mod lru_map;
 pub mod media;
+/// Persisted user-controlled media preferences (per-format autoplay switches,
+/// autoplay size cap, media/sticker size) and the pure autoplay gate.
+pub mod media_prefs;
 /// Two-way Telegram Mini App bridge: a pure state machine that validates every
 /// page->native event (payload types, lengths, `#RRGGBB` colors, popup button caps,
 /// https-only open_link / t.me-only open_tg_link), keeps main/back/settings button and

@@ -47,6 +47,7 @@ use crate::telegram::link_cleanup;
 use crate::telegram::local_chats::LocalChats;
 use crate::telegram::lru_map::LruMap;
 use crate::telegram::media::MediaKind;
+use crate::telegram::media_prefs::{AutoplayKind, MediaPrefs};
 use crate::telegram::mini_app_bridge::{self, HostCommand, MiniAppBridge, RenderSnapshot};
 use crate::telegram::mini_app_runtime::{self, MiniAppRuntime, RuntimeEvent, RuntimeState};
 use crate::telegram::mini_apps::{self, MiniApps};
@@ -706,8 +707,15 @@ impl Autoplay {
             .count()
     }
     /// Ensure a row is progressing toward playback. Returns the `downloadFile` JSON
-    /// only when this call actually issues a download; else `None`.
-    fn ensure(&mut self, chat: i64, message: i64, source: InlineSource) -> Option<String> {
+    /// only when this call actually issues a download; else `None`. `download_limit`
+    /// is the caller-supplied byte cap (already bounded by the fixed gate).
+    fn ensure(
+        &mut self,
+        chat: i64,
+        message: i64,
+        source: InlineSource,
+        download_limit: i64,
+    ) -> Option<String> {
         let key = (chat, message);
         self.entries.entry(key).or_insert(AutoplayEntry {
             source,
@@ -761,7 +769,7 @@ impl Autoplay {
             entry.state = AutoplayState::Downloading;
             entry.download_started = Some(Instant::now());
         }
-        Some(source.download(&extra))
+        Some(source.download(&extra, download_limit))
     }
     fn open_player(
         cfg: &playback::PlaybackConfig,
@@ -991,6 +999,21 @@ impl Autoplay {
         self.extras.retain(|_, v| *v != key);
         self.loop_overrides.remove(&key);
     }
+    /// Stop every entry the given prefs no longer allow, so a disabled autoplay
+    /// switch never leaves a live player running. Returns the number of entries
+    /// retired (test-only bookkeeping; the value is ignored in release builds).
+    fn retire_disabled(&mut self, media: &MediaPrefs) -> usize {
+        let disabled: Vec<(i64, i64)> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| !media.allows(e.source.kind, e.source.size))
+            .map(|(k, _)| *k)
+            .collect();
+        for key in &disabled {
+            self.stop(key.0, key.1);
+        }
+        disabled.len()
+    }
     fn clear(&mut self) {
         self.entries.clear();
         self.extras.clear();
@@ -1120,6 +1143,12 @@ impl EmojiMedia {
         self.entries.clear();
         self.extras.clear();
     }
+    /// Stop every tracked player/download (used when the user disables animated
+    /// custom emoji, so a running WebM emoji player stops consuming a decoder slot).
+    fn stop_all(&mut self) {
+        self.entries.clear();
+        self.extras.clear();
+    }
     fn cfg(&self) -> playback::PlaybackConfig {
         playback::PlaybackConfig {
             files_root: self.files_root.clone(),
@@ -1140,7 +1169,15 @@ impl EmojiMedia {
     }
     /// Ensure a visible glyph is progressing toward playback. Returns the `downloadFile`
     /// JSON only when this call actually issues a download (never for a piggybacked glyph).
-    fn ensure(&mut self, key: &str, file_id: i32, width: u32, height: u32) -> Option<String> {
+    /// `download_limit` is the caller-supplied byte cap (already bounded by the fixed gate).
+    fn ensure(
+        &mut self,
+        key: &str,
+        file_id: i32,
+        width: u32,
+        height: u32,
+        download_limit: i64,
+    ) -> Option<String> {
         if self.entries.get(key).is_none() {
             self.entries.insert(
                 key.to_string(),
@@ -1219,8 +1256,10 @@ impl EmojiMedia {
                 width,
                 height,
                 looping: true,
+                kind: AutoplayKind::AnimatedEmoji,
+                size: None,
             };
-            Some(source.download(&extra))
+            Some(source.download(&extra, download_limit))
         } else {
             None
         }
@@ -1273,6 +1312,8 @@ impl EmojiMedia {
                 width: entry.width,
                 height: entry.height,
                 looping: true,
+                kind: AutoplayKind::AnimatedEmoji,
+                size: None,
             };
             match source.transfer(file) {
                 playback_source::TransferState::Waiting => false,
@@ -2004,6 +2045,10 @@ pub struct TelegramSession {
     /// cleanup, aliases, filters, keyword alerts). `Arc` shared with the host;
     /// replaced via `set_privacy` (cheap ptr-eq skip).
     privacy: std::sync::Arc<PrivacyPrefs>,
+    /// The media preferences (per-format autoplay switches, autoplay size cap,
+    /// media/sticker size). `Arc` shared with the host; replaced via
+    /// `set_media_prefs` (cheap ptr-eq skip).
+    media: std::sync::Arc<MediaPrefs>,
     /// Local alias edits staged by the contact-profile window during rendering
     /// (`(user_id, Some(alias))` to set, `(user_id, None)` to clear). The host drains
     /// this after each frame and applies it to the shared [`PrivacyPrefs`] so the alias
@@ -2062,6 +2107,10 @@ pub struct TelegramSession {
     /// that `set_privacy` does not rebuild when the keyword_alerts Vec is unchanged).
     #[cfg(test)]
     alert_rebuilds: usize,
+    /// How many times `set_media_prefs` retired disabled players (test-only, to prove
+    /// a pointer-identical Arc is a cheap no-op).
+    #[cfg(test)]
+    media_retirements: usize,
     /// The rect of the filter-concealed placeholder row actually drawn this frame, recorded
     /// in test builds so a test can simulate a click on it.
     #[cfg(test)]
@@ -2696,6 +2745,7 @@ impl TelegramSession {
             appearance: std::sync::Arc::new(AppearancePrefs::default()),
             slot: String::new(),
             privacy: std::sync::Arc::new(PrivacyPrefs::default()),
+            media: std::sync::Arc::new(MediaPrefs::default()),
             pending_alias_edits: Vec::new(),
             compiled_filters: CompiledFilters::from_prefs(&PrivacyPrefs::default()),
             last_filters: Vec::new(),
@@ -2715,6 +2765,8 @@ impl TelegramSession {
             filter_rebuilds: 0,
             #[cfg(test)]
             alert_rebuilds: 0,
+            #[cfg(test)]
+            media_retirements: 0,
             #[cfg(test)]
             filter_reveal_rect: None,
             pending_folder_load: None,
@@ -2984,6 +3036,52 @@ impl TelegramSession {
     #[must_use]
     pub fn privacy(&self) -> &PrivacyPrefs {
         &self.privacy
+    }
+    /// Replace the shared media preferences (cheap: pointer-equality skip so it is
+    /// safe to call every frame). The session reads these while scheduling
+    /// downloads and rendering to decide whether a row may autoplay and how large
+    /// it may render. On a real change, any already-running autoplay that the new
+    /// prefs now disable is retired so it stops consuming a decoder slot.
+    pub fn set_media_prefs(&mut self, prefs: Arc<MediaPrefs>) {
+        if Arc::ptr_eq(&self.media, &prefs) {
+            return;
+        }
+        // Retire players that the new prefs disable: an inline autoplay entry whose
+        // kind+size is no longer allowed is stopped (so it never keeps a live FFmpeg
+        // child), and the bounded WebM emoji players are stopped when animated emoji
+        // are disabled.
+        let retirements = self.autoplay.retire_disabled(&prefs)
+            + usize::from(self.autoplay_emoji_disabled(&prefs));
+        self.media = prefs;
+        // `retirements` is only read in test builds (to prove a ptr-identical Arc is
+        // a no-op); keep the value live so release builds never warn about it.
+        #[cfg(not(test))]
+        let _ = retirements;
+        #[cfg(test)]
+        {
+            self.media_retirements += retirements;
+        }
+    }
+    /// The current media preferences, for the session's render code.
+    #[must_use]
+    pub fn media_prefs(&self) -> &MediaPrefs {
+        &self.media
+    }
+    /// The byte cap for an autoplay `downloadFile`, bounded by the fixed 30 MiB
+    /// gate: `min(user cap, AUTOPLAY_MAX_BYTES)`.
+    fn autoplay_download_limit(&self) -> i64 {
+        self.media_prefs()
+            .autoplay_max_bytes()
+            .min(playback_source::AUTOPLAY_MAX_BYTES as u64) as i64
+    }
+    /// Whether the new prefs disable animated custom-emoji playback; if so, drop
+    /// any in-flight WebM emoji player so it stops consuming a decoder slot.
+    fn autoplay_emoji_disabled(&mut self, prefs: &MediaPrefs) -> bool {
+        if prefs.autoplay_animated_emoji {
+            return false;
+        }
+        self.emoji_media.stop_all();
+        true
     }
     /// Drain any local alias edits staged by the contact-profile window during rendering.
     /// The host consumes these after each frame and applies them to the shared
@@ -18295,7 +18393,8 @@ impl TelegramSession {
         let iw = iw.max(1.0);
         let ih = ih.max(1.0);
         let max_w = self.appearance.bubble_max_width(avail_w).max(120.0);
-        let scale = (max_w / iw).min(300.0 / ih).min(1.0);
+        let max_h = self.media.media_max_height as f32;
+        let scale = (max_w / iw).min(max_h / ih).min(1.0);
         egui::vec2((iw * scale).max(120.0), (ih * scale).max(120.0))
     }
     /// Paint a click-to-reveal SFW spoiler tile for `key` and register the reveal.
@@ -18354,14 +18453,20 @@ impl TelegramSession {
             return;
         }
         let source = m.media.as_ref().and_then(|media| media.autoplay_source());
+        // A source the user disabled (or that exceeds the size cap) is never
+        // auto-downloaded; its static cover is ensured directly instead.
+        let source_allowed = source.is_some_and(|src| self.media.allows(src.kind, src.size));
         let raster = m.media.as_ref().and_then(|media| media.auto_raster());
         let same_file = match (source, raster) {
-            (Some(s), Some(r)) => s.file_id == r.file_id,
+            (Some(s), Some(r)) if source_allowed => s.file_id == r.file_id,
             _ => false,
         };
         // Autoplay first: it owns the whole-file download for a shared file id.
         if let Some(source) = source
-            && let Some(json) = self.autoplay.ensure(m.chat_id, m.id, source)
+            && source_allowed
+            && let Some(json) =
+                self.autoplay
+                    .ensure(m.chat_id, m.id, source, self.autoplay_download_limit())
         {
             self.client.send(json);
         }
@@ -18934,33 +19039,46 @@ impl TelegramSession {
             let key = emoji_media_key(span.custom_emoji_id, meta.sticker_file_id);
             match meta.format {
                 crate::telegram::custom_emoji::StickerFormat::Tgs => {
-                    // The bool result only reports whether the slot is still busy, which we
-                    // do not need at the call site (frame management handles the rest).
-                    let _ = self.tgs_stickers.activate(
-                        &key,
-                        meta.sticker_file_id,
-                        crate::telegram::custom_emoji::TGS_MAX_SIDE,
-                    );
-                    self.populate_tgs_emoji_texture(ui, &key, &meta);
+                    // Animated emoji may be disabled: when so, the glyph stays as the
+                    // literal emoji character (no TGS slot is activated and no decode is
+                    // requested).
+                    if self.media.autoplay_animated_emoji {
+                        // The bool result only reports whether the slot is still busy, which
+                        // we do not need at the call site (frame management handles the rest).
+                        let _ = self.tgs_stickers.activate(
+                            &key,
+                            meta.sticker_file_id,
+                            crate::telegram::custom_emoji::TGS_MAX_SIDE,
+                        );
+                        self.populate_tgs_emoji_texture(ui, &key, &meta);
+                    }
                 }
                 crate::telegram::custom_emoji::StickerFormat::Webm => {
                     // An animated WebM emoji glyph is played by the bounded inline player.
                     // Record the key as visible this frame (so off-screen emoji pause),
                     // request the sticker's own media download if needed, then try to paint
-                    // the latest decoded frame.
-                    self.emoji_seen.insert(key.clone());
-                    if let Some(download) =
-                        self.emoji_media
-                            .ensure(&key, meta.sticker_file_id, meta.width, meta.height)
-                    {
-                        self.client.send(download);
+                    // the latest decoded frame. When animated emoji are disabled the glyph
+                    // instead shows its static thumbnail (no playback download is issued).
+                    if self.media.autoplay_animated_emoji {
+                        self.emoji_seen.insert(key.clone());
+                        if let Some(download) = self.emoji_media.ensure(
+                            &key,
+                            meta.sticker_file_id,
+                            meta.width,
+                            meta.height,
+                            self.autoplay_download_limit(),
+                        ) {
+                            self.client.send(download);
+                        }
                     }
                     // Static thumbnail as a fallback: the glyph stays visible if the player
                     // fails, times out, or FFmpeg is missing. Once an animated frame is
                     // available it overrides the texture in place.
                     self.ensure_emoji_media_raster(&key, &meta);
                     self.populate_static_emoji_texture(ui, &key);
-                    self.populate_webm_emoji_frame(ui, &key);
+                    if self.media.autoplay_animated_emoji {
+                        self.populate_webm_emoji_frame(ui, &key);
+                    }
                 }
                 _ => {
                     self.ensure_emoji_media_raster(&key, &meta);
@@ -19545,6 +19663,18 @@ impl TelegramSession {
         self.media_control_clicked = clicked;
         clicked
     }
+    /// Whether an inline autoplay source on `media` for message `m` will actually play.
+    ///
+    /// True only when the media prefs allow the source's kind/size AND the row is
+    /// currently progressing (downloading/starting/playing/offscreen). An allowed
+    /// source that is not progressing (unscheduled, failed, or finished once-only) is
+    /// not being played, so it is genuinely a non-playing still.
+    fn autoplay_will_play(&self, m: &Message, media: &TimelineMedia) -> bool {
+        media
+            .autoplay_source()
+            .is_some_and(|src| self.media.allows(src.kind, src.size))
+            && self.autoplay.is_progressing((m.chat_id, m.id))
+    }
     fn render_media_preview(
         &mut self,
         ui: &mut egui::Ui,
@@ -19583,10 +19713,12 @@ impl TelegramSession {
             return Some(rect);
         }
         // Truthful label: only call playback "not playable" when it is genuinely not
-        // going to play. While autoplay is still downloading/starting the row IS
-        // playable (just not yet), so it must not be labelled as an unplayable still.
-        let key = (m.chat_id, m.id);
-        let will_play = media.autoplay_source().is_some() && self.autoplay.is_progressing(key);
+        // going to play. A row will play only when the media prefs allow its source AND
+        // it is currently progressing (downloading/starting/playing/offscreen). A source
+        // the user disabled, or one that exceeds the size cap, will not play; an allowed
+        // source that is not progressing (unscheduled, failed, or finished once-only) is
+        // not being played either, so any of those may be labelled as an unplayable still.
+        let will_play = self.autoplay_will_play(m, media);
         if let Some(rref) = media.auto_raster() {
             return self.render_raster_widget(
                 ui,
@@ -19617,6 +19749,11 @@ impl TelegramSession {
         if !self.timeline_row_visible(m) {
             return None;
         }
+        // Animated TGS stickers may be disabled: when so, return `None` so the
+        // caller falls back to the static cover (and the slot is not activated).
+        if !self.media.allows(AutoplayKind::AnimatedSticker, None) {
+            return None;
+        }
         let fid = file_id.filter(|id| *id > 0)?;
         let key = format!("timeline:{}:{}", m.chat_id, m.id);
         let _ = self.tgs_stickers.activate(&key, fid, TGS_DRAWER_MAX_SIDE);
@@ -19628,7 +19765,7 @@ impl TelegramSession {
         let frame_idx = self.tgs_tiles.get(&key).map_or(0, |t| t.frame);
         let tex = self.ensure_tgs_texture(ui, &key, frame_idx)?;
         let intrinsic = tex.size_vec2();
-        let max_side = 120.0f32;
+        let max_side = self.media.sticker_size as f32;
         let scale = (max_side / intrinsic.x)
             .min(max_side / intrinsic.y)
             .min(1.0);
@@ -19658,7 +19795,12 @@ impl TelegramSession {
         m: &Message,
         media: &TimelineMedia,
     ) -> Option<egui::Rect> {
-        media.autoplay_source()?;
+        let source = media.autoplay_source()?;
+        // A source the user disabled (or that exceeds the size cap) is never drawn
+        // here; the caller falls back to the static cover.
+        if !self.media.allows(source.kind, source.size) {
+            return None;
+        }
         let key = (m.chat_id, m.id);
         let playing = self.autoplay.is_playing(key);
         if playing {
@@ -19687,7 +19829,8 @@ impl TelegramSession {
         // cap). A sane floor is preserved by `bubble_max_width` (min 32px); the ratio
         // and pixel-height bounds below still prevent an oversized row.
         let max_width = self.appearance.bubble_max_width(ui.available_width());
-        let scale = (max_width / w as f32).min(300.0 / h as f32).min(1.0);
+        let max_height = self.media.media_max_height as f32;
+        let scale = (max_width / w as f32).min(max_height / h as f32).min(1.0);
         let dw = w as f32 * scale;
         let dh = h as f32 * scale;
         let resp = ui.image((tex.id(), egui::vec2(dw, dh)));
@@ -19747,7 +19890,7 @@ impl TelegramSession {
                 texture: Some(tex),
                 ..
             } => {
-                let max = 96.0f32;
+                let max = self.media.static_sticker_size() as f32;
                 let scale = (max / *width as f32).min(max / *height as f32).min(1.0);
                 let w = *width as f32 * scale;
                 let h = *height as f32 * scale;
@@ -19821,13 +19964,15 @@ impl TelegramSession {
                 ..
             } => {
                 // Larger, responsive inline raster: fill the bubble width up to the
-                // message-bubble max width, but never upscale past the source
-                // resolution (no blown-up thumbs). A sane floor keeps the row usable.
-                let max = self
+                // message-bubble max width, never upscale past the source resolution
+                // (no blown-up thumbs), and never exceed the configured media height
+                // cap. A sane floor keeps the row usable.
+                let max_w = self
                     .appearance
                     .bubble_max_width(ui.available_width())
                     .max(120.0);
-                let scale = (max / width as f32).min(max / height as f32).min(1.0);
+                let max_h = self.media.media_max_height as f32;
+                let scale = (max_w / width as f32).min(max_h / height as f32).min(1.0);
                 let w = width as f32 * scale;
                 let h = height as f32 * scale;
                 let rect = ui.add(egui::Image::new((tex.id(), egui::vec2(w, h)))).rect;
@@ -20868,7 +21013,20 @@ impl TelegramSession {
             self.visible_drawer_files.insert(file_id);
         }
         let active = tile.active && ui.input(|i| i.focused);
-        let action = self.drawer_preview.on_tile(tile.entry, active);
+        // Animated drawer tiles may be disabled by the user. A disabled animated tile
+        // is treated as not active, so hover playback stops and the static thumbnail
+        // stands in; a static (WebP) tile is always allowed.
+        let animates = match tile.entry.format {
+            Some(crate::telegram::favorites::StickerFormat::Tgs) => {
+                self.media.allows(AutoplayKind::AnimatedSticker, None)
+            }
+            Some(crate::telegram::favorites::StickerFormat::Webm) => {
+                self.media.allows(AutoplayKind::VideoSticker, None)
+            }
+            _ => true,
+        };
+        let tile_active = active && animates;
+        let action = self.drawer_preview.on_tile(tile.entry, tile_active);
         let thumbnail_failed = tile.entry.display_file_id.is_some_and(|id| {
             matches!(
                 self.favorite_thumb_status.get(&id),
@@ -20926,7 +21084,7 @@ impl TelegramSession {
         // through the shared TGS controller; on failure/cancel they fall back to the static
         // thumbnail (never retried in a hot loop).
         if tile.entry.format == Some(crate::telegram::favorites::StickerFormat::Tgs) {
-            return self.paint_drawer_tgs(ui, tile, active, poster);
+            return self.paint_drawer_tgs(ui, tile, tile_active, poster);
         }
         if !active {
             return self.paint_drawer_static_thumb(ui, tile)
@@ -29837,14 +29995,28 @@ mod tests {
             width: 32,
             height: 32,
             looping: false,
+            kind: AutoplayKind::Video,
+            size: None,
         };
         let other = InlineSource {
             file_id: 11,
             ..source
         };
-        assert!(autoplay.ensure(5, 1, source).is_some());
-        assert!(autoplay.ensure(5, 2, other).is_some());
-        assert!(autoplay.ensure(5, 3, source).is_none());
+        assert!(
+            autoplay
+                .ensure(5, 1, source, playback_source::AUTOPLAY_MAX_BYTES)
+                .is_some()
+        );
+        assert!(
+            autoplay
+                .ensure(5, 2, other, playback_source::AUTOPLAY_MAX_BYTES)
+                .is_some()
+        );
+        assert!(
+            autoplay
+                .ensure(5, 3, source, playback_source::AUTOPLAY_MAX_BYTES)
+                .is_none()
+        );
         autoplay.on_file_update(&preview::TdFile {
             id: 10,
             size: 128,
@@ -29857,7 +30029,11 @@ mod tests {
             autoplay.entries[&(5, 1)].state,
             AutoplayState::Ready
         ));
-        assert!(autoplay.ensure(5, 1, source).is_none());
+        assert!(
+            autoplay
+                .ensure(5, 1, source, playback_source::AUTOPLAY_MAX_BYTES)
+                .is_none()
+        );
         assert!(autoplay.is_playing((5, 1)));
         autoplay.stop_offscreen(&HashSet::from([(5, 2)]));
         // The previously-playing row (5,1) is parked as Offscreen (its completed path
@@ -29870,7 +30046,11 @@ mod tests {
             AutoplayState::Offscreen
         ));
         // The parked entry can resume: a slot is free (only (5,2) is downloading).
-        assert!(autoplay.ensure(5, 1, source).is_none());
+        assert!(
+            autoplay
+                .ensure(5, 1, source, playback_source::AUTOPLAY_MAX_BYTES)
+                .is_none()
+        );
         assert!(autoplay.is_playing((5, 1)));
     }
     #[test]
@@ -29881,14 +30061,15 @@ mod tests {
         for i in 0..4 {
             let key = format!("ce:{i}:1");
             assert!(
-                em.ensure(&key, i, 32, 32).is_some(),
+                em.ensure(&key, i, 32, 32, playback_source::AUTOPLAY_MAX_BYTES)
+                    .is_some(),
                 "glyph {i} should start (slots free)"
             );
         }
         // A fifth is gated by the concurrent cap while all four are still downloading.
         let gated = "ce:4:1".to_string();
         assert_eq!(
-            em.ensure(&gated, 4, 32, 32),
+            em.ensure(&gated, 4, 32, 32, playback_source::AUTOPLAY_MAX_BYTES),
             None,
             "5th must be gated by the cap"
         );
@@ -29901,7 +30082,8 @@ mod tests {
                 .is_some_and(|e| matches!(e.state, EmojiMediaState::Stopped))
         );
         assert!(
-            em.ensure(&gated, 4, 32, 32).is_some(),
+            em.ensure(&gated, 4, 32, 32, playback_source::AUTOPLAY_MAX_BYTES)
+                .is_some(),
             "a freed slot lets the gated glyph start"
         );
     }
@@ -29909,7 +30091,10 @@ mod tests {
     fn emoji_media_failure_defers_to_thumbnail_and_never_redownloads() {
         let mut em = EmojiMedia::new(PathBuf::from("/fixture"));
         let key = "ce:9:1".to_string();
-        assert!(em.ensure(&key, 9, 32, 32).is_some());
+        assert!(
+            em.ensure(&key, 9, 32, 32, playback_source::AUTOPLAY_MAX_BYTES)
+                .is_some()
+        );
         // An unusable transfer (oversized) is dropped to Failed: the host keeps the static
         // thumbnail fallback rather than spinning a player.
         em.on_file_update(&preview::TdFile {
@@ -29922,15 +30107,24 @@ mod tests {
         });
         assert!(em.is_failed(&key));
         // A failed glyph never re-requests a download in a hot loop.
-        assert_eq!(em.ensure(&key, 9, 32, 32), None);
+        assert_eq!(
+            em.ensure(&key, 9, 32, 32, playback_source::AUTOPLAY_MAX_BYTES),
+            None
+        );
         // The player is not live / not downloading, so nothing needs a repaint.
         assert!(!em.has_active_playback());
     }
     #[test]
     fn emoji_media_epoch_and_clear_reset_state() {
         let mut em = EmojiMedia::new(PathBuf::from("/fixture"));
-        assert!(em.ensure("k1", 1, 32, 32).is_some());
-        assert!(em.ensure("k2", 2, 32, 32).is_some());
+        assert!(
+            em.ensure("k1", 1, 32, 32, playback_source::AUTOPLAY_MAX_BYTES)
+                .is_some()
+        );
+        assert!(
+            em.ensure("k2", 2, 32, 32, playback_source::AUTOPLAY_MAX_BYTES)
+                .is_some()
+        );
         assert_eq!(em.entries.len(), 2);
         assert_eq!(em.extras.len(), 2);
         // An account/epoch change drops every binding and tracked progress.
@@ -29938,7 +30132,10 @@ mod tests {
         assert!(em.entries.is_empty(), "epoch change must clear trackers");
         assert!(em.extras.is_empty(), "epoch change must clear extras");
         // After re-seeding, a hard clear also empties all state.
-        assert!(em.ensure("k3", 3, 32, 32).is_some());
+        assert!(
+            em.ensure("k3", 3, 32, 32, playback_source::AUTOPLAY_MAX_BYTES)
+                .is_some()
+        );
         assert_eq!(em.entries.len(), 1);
         em.clear();
         assert!(em.entries.is_empty(), "clear() must empty trackers");
@@ -29948,7 +30145,10 @@ mod tests {
     fn emoji_media_stop_unseen_pauses_a_player_not_rendered() {
         let mut em = EmojiMedia::new(PathBuf::from("/fixture"));
         let key = "ce:1".to_string();
-        assert!(em.ensure(&key, 1, 32, 32).is_some());
+        assert!(
+            em.ensure(&key, 1, 32, 32, playback_source::AUTOPLAY_MAX_BYTES)
+                .is_some()
+        );
         // Complete the transfer (full local cache file) then re-ensure to open a live
         // player. `Player::open` never fails (decode is on a worker), so a retained path is
         // enough; FFmpeg/alpha availability is independent of this state machine.
@@ -29958,7 +30158,10 @@ mod tests {
                 .get(&key)
                 .is_some_and(|e| matches!(e.state, EmojiMediaState::Stopped))
         );
-        assert!(em.ensure(&key, 1, 32, 32).is_none());
+        assert!(
+            em.ensure(&key, 1, 32, 32, playback_source::AUTOPLAY_MAX_BYTES)
+                .is_none()
+        );
         assert!(em.is_ready(&key), "the player should be live after ensure");
         assert!(
             em.playing_keys().contains(&key),
@@ -29986,7 +30189,13 @@ mod tests {
         // long chat can never grow the coordinator without limit.
         let overflow = EMOJI_MEDIA_ENTRY_CAP + 50;
         for i in 0..overflow {
-            let _ = em.ensure(&format!("ce:{i}:1"), i as i32, 32, 32);
+            let _ = em.ensure(
+                &format!("ce:{i}:1"),
+                i as i32,
+                32,
+                32,
+                playback_source::AUTOPLAY_MAX_BYTES,
+            );
         }
         assert!(
             em.entries.len() <= EMOJI_MEDIA_ENTRY_CAP,
@@ -29998,11 +30207,14 @@ mod tests {
     fn emoji_media_dedupes_downloads_by_file_id() {
         let mut em = EmojiMedia::new(PathBuf::from("/fixture"));
         // The first glyph issues the download for file 7.
-        assert!(em.ensure("ce:a", 7, 32, 32).is_some());
+        assert!(
+            em.ensure("ce:a", 7, 32, 32, playback_source::AUTOPLAY_MAX_BYTES)
+                .is_some()
+        );
         // A second glyph that shares the same sticker file id piggybacks: no second
         // downloadFile, it just waits on the first transfer.
         assert_eq!(
-            em.ensure("ce:b", 7, 32, 32),
+            em.ensure("ce:b", 7, 32, 32, playback_source::AUTOPLAY_MAX_BYTES),
             None,
             "same file_id must not start a duplicate download"
         );
@@ -30012,7 +30224,10 @@ mod tests {
             )
         );
         // A genuinely different file still starts its own download.
-        assert!(em.ensure("ce:c", 8, 32, 32).is_some());
+        assert!(
+            em.ensure("ce:c", 8, 32, 32, playback_source::AUTOPLAY_MAX_BYTES)
+                .is_some()
+        );
         // Completing the shared transfer fulfils BOTH the owner and the piggyback.
         em.on_file_update(&file_update(7, "/tmp/g7.webm", 100));
         assert!(
@@ -30029,9 +30244,19 @@ mod tests {
     #[test]
     fn emoji_media_timeout_cancels_only_downloads_we_started() {
         let mut em = EmojiMedia::new(PathBuf::from("/fixture"));
-        assert!(em.ensure("ce:a", 7, 32, 32).is_some());
-        assert_eq!(em.ensure("ce:b", 7, 32, 32), None, "piggyback on file 7");
-        assert!(em.ensure("ce:c", 8, 32, 32).is_some());
+        assert!(
+            em.ensure("ce:a", 7, 32, 32, playback_source::AUTOPLAY_MAX_BYTES)
+                .is_some()
+        );
+        assert_eq!(
+            em.ensure("ce:b", 7, 32, 32, playback_source::AUTOPLAY_MAX_BYTES),
+            None,
+            "piggyback on file 7"
+        );
+        assert!(
+            em.ensure("ce:c", 8, 32, 32, playback_source::AUTOPLAY_MAX_BYTES)
+                .is_some()
+        );
         // Force every download to have begun 46s ago (past the 45s deadline).
         for k in ["ce:a", "ce:b", "ce:c"] {
             em.entries.get_mut(k).unwrap().download_started =
@@ -30064,9 +30289,15 @@ mod tests {
             width: 64,
             height: 64,
             looping: true,
+            kind: AutoplayKind::VideoSticker,
+            size: None,
         };
         let key = (3, 100);
-        assert!(autoplay.ensure(3, 100, source).is_some());
+        assert!(
+            autoplay
+                .ensure(3, 100, source, playback_source::AUTOPLAY_MAX_BYTES)
+                .is_some()
+        );
         assert_eq!(autoplay.active_count(), 1, "one download in flight");
         // The file completes; re-ensure starts a live player (a visible row).
         autoplay.on_file_update(&preview::TdFile {
@@ -30077,7 +30308,10 @@ mod tests {
             downloaded_prefix_size: 128,
             download_offset: 0,
         });
-        assert_eq!(autoplay.ensure(3, 100, source), None);
+        assert_eq!(
+            autoplay.ensure(3, 100, source, playback_source::AUTOPLAY_MAX_BYTES),
+            None
+        );
         assert!(autoplay.is_playing(key), "a visible row plays");
         // The row is not visible: park it; it must not hold a live player.
         autoplay.stop_offscreen(&HashSet::new());
@@ -30140,6 +30374,8 @@ mod tests {
             width: 32,
             height: 32,
             looping: false,
+            kind: AutoplayKind::Video,
+            size: None,
         };
         autoplay.entries.insert(
             (5, 1),
@@ -30159,9 +30395,17 @@ mod tests {
                 download_started: None,
             },
         );
-        assert!(autoplay.ensure(5, 1, source).is_none());
+        assert!(
+            autoplay
+                .ensure(5, 1, source, playback_source::AUTOPLAY_MAX_BYTES)
+                .is_none()
+        );
         assert!(autoplay.is_playing((5, 1)));
-        assert!(autoplay.ensure(5, 2, source).is_none());
+        assert!(
+            autoplay
+                .ensure(5, 2, source, playback_source::AUTOPLAY_MAX_BYTES)
+                .is_none()
+        );
         assert!(autoplay.is_playing((5, 2)));
     }
     #[test]
@@ -30221,6 +30465,8 @@ mod tests {
             width: 64,
             height: 64,
             looping: true,
+            kind: AutoplayKind::Gif,
+            size: None,
         };
         let cover = RasterPreviewRef {
             file_id: 42,
@@ -30254,6 +30500,179 @@ mod tests {
             session.raster_status.get(&(5, 100)),
             Some(RasterStatus::Loading)
         ));
+    }
+    #[test]
+    fn disabled_autoplay_defers_to_the_static_cover_without_an_autoplay_row() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        session.state.auth = AuthState::Ready;
+        session.apply(private_chat(5, 1));
+        session.apply(TgEvent::User {
+            user_id: 1,
+            info: UserInfo {
+                kind: UserKind::Regular,
+                name: "Alex".to_string(),
+                avatar: None,
+                username: None,
+                ..Default::default()
+            },
+        });
+        session.open_chat(5);
+        // GIF autoplay is disabled: the source must not be scheduled, only its cover.
+        let media = MediaPrefs {
+            autoplay_gifs: false,
+            ..MediaPrefs::default()
+        };
+        session.set_media_prefs(std::sync::Arc::new(media));
+        // A GIF message with the same file id for the autoplay source and the cover.
+        let source = InlineSource {
+            file_id: 42,
+            format: playback_source::InlineFormat::Gif,
+            width: 64,
+            height: 64,
+            looping: true,
+            kind: AutoplayKind::Gif,
+            size: None,
+        };
+        let cover = RasterPreviewRef {
+            file_id: 42,
+            width: 64,
+            height: 64,
+        };
+        let mut msg = text_message(100, 5, false, "gif");
+        msg.media = Some(TimelineMedia::Animation {
+            unique_id: Some("u-100".to_string()),
+            save_eligible: true,
+            cover: Some(cover),
+            autoplay: Some(source),
+        });
+        session.schedule_previews_for_message(&msg);
+        // No autoplay entry is created, so no large autoplay download is issued.
+        assert!(
+            session.autoplay.entries.is_empty(),
+            "disabled autoplay must not create an autoplay row"
+        );
+        // The static cover is ensured directly through the raster lane.
+        let sent = handle.sent.borrow();
+        let downloads: Vec<&String> = sent
+            .iter()
+            .filter(|raw| raw.contains("\"@type\":\"downloadFile\""))
+            .collect();
+        assert_eq!(downloads.len(), 1, "only the static cover is requested");
+        let value: serde_json::Value = serde_json::from_str(downloads[0]).unwrap();
+        assert_eq!(value["file_id"], 42);
+    }
+    #[test]
+    fn autoplay_download_limit_respects_the_user_size_cap() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        session.state.auth = AuthState::Ready;
+        session.apply(private_chat(5, 1));
+        session.apply(TgEvent::User {
+            user_id: 1,
+            info: UserInfo {
+                kind: UserKind::Regular,
+                name: "Alex".to_string(),
+                avatar: None,
+                username: None,
+                ..Default::default()
+            },
+        });
+        session.open_chat(5);
+        // User cap of 5 MB is below the fixed 30 MB gate; the download must honour it.
+        let media = MediaPrefs {
+            autoplay_max_mb: 5,
+            ..MediaPrefs::default()
+        };
+        session.set_media_prefs(std::sync::Arc::new(media));
+        let source = InlineSource {
+            file_id: 7,
+            format: playback_source::InlineFormat::Mp4,
+            width: 16,
+            height: 16,
+            looping: false,
+            kind: AutoplayKind::Video,
+            size: None,
+        };
+        let mut msg = text_message(100, 5, false, "messageVideo");
+        msg.media = Some(TimelineMedia::Video {
+            cover: None,
+            autoplay: Some(source),
+        });
+        session.schedule_previews_for_message(&msg);
+        let sent = handle.sent.borrow();
+        let downloads: Vec<&String> = sent
+            .iter()
+            .filter(|raw| raw.contains("\"@type\":\"downloadFile\""))
+            .collect();
+        assert_eq!(downloads.len(), 1, "exactly one autoplay downloadFile");
+        let value: serde_json::Value = serde_json::from_str(downloads[0]).unwrap();
+        assert_eq!(value["file_id"], 7);
+        assert_eq!(value["limit"], 5 * 1024 * 1024);
+    }
+    #[test]
+    fn autoplay_will_play_requires_both_allowed_and_progressing() {
+        let fake = FakeClient::new();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        let source = InlineSource {
+            file_id: 42,
+            format: playback_source::InlineFormat::Gif,
+            width: 8,
+            height: 8,
+            looping: true,
+            kind: AutoplayKind::Gif,
+            size: None,
+        };
+        let mut msg = text_message(10, 5, true, "anim");
+        msg.media = Some(TimelineMedia::Animation {
+            unique_id: Some("u-10".to_string()),
+            save_eligible: true,
+            cover: Some(RasterPreviewRef {
+                file_id: 42,
+                width: 8,
+                height: 8,
+            }),
+            autoplay: Some(source),
+        });
+        let media = msg.media.as_ref().unwrap();
+        let entry = |state| AutoplayEntry {
+            source,
+            path: None,
+            state,
+            download_started: None,
+        };
+
+        // Allowed + progressing (Downloading) -> will play.
+        session
+            .autoplay
+            .entries
+            .insert((5, 10), entry(AutoplayState::Downloading));
+        assert!(session.autoplay_will_play(&msg, media));
+
+        // Allowed + not progressing (no entry) -> will not play.
+        session.autoplay.entries.clear();
+        assert!(!session.autoplay_will_play(&msg, media));
+
+        // Allowed + failed terminal state -> will not play.
+        session
+            .autoplay
+            .entries
+            .insert((5, 10), entry(AutoplayState::Failed));
+        assert!(!session.autoplay_will_play(&msg, media));
+
+        // Disabled + progressing -> the prefs gate wins, so it will not play.
+        session
+            .autoplay
+            .entries
+            .insert((5, 10), entry(AutoplayState::Downloading));
+        let disabled = MediaPrefs {
+            autoplay_gifs: false,
+            ..MediaPrefs::default()
+        };
+        session.set_media_prefs(std::sync::Arc::new(disabled));
+        assert!(!session.autoplay_will_play(&msg, media));
     }
     #[test]
     fn fill_autoplay_covers_decodes_a_still_from_the_completed_file() {
@@ -30292,6 +30711,8 @@ mod tests {
             width: 2,
             height: 2,
             looping: true,
+            kind: AutoplayKind::Gif,
+            size: None,
         };
         let mut msg = text_message(100, 5, false, "gif");
         msg.media = Some(TimelineMedia::Animation {
@@ -32479,6 +32900,8 @@ mod tests {
             width: 8,
             height: 8,
             looping: true,
+            kind: AutoplayKind::Gif,
+            size: None,
         };
         msg.media = Some(TimelineMedia::Animation {
             unique_id: Some("u-10".to_string()),
@@ -32550,6 +32973,8 @@ mod tests {
             width: 8,
             height: 8,
             looping: true,
+            kind: AutoplayKind::Gif,
+            size: None,
         };
         msg.media = Some(TimelineMedia::Animation {
             unique_id: Some("u-10".to_string()),
@@ -32652,6 +33077,8 @@ mod tests {
             width: 32,
             height: 32,
             looping: false,
+            kind: AutoplayKind::Video,
+            size: None,
         };
         // A finished once-only row retains its completed path, so Replay is offered and
         // the loop override is unset (default first pass is once).
@@ -32677,7 +33104,11 @@ mod tests {
             AutoplayState::Ready
         ));
         // With a free slot the normal ensure() flow starts the queued row.
-        assert!(autoplay.ensure(5, 1, src).is_none());
+        assert!(
+            autoplay
+                .ensure(5, 1, src, playback_source::AUTOPLAY_MAX_BYTES)
+                .is_none()
+        );
         assert!(autoplay.is_playing((5, 1)));
     }
     #[test]
@@ -32690,6 +33121,8 @@ mod tests {
             width: 32,
             height: 32,
             looping: false,
+            kind: AutoplayKind::Video,
+            size: None,
         };
         let b = InlineSource {
             file_id: 12,
@@ -32697,6 +33130,8 @@ mod tests {
             width: 32,
             height: 32,
             looping: false,
+            kind: AutoplayKind::Video,
+            size: None,
         };
         let c = InlineSource {
             file_id: 13,
@@ -32704,6 +33139,8 @@ mod tests {
             width: 32,
             height: 32,
             looping: false,
+            kind: AutoplayKind::Video,
+            size: None,
         };
         // Saturate both decoder slots with live players.
         for (key, src) in [((5, 2), a), ((5, 3), b)] {
@@ -32735,7 +33172,11 @@ mod tests {
             AutoplayState::Ready
         ));
         // ensure() must queue, not start, while both slots are busy.
-        assert!(autoplay.ensure(5, 1, c).is_none());
+        assert!(
+            autoplay
+                .ensure(5, 1, c, playback_source::AUTOPLAY_MAX_BYTES)
+                .is_none()
+        );
         assert!(matches!(
             autoplay.entries[&(5, 1)].state,
             AutoplayState::Ready
@@ -32743,7 +33184,11 @@ mod tests {
         assert_eq!(autoplay.active_count(), 2);
         // Free a slot; the queued row then starts.
         autoplay.stop_offscreen(&HashSet::from([(5, 1)]));
-        assert!(autoplay.ensure(5, 1, c).is_none());
+        assert!(
+            autoplay
+                .ensure(5, 1, c, playback_source::AUTOPLAY_MAX_BYTES)
+                .is_none()
+        );
         assert!(autoplay.is_playing((5, 1)));
     }
     #[test]
@@ -32755,6 +33200,8 @@ mod tests {
             width: 32,
             height: 32,
             looping: false,
+            kind: AutoplayKind::Video,
+            size: None,
         };
         // Insert more evictable entries than the retained cap, each with a loop override.
         for i in 0..(AUTOPLAY_MAX_ENTRIES + 2) {
@@ -32811,6 +33258,8 @@ mod tests {
             width: 2,
             height: 2,
             looping: true,
+            kind: AutoplayKind::Gif,
+            size: None,
         };
         // Drive the player to a clean EOF so is_finished() is true before tick().
         let mut player = Autoplay::open_player(&cfg, &gif_path, src).expect("player opens");
@@ -32852,7 +33301,11 @@ mod tests {
             autoplay.entries[&(5, 1)].state,
             AutoplayState::Ready
         ));
-        assert!(autoplay.ensure(5, 1, src).is_none());
+        assert!(
+            autoplay
+                .ensure(5, 1, src, playback_source::AUTOPLAY_MAX_BYTES)
+                .is_none()
+        );
         assert!(autoplay.is_playing((5, 1)));
     }
     // --------------------------------------------------------------- forum topics

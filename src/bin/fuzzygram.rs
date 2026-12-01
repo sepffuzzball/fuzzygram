@@ -28,6 +28,7 @@ use telegram::client::TdConfig;
 use telegram::desktop_notify::{DbusToasts, ToastInput, ToastSink, compose_toast};
 use telegram::filters::{FilterVerdict, Matcher};
 use telegram::local_chats::{LocalChats, LocalChatsStore};
+use telegram::media_prefs::MediaPrefs;
 use telegram::model::AuthState;
 use telegram::notifications::{AudioSoundPlayer, NotificationPolicy, Notifier, SoundPlayer};
 use telegram::privacy_prefs::{
@@ -1622,6 +1623,10 @@ struct TelegramApp {
     /// aliases, filters, keyword alerts). Kept in an `Arc` so the active session can
     /// be handed a cheap clone every frame.
     privacy: Arc<PrivacyPrefs>,
+    /// Media preferences (per-format autoplay switches, autoplay size cap, media/sticker
+    /// size). Kept in an `Arc` so the active session can be handed a cheap clone every
+    /// frame.
+    media: Arc<MediaPrefs>,
     /// Transient UI state for the Settings > Privacy "Message filters" editor: per-rule
     /// pattern buffers, live compile errors, and the "Add filter for all chats" draft.
     filter_editor: FilterEditorUi,
@@ -1666,6 +1671,7 @@ impl TelegramApp {
     const SCALE_KEY: &str = "telegram_ui_scale";
     const APPEARANCE_KEY: &str = "telegram_appearance";
     const PRIVACY_KEY: &str = "telegram_privacy";
+    const MEDIA_KEY: &str = "telegram_media";
     const TRAY_KEY: &str = "telegram_tray";
     const STARTUP_KEY: &str = "telegram_startup";
     const LAST_OPENED_KEY: &str = "telegram_last_opened";
@@ -1761,6 +1767,7 @@ impl TelegramApp {
                 appearance: Arc::new(AppearancePrefs::default()),
                 appearance_ui: AppearanceUiState::default(),
                 privacy: Arc::new(PrivacyPrefs::default()),
+                media: Arc::new(MediaPrefs::default()),
                 filter_editor: FilterEditorUi::default(),
                 alert_editor: AlertEditorUi::default(),
                 tray_prefs: TrayPrefs::default(),
@@ -1857,6 +1864,7 @@ impl TelegramApp {
             appearance: Arc::new(AppearancePrefs::default()),
             appearance_ui: AppearanceUiState::default(),
             privacy: Arc::new(PrivacyPrefs::default()),
+            media: Arc::new(MediaPrefs::default()),
             filter_editor: FilterEditorUi::default(),
             alert_editor: AlertEditorUi::default(),
             tray_prefs: TrayPrefs::default(),
@@ -2349,6 +2357,13 @@ impl TelegramApp {
             }
             self.privacy = Arc::new(prefs);
         }
+        if let Some(json) = storage.and_then(|s| s.get_string(Self::MEDIA_KEY)) {
+            let (prefs, err) = MediaPrefs::from_json(&json);
+            if let Some(err) = err {
+                self.prefs_notice = Some(err);
+            }
+            self.media = Arc::new(prefs);
+        }
         // Never echo a stored wallpaper path into the text field (host paths must not
         // appear in the UI); the "Choose image…" field always starts empty. A set
         // custom-image state is indicated by the "Custom image set" label instead.
@@ -2378,6 +2393,7 @@ impl TelegramApp {
         storage.set_string(Self::SCALE_KEY, self.scale.to_string());
         storage.set_string(Self::APPEARANCE_KEY, self.appearance.to_json());
         storage.set_string(Self::PRIVACY_KEY, self.privacy.to_json());
+        storage.set_string(Self::MEDIA_KEY, self.media.to_json());
         storage.set_string(Self::TRAY_KEY, self.tray_prefs.to_json());
         storage.set_string(
             Self::STARTUP_KEY,
@@ -2597,6 +2613,7 @@ impl TelegramApp {
             appearance: Arc::new(AppearancePrefs::default()),
             appearance_ui: AppearanceUiState::default(),
             privacy: Arc::new(PrivacyPrefs::default()),
+            media: Arc::new(MediaPrefs::default()),
             filter_editor: FilterEditorUi::default(),
             alert_editor: AlertEditorUi::default(),
             tray_prefs: TrayPrefs::default(),
@@ -2999,6 +3016,7 @@ impl TelegramApp {
             ui.separator();
             match section {
                 SettingsSection::Appearance => self.appearance_rows_ui(ui),
+                SettingsSection::Media => self.media_rows_ui(ui),
                 SettingsSection::Accounts => self.accounts_rows_ui(ui, theme_ids),
                 SettingsSection::Notifications => self.notifications_rows_ui(ui),
                 SettingsSection::PrivacyAndSecurity => self.privacy_rows_ui(ui, logout_slot),
@@ -3562,6 +3580,83 @@ impl TelegramApp {
                     Ok(()) => self.commit_registry(),
                     Err(err) => self.set_notice(err),
                 }
+            }
+            ui.add_space(6.0);
+        }
+    }
+
+    /// Media: per-format autoplay switches, the autoplay size cap and the media/sticker
+    /// render sizes. Every row is gated independently by [`SettingsNav::entry_visible`]
+    /// so the search filter cannot show a row the user filtered out.
+    fn media_rows_ui(&mut self, ui: &mut egui::Ui) {
+        if self.settings_nav.entry_visible("media_autoplay") {
+            ui.label(egui::RichText::new("Autoplay").strong());
+            ui.weak("Controls which animated media plays in place. Disabled media shows its static cover instead.");
+            let prefs = &mut *Arc::make_mut(&mut self.media);
+            let mut gifs = prefs.autoplay_gifs;
+            if ui.checkbox(&mut gifs, "Autoplay GIFs").changed() {
+                prefs.autoplay_gifs = gifs;
+            }
+            let mut videos = prefs.autoplay_videos;
+            if ui.checkbox(&mut videos, "Autoplay videos").changed() {
+                prefs.autoplay_videos = videos;
+            }
+            let mut video_stickers = prefs.autoplay_video_stickers;
+            if ui
+                .checkbox(&mut video_stickers, "Autoplay video stickers")
+                .changed()
+            {
+                prefs.autoplay_video_stickers = video_stickers;
+            }
+            let mut animated_stickers = prefs.autoplay_animated_stickers;
+            if ui
+                .checkbox(&mut animated_stickers, "Autoplay animated stickers")
+                .changed()
+            {
+                prefs.autoplay_animated_stickers = animated_stickers;
+            }
+            let mut animated_emoji = prefs.autoplay_animated_emoji;
+            if ui
+                .checkbox(&mut animated_emoji, "Animate custom emoji")
+                .changed()
+            {
+                prefs.autoplay_animated_emoji = animated_emoji;
+            }
+            ui.add_space(6.0);
+        }
+        if self.settings_nav.entry_visible("media_autoplay_limit") {
+            ui.label(egui::RichText::new("Autoplay size limit").strong());
+            ui.weak("Media larger than this is not auto-downloaded (its static cover is shown).");
+            let mut mb = self.media.autoplay_max_mb;
+            if ui
+                .add(egui::Slider::new(&mut mb, 1..=30).text("MB"))
+                .changed()
+            {
+                Arc::make_mut(&mut self.media).autoplay_max_mb = mb;
+            }
+            ui.add_space(6.0);
+        }
+        if self.settings_nav.entry_visible("media_max_height") {
+            ui.label(egui::RichText::new("Media height").strong());
+            ui.weak("Maximum rendered height of an inline media row (still larger media is scaled down).");
+            let mut height = self.media.media_max_height;
+            if ui
+                .add(egui::Slider::new(&mut height, 120..=800).text("px"))
+                .changed()
+            {
+                Arc::make_mut(&mut self.media).media_max_height = height;
+            }
+            ui.add_space(6.0);
+        }
+        if self.settings_nav.entry_visible("media_sticker_size") {
+            ui.label(egui::RichText::new("Sticker size").strong());
+            ui.weak("Rendered sticker size; the static sticker cover is proportionally smaller.");
+            let mut size = self.media.sticker_size;
+            if ui
+                .add(egui::Slider::new(&mut size, 64..=256).text("px"))
+                .changed()
+            {
+                Arc::make_mut(&mut self.media).sticker_size = size;
             }
             ui.add_space(6.0);
         }
@@ -4843,6 +4938,7 @@ impl eframe::App for TelegramApp {
                                 session.set_palette(palette);
                                 session.set_appearance(self.appearance.clone(), &now.to_string());
                                 session.set_privacy(self.privacy.clone());
+                                session.set_media_prefs(self.media.clone());
                                 session.folder_rail_ui(ui);
                             }
                         });
@@ -4862,6 +4958,7 @@ impl eframe::App for TelegramApp {
             // this a cheap no-op when the Arc is unchanged.
             session.set_appearance(self.appearance.clone(), &active.to_string());
             session.set_privacy(self.privacy.clone());
+            session.set_media_prefs(self.media.clone());
             if session.state.auth.is_ready() && !narrow {
                 egui::SidePanel::left("tg_chats")
                     .frame(egui::Frame::side_top_panel(&ctx.style()).fill(palette.panel))
@@ -5576,10 +5673,9 @@ mod tests {
         app.toast_sink = Some(Box::new(RecordingToasts::default()));
         // Propagate the filter rules to the session so the Hide verdict is computed
         // when the notice is queued.
-        app.sessions
-            .get_mut(&0)
-            .unwrap()
-            .set_privacy(app.privacy.clone());
+        let session = app.sessions.get_mut(&0).unwrap();
+        session.set_privacy(app.privacy.clone());
+        session.set_media_prefs(app.media.clone());
         let ctx = egui::Context::default();
         deliver_notice(&mut app, &handles, 0, 10, false, &ctx);
         let rec = app
@@ -5617,10 +5713,9 @@ mod tests {
         };
         app.privacy = Arc::new(prefs);
         app.toast_sink = Some(Box::new(RecordingToasts::default()));
-        app.sessions
-            .get_mut(&0)
-            .unwrap()
-            .set_privacy(app.privacy.clone());
+        let session = app.sessions.get_mut(&0).unwrap();
+        session.set_privacy(app.privacy.clone());
+        session.set_media_prefs(app.media.clone());
         let ctx = egui::Context::default();
         deliver_notice(&mut app, &handles, 0, 10, false, &ctx);
         let rec = app
@@ -5708,10 +5803,9 @@ mod tests {
         app.toast_sink = Some(Box::new(RecordingToasts::default()));
         // Propagate the alert and filter rules to the session so the match/verdict is
         // computed when the notice is queued.
-        app.sessions
-            .get_mut(&0)
-            .unwrap()
-            .set_privacy(app.privacy.clone());
+        let session = app.sessions.get_mut(&0).unwrap();
+        session.set_privacy(app.privacy.clone());
+        session.set_media_prefs(app.media.clone());
         let ctx = egui::Context::default();
         // The chat is TDLib-muted, so an ordinary message would not notify. A matching
         // keyword alert must bypass the chat mute (but not account mute or Hide).
@@ -5768,10 +5862,9 @@ mod tests {
         };
         app.privacy = Arc::new(prefs);
         app.toast_sink = Some(Box::new(RecordingToasts::default()));
-        app.sessions
-            .get_mut(&0)
-            .unwrap()
-            .set_privacy(app.privacy.clone());
+        let session = app.sessions.get_mut(&0).unwrap();
+        session.set_privacy(app.privacy.clone());
+        session.set_media_prefs(app.media.clone());
         let ctx = egui::Context::default();
         push_muted_chat(&handles, 0, 10);
         deliver_notice(&mut app, &handles, 0, 10, false, &ctx);
@@ -5825,10 +5918,9 @@ mod tests {
         };
         app.privacy = Arc::new(prefs);
         app.toast_sink = Some(Box::new(RecordingToasts::default()));
-        app.sessions
-            .get_mut(&0)
-            .unwrap()
-            .set_privacy(app.privacy.clone());
+        let session = app.sessions.get_mut(&0).unwrap();
+        session.set_privacy(app.privacy.clone());
+        session.set_media_prefs(app.media.clone());
         let ctx = egui::Context::default();
         push_muted_chat(&handles, 0, 10);
         deliver_notice(&mut app, &handles, 0, 10, false, &ctx);
@@ -5875,10 +5967,9 @@ mod tests {
         };
         app.privacy = Arc::new(prefs);
         app.toast_sink = Some(Box::new(RecordingToasts::default()));
-        app.sessions
-            .get_mut(&0)
-            .unwrap()
-            .set_privacy(app.privacy.clone());
+        let session = app.sessions.get_mut(&0).unwrap();
+        session.set_privacy(app.privacy.clone());
+        session.set_media_prefs(app.media.clone());
         let ctx = egui::Context::default();
         deliver_notice(&mut app, &handles, 0, 10, false, &ctx);
         let rec = app
@@ -6541,11 +6632,15 @@ mod tests {
         let (mut app, _) = test_app_with_slots(&temp, 0);
         let mut storage = MemStorage::default();
         storage.set_string(TelegramApp::APPEARANCE_KEY, "not json".to_string());
+        storage.set_string(TelegramApp::PRIVACY_KEY, "not json".to_string());
+        storage.set_string(TelegramApp::MEDIA_KEY, "not json".to_string());
         storage.set_string(TelegramApp::TRAY_KEY, "{".to_string());
         storage.set_string(TelegramApp::STARTUP_KEY, "bogus".to_string());
         storage.set_string(TelegramApp::LAST_OPENED_KEY, "[]".to_string());
         app.load_persisted_prefs(Some(&storage));
         assert_eq!(*app.appearance, AppearancePrefs::default());
+        assert_eq!(*app.privacy, PrivacyPrefs::default());
+        assert_eq!(*app.media, MediaPrefs::default());
         assert_eq!(app.tray_prefs, TrayPrefs::default());
         assert_eq!(app.startup_prefs, StartupPrefs::default());
         assert!(app.last_opened_per_slot.is_empty());
@@ -6772,6 +6867,31 @@ mod tests {
             app2.appearance_ui.wallpaper_image_path.is_empty(),
             "stored wallpaper paths must not be echoed into the text field"
         );
+    }
+
+    #[test]
+    fn media_prefs_persist_and_load_round_trip_through_storage() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 0);
+        // Non-default media preferences across every field.
+        {
+            let media = Arc::make_mut(&mut app.media);
+            media.autoplay_gifs = false;
+            media.autoplay_videos = false;
+            media.autoplay_video_stickers = false;
+            media.autoplay_animated_stickers = false;
+            media.autoplay_animated_emoji = false;
+            media.autoplay_max_mb = 12;
+            media.media_max_height = 500;
+            media.sticker_size = 180;
+        }
+        let mut storage = MemStorage::default();
+        app.persist_prefs_into(&mut storage);
+
+        // A fresh app must load exactly the same media preferences back.
+        let (mut app2, _) = test_app_with_slots(&temp, 0);
+        app2.load_persisted_prefs(Some(&storage));
+        assert_eq!(*app2.media, *app.media);
     }
 
     #[test]

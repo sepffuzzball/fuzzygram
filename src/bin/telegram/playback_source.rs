@@ -1,6 +1,7 @@
 use serde_json::Value;
 use std::path::PathBuf;
 
+use super::media_prefs::AutoplayKind;
 use super::{media, preview::TdFile, raster};
 
 pub(crate) const AUTOPLAY_MAX_BYTES: i64 = 30_000_000;
@@ -21,6 +22,12 @@ pub(crate) struct InlineSource {
     pub width: u32,
     pub height: u32,
     pub looping: bool,
+    /// The motion-media kind this source belongs to, used to gate autoplay on the
+    /// user's per-format switches.
+    pub kind: AutoplayKind,
+    /// Known byte size of the source, when the parser could determine it. `None`
+    /// means an unknown size (allowed whenever the kind's switch is enabled).
+    pub size: Option<u64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -32,11 +39,13 @@ pub(crate) enum TransferState {
 
 impl InlineSource {
     /// A finite transfer cap also applies when Telegram's initial size was an
-    /// estimate. The decoder must independently validate the resulting file.
-    pub(crate) fn download(self, extra: &str) -> String {
+    /// estimate. The limit is the caller-supplied value (already bounded to the
+    /// fixed 30 MiB gate); the decoder must independently validate the resulting
+    /// file.
+    pub(crate) fn download(self, extra: &str, limit: i64) -> String {
         serde_json::json!({
             "@type": "downloadFile", "file_id": self.file_id,
-            "priority": 1, "offset": 0, "limit": AUTOPLAY_MAX_BYTES,
+            "priority": 1, "offset": 0, "limit": limit,
             "synchronous": false, "@extra": extra,
         })
         .to_string()
@@ -72,9 +81,9 @@ pub(crate) fn inline_source(message: &Value) -> Option<InlineSource> {
     if signals.ephemeral || signals.expiring || !raster::content_reveal(content) {
         return None;
     }
-    let (key, looping) = match content.get("@type")?.as_str()? {
-        "messageAnimation" => ("animation", true),
-        "messageVideo" => ("video", false),
+    let (key, looping, kind) = match content.get("@type")?.as_str()? {
+        "messageAnimation" => ("animation", true, AutoplayKind::Gif),
+        "messageVideo" => ("video", false, AutoplayKind::Video),
         _ => return None,
     };
     let object = content.get(key)?;
@@ -104,6 +113,8 @@ pub(crate) fn inline_source(message: &Value) -> Option<InlineSource> {
         width: dimension("width")?,
         height: dimension("height")?,
         looping,
+        kind,
+        size: Some(transfer_size as u64),
     })
 }
 
@@ -162,8 +173,8 @@ mod tests {
     #[test]
     fn autoplay_never_decodes_a_partial_or_oversized_transfer() {
         let source = inline_source(&video(4096)).unwrap();
-        let request: Value = serde_json::from_str(&source.download("fzm:9")).unwrap();
-        assert_eq!(request["limit"], AUTOPLAY_MAX_BYTES);
+        let request: Value = serde_json::from_str(&source.download("fzm:9", 12345)).unwrap();
+        assert_eq!(request["limit"], 12345);
         assert_eq!(request["file_id"], source.file_id);
         let mut file = TdFile {
             id: source.file_id,

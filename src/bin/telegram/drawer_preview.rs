@@ -78,6 +78,7 @@ use std::sync::mpsc::{self, TryRecvError};
 use std::time::{Duration, Instant};
 
 use super::favorites::{FavoritesEntry, StickerFormat};
+use super::media_prefs::AutoplayKind;
 use super::playback::{self, Frame, PlaybackConfig, PlaybackError, Player, SourceSize};
 use super::playback_source::{AUTOPLAY_MAX_BYTES, InlineFormat, InlineSource, TransferState};
 use super::preview::TdFile;
@@ -620,6 +621,8 @@ impl DrawerPreview {
             width: source.width,
             height: source.height,
             looping: true,
+            kind: AutoplayKind::Video,
+            size: None,
         };
         match inline.transfer(file) {
             TransferState::Waiting => {}
@@ -1139,6 +1142,8 @@ impl DrawerPosters {
             width: source.width,
             height: source.height,
             looping: true,
+            kind: AutoplayKind::Video,
+            size: None,
         };
         match inline.transfer(file) {
             TransferState::Waiting => {}

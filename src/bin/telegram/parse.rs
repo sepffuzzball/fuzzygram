@@ -1296,6 +1296,21 @@ fn is_plain_text(content: &Value) -> bool {
                     .is_some_and(Vec::is_empty)
         })
 }
+/// The known byte size of a sticker's own media file (`content.sticker.sticker`),
+/// falling back to `expected_size` when the initial `size` is unknown (0). `None`
+/// when neither is positive. Used to carry the autoplay size gate for an inline
+/// animated WebM sticker source.
+fn sticker_file_size(v: &Value) -> Option<u64> {
+    let file = v.pointer("/content/sticker/sticker")?;
+    let size = file.get("size").and_then(Value::as_i64).unwrap_or(0);
+    let expected = file
+        .get("expected_size")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let transfer = if size == 0 { expected } else { size };
+    (transfer > 0).then_some(transfer as u64)
+}
+
 /// Attaches a minimal typed media marker for a saveable GIF/sticker message. Only a
 /// message whose content parses cleanly as an animation or sticker yields a marker;
 /// anything else (text, unsupported, malformed) is `None`. The durable unique id is
@@ -1364,6 +1379,8 @@ fn timeline_media(v: &Value) -> Option<TimelineMedia> {
                                             width: w,
                                             height: h,
                                             looping: true,
+                                            kind: crate::telegram::media_prefs::AutoplayKind::VideoSticker,
+                                            size: sticker_file_size(v),
                                         })
                                     }
                                     _ => None,
@@ -1513,7 +1530,7 @@ fn link_raster_ref(photo: &link_media::PhotoRef) -> Option<RasterPreviewRef> {
 /// Reuse the bounded inline-playback eligibility rules for a link video/animation: only a
 /// positive file id, sane dimensions and a finite size strictly under the autoplay cap qualify.
 fn link_autoplay_source(link: &link_media::LinkMedia) -> Option<playback_source::InlineSource> {
-    let (file_id, width, height, size, format, looping) = match link.media.as_ref()? {
+    let (file_id, width, height, size, format, looping, kind) = match link.media.as_ref()? {
         link_media::LinkMediaKind::Video(v) if v.is_mp4 => (
             v.file_id,
             v.width,
@@ -1521,10 +1538,17 @@ fn link_autoplay_source(link: &link_media::LinkMedia) -> Option<playback_source:
             v.size,
             playback_source::InlineFormat::Mp4,
             false,
+            crate::telegram::media_prefs::AutoplayKind::Video,
         ),
-        link_media::LinkMediaKind::Animation(a) => {
-            (a.file_id, a.width, a.height, a.size, a.format?, true)
-        }
+        link_media::LinkMediaKind::Animation(a) => (
+            a.file_id,
+            a.width,
+            a.height,
+            a.size,
+            a.format?,
+            true,
+            crate::telegram::media_prefs::AutoplayKind::Gif,
+        ),
         _ => return None,
     };
     if !(1..playback_source::AUTOPLAY_MAX_BYTES).contains(&size) {
@@ -1545,6 +1569,8 @@ fn link_autoplay_source(link: &link_media::LinkMedia) -> Option<playback_source:
         width,
         height,
         looping,
+        kind,
+        size: Some(size as u64),
     })
 }
 fn user_event(u: &Value) -> Option<TgEvent> {

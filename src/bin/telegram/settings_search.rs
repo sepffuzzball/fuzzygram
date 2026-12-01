@@ -28,6 +28,8 @@ use eframe::egui;
 pub enum SettingsSection {
     /// Visual theming and interface scale.
     Appearance,
+    /// Per-format autoplay switches, autoplay size cap, and media/sticker render sizes.
+    Media,
     /// Per-account name/color/theme/order/shortcuts.
     Accounts,
     /// Per-account notification mute and sound.
@@ -46,8 +48,9 @@ pub enum SettingsSection {
 
 impl SettingsSection {
     /// Every section, in canonical order. The first section is "Appearance".
-    pub const ALL: [SettingsSection; 8] = [
+    pub const ALL: [SettingsSection; 9] = [
         SettingsSection::Appearance,
+        SettingsSection::Media,
         SettingsSection::Accounts,
         SettingsSection::Notifications,
         SettingsSection::PrivacyAndSecurity,
@@ -62,6 +65,7 @@ impl SettingsSection {
     pub const fn label(self) -> &'static str {
         match self {
             SettingsSection::Appearance => "Appearance",
+            SettingsSection::Media => "Media",
             SettingsSection::Accounts => "Accounts",
             SettingsSection::Notifications => "Notifications",
             SettingsSection::PrivacyAndSecurity => "Privacy & security",
@@ -164,12 +168,26 @@ const KW_PRIVACY_FILTERS: &[&str] = &[
 ];
 const KW_PRIVACY_KEYWORD_ALERTS: &[&str] =
     &["alert", "keyword", "mention", "highlight", "notify", "ping"];
+const KW_MEDIA_AUTOPLAY: &[&str] = &[
+    "autoplay",
+    "gif",
+    "video",
+    "sticker",
+    "emoji",
+    "animation",
+    "play",
+    "motion",
+];
+const KW_MEDIA_AUTOPLAY_LIMIT: &[&str] =
+    &["autoplay", "limit", "size", "download", "data", "mb", "cap"];
+const KW_MEDIA_MAX_HEIGHT: &[&str] = &["height", "size", "media", "max height", "px"];
+const KW_MEDIA_STICKER_SIZE: &[&str] = &["sticker", "size", "height", "px", "emoji"];
 
 /// The static catalog of every known setting, in canonical section order.
 ///
 /// The host renders each row by `id`; nothing here depends on how the row is
 /// actually implemented.
-pub static ENTRIES: [SettingEntry; 42] = [
+pub static ENTRIES: [SettingEntry; 46] = [
     // ------------------------------------------------------------- Appearance
     SettingEntry {
         id: "theme",
@@ -230,6 +248,31 @@ pub static ENTRIES: [SettingEntry; 42] = [
         section: SettingsSection::Appearance,
         title: "Reset appearance",
         keywords: KW_RESET_APPEARANCE,
+    },
+    // ------------------------------------------------------------------- Media
+    SettingEntry {
+        id: "media_autoplay",
+        section: SettingsSection::Media,
+        title: "Autoplay media",
+        keywords: KW_MEDIA_AUTOPLAY,
+    },
+    SettingEntry {
+        id: "media_autoplay_limit",
+        section: SettingsSection::Media,
+        title: "Autoplay size limit",
+        keywords: KW_MEDIA_AUTOPLAY_LIMIT,
+    },
+    SettingEntry {
+        id: "media_max_height",
+        section: SettingsSection::Media,
+        title: "Media height",
+        keywords: KW_MEDIA_MAX_HEIGHT,
+    },
+    SettingEntry {
+        id: "media_sticker_size",
+        section: SettingsSection::Media,
+        title: "Sticker size",
+        keywords: KW_MEDIA_STICKER_SIZE,
     },
     // --------------------------------------------------------------- Accounts
     SettingEntry {
@@ -750,5 +793,42 @@ mod tests {
                 let _ = SettingsNav::show_sidebar(ui, &mut nav);
             });
         });
+    }
+
+    #[test]
+    fn media_entries_are_catalogued_under_the_media_section() {
+        let media_ids = [
+            "media_autoplay",
+            "media_autoplay_limit",
+            "media_max_height",
+            "media_sticker_size",
+        ];
+        for id in media_ids {
+            let entry = ENTRIES
+                .iter()
+                .find(|e| e.id == id)
+                .unwrap_or_else(|| panic!("missing media entry {id}"));
+            assert_eq!(entry.section, SettingsSection::Media);
+        }
+        // The Media section is part of the canonical set and the catalog grew by 4.
+        assert!(SettingsSection::ALL.contains(&SettingsSection::Media));
+        assert_eq!(SettingsSection::ALL.len(), 9);
+        assert_eq!(ENTRIES.len(), 46);
+    }
+
+    #[test]
+    fn media_keywords_route_autoplay_and_sticker_searches() {
+        // "autoplay gif" can only match the autoplay entry's keyword set.
+        let hits = ids("autoplay gif");
+        assert!(hits.contains(&"media_autoplay"));
+        assert!(
+            !hits.contains(&"media_autoplay_limit"),
+            "the size-limit row has no gif keyword"
+        );
+        // "sticker size" routes to the sticker-size row, never the autoplay/height rows.
+        let hits = ids("sticker size");
+        assert!(hits.contains(&"media_sticker_size"));
+        assert!(!hits.contains(&"media_autoplay"));
+        assert!(!hits.contains(&"media_max_height"));
     }
 }
