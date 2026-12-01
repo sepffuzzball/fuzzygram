@@ -302,6 +302,28 @@ impl CollectedSets {
             emoji_sets: emoji,
         }
     }
+
+    /// The ordered import entries for copying to another account: installed first, then
+    /// archived, per kind (matching the JSON export order), each keeping its archived flag.
+    #[must_use]
+    pub fn to_import_entries(&self) -> Vec<ImportEntry> {
+        let mut entries = Vec::new();
+        for e in self.installed_regular.iter().chain(&self.archived_regular) {
+            entries.push(ImportEntry {
+                kind: PackKind::Stickers,
+                name: e.name.clone(),
+                archived: e.archived,
+            });
+        }
+        for e in self.installed_emoji.iter().chain(&self.archived_emoji) {
+            entries.push(ImportEntry {
+                kind: PackKind::Emoji,
+                name: e.name.clone(),
+                archived: e.archived,
+            });
+        }
+        entries
+    }
 }
 
 /// One import item derived from a transfer file or a pasted-links string.
@@ -542,6 +564,8 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 pub enum ExportMode {
     File,
     Links,
+    /// Copy the account's packs to another signed-in account, which imports them.
+    Account,
 }
 
 /// The live phase of the pack-transfer lane.
@@ -1335,6 +1359,108 @@ mod tests {
             sets.links_text(),
             "https://t.me/addstickers/aa\nhttps://t.me/addstickers/bb\nhttps://t.me/addemoji/cc\nhttps://t.me/addemoji/dd"
         );
+    }
+
+    #[test]
+    fn to_import_entries_keeps_order_and_archived_flags() {
+        let sets = CollectedSets {
+            installed_regular: vec![PackEntry {
+                name: "aa".into(),
+                title: "A".into(),
+                archived: false,
+            }],
+            archived_regular: vec![PackEntry {
+                name: "bb".into(),
+                title: "B".into(),
+                archived: true,
+            }],
+            installed_emoji: vec![PackEntry {
+                name: "cc".into(),
+                title: "C".into(),
+                archived: false,
+            }],
+            archived_emoji: vec![PackEntry {
+                name: "dd".into(),
+                title: "D".into(),
+                archived: true,
+            }],
+        };
+        let entries = sets.to_import_entries();
+        assert_eq!(
+            entries,
+            vec![
+                ImportEntry {
+                    kind: PackKind::Stickers,
+                    name: "aa".into(),
+                    archived: false,
+                },
+                ImportEntry {
+                    kind: PackKind::Stickers,
+                    name: "bb".into(),
+                    archived: true,
+                },
+                ImportEntry {
+                    kind: PackKind::Emoji,
+                    name: "cc".into(),
+                    archived: false,
+                },
+                ImportEntry {
+                    kind: PackKind::Emoji,
+                    name: "dd".into(),
+                    archived: true,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn to_import_entries_empty_collection_is_empty() {
+        let entries = CollectedSets::default().to_import_entries();
+        assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn to_import_entries_order_matches_json_export() {
+        let sets = CollectedSets {
+            installed_regular: vec![PackEntry {
+                name: "a".into(),
+                title: "".into(),
+                archived: false,
+            }],
+            archived_regular: vec![PackEntry {
+                name: "b".into(),
+                title: "".into(),
+                archived: true,
+            }],
+            installed_emoji: vec![PackEntry {
+                name: "c".into(),
+                title: "".into(),
+                archived: false,
+            }],
+            archived_emoji: vec![PackEntry {
+                name: "d".into(),
+                title: "".into(),
+                archived: true,
+            }],
+        };
+        let file = sets.to_packs_file();
+        let entries = sets.to_import_entries();
+        let mut expected = Vec::new();
+        for e in &file.sticker_sets {
+            expected.push(ImportEntry {
+                kind: PackKind::Stickers,
+                name: e.name.clone(),
+                archived: e.archived,
+            });
+        }
+        for e in &file.emoji_sets {
+            expected.push(ImportEntry {
+                kind: PackKind::Emoji,
+                name: e.name.clone(),
+                archived: e.archived,
+            });
+        }
+        assert_eq!(entries, expected);
     }
 
     #[test]

@@ -1866,6 +1866,8 @@ enum PackTransferWorkerKind {
 /// An in-progress export run (which destination, and whether the collection was acted on).
 struct PackTransferExport {
     mode: pack_transfer::ExportMode,
+    /// The target account slot for [`pack_transfer::ExportMode::Account`], else `None`.
+    target_slot: Option<u32>,
     handled: bool,
 }
 
@@ -1876,6 +1878,23 @@ enum PackTransferModalAction {
     CancelPreview,
     CancelApply,
     Close,
+}
+
+/// Another signed-in account a session's packs can be copied to. `label` is the exact text
+/// the host's account switcher shows; the session never logs or stores it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackCopyTarget {
+    pub slot: u32,
+    pub label: String,
+}
+
+/// A staged "copy to another account" intent, handed to the host which dispatches it to the
+/// target session. Only pack kind, name and archived flag cross; no set ids, paths or
+/// session internals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackCopyIntent {
+    pub target_slot: u32,
+    pub entries: Vec<pack_transfer::ImportEntry>,
 }
 
 /// The account-scoped pack-transfer lane: a bounded `fzpk` coordinator (one request in
@@ -1899,6 +1918,15 @@ struct PackTransferState {
     export: Option<PackTransferExport>,
     /// Text to copy to the system clipboard on the next UI frame (links-export result).
     pending_copy: Option<String>,
+    /// The other signed-in accounts this session's packs can be copied to, set by the host
+    /// each frame and never persisted. Excludes this session's own slot.
+    pack_copy_targets: Vec<PackCopyTarget>,
+    /// Whether the "copy to another account" chooser is open.
+    pack_copy_chooser_open: bool,
+    /// The target slot currently picked in the chooser, if any.
+    pack_copy_chooser_sel: Option<u32>,
+    /// A staged "copy to another account" intent awaiting the host's dispatch.
+    pending_pack_copy: Option<PackCopyIntent>,
 }
 
 /// An explicit, unconfirmed pin/unpin intent awaiting the user's confirmation.
@@ -7832,6 +7860,46 @@ impl TelegramSession {
         );
         self.send_pack_transfer_requests(outgoing.into_iter().collect());
     }
+    /// Receive a "copy packs from another account" import. Mirrors the `open_pack_link`
+    /// gates: if the cloud favorites are not ready sets the generic "Sign in to add packs"
+    /// notice and returns; if another pack transfer is busy sets the generic "Finish the
+    /// current pack transfer first" notice and returns. Otherwise it opens the cloud drawer
+    /// on [`CloudSection::InstalledPacks`], sets the modal title, caps the entries per kind,
+    /// and starts this account's normal resolve -> preview -> confirm -> apply import. No
+    /// set id, file path or session internal crosses; only kind, name and archived flag.
+    pub fn receive_pack_copy(&mut self, entries: Vec<pack_transfer::ImportEntry>, now: Instant) {
+        if !self.favorites_ready() {
+            self.pack_transfer.notice = Some("Sign in to add packs".to_string());
+            return;
+        }
+        if self.pack_transfer_active() {
+            self.pack_transfer.notice = Some("Finish the current pack transfer first".to_string());
+            return;
+        }
+        self.cloud_section = CloudSection::InstalledPacks;
+        self.drawer.open = true;
+        self.drawer.show_cloud = true;
+        self.pack_transfer.notice = None;
+        self.pack_transfer.modal_title = Some("Copy packs from another account".to_string());
+        // Cap per kind, keeping input order (installed first, then archived, per kind).
+        let mut capped = Vec::new();
+        let (mut stickers, mut emoji) = (0usize, 0usize);
+        for entry in entries {
+            match entry.kind {
+                pack_transfer::PackKind::Stickers if stickers < pack_transfer::MAX_LIST_ENTRIES => {
+                    stickers += 1;
+                    capped.push(entry);
+                }
+                pack_transfer::PackKind::Emoji if emoji < pack_transfer::MAX_LIST_ENTRIES => {
+                    emoji += 1;
+                    capped.push(entry);
+                }
+                _ => {}
+            }
+        }
+        let outgoing = self.pack_transfer.coord.start_import(capped, 0, now);
+        self.send_pack_transfer_requests(outgoing.into_iter().collect());
+    }
     fn bot_reply_keyboard_ui(&mut self, ui: &mut egui::Ui) {
         let Some(chat) = self.selected_chat else {
             return;
@@ -10784,10 +10852,44 @@ impl TelegramSession {
         self.pack_transfer.notice = None;
         self.pack_transfer.export = Some(PackTransferExport {
             mode,
+            target_slot: None,
             handled: false,
         });
         let outgoing = self.pack_transfer.coord.start_export(mode, now);
         self.send_pack_transfer_requests(outgoing.into_iter().collect());
+    }
+    /// Begin a "copy to another account" export: collects this account's packs, then hands
+    /// them to `target_slot` for its normal resolve -> preview -> confirm -> apply import.
+    /// Gated on the cloud favorites being ready and no other pack transfer running.
+    fn start_pack_transfer_copy(&mut self, target_slot: u32, now: Instant) {
+        if !self.favorites_ready() || self.pack_transfer_active() {
+            return;
+        }
+        self.pack_transfer.notice = None;
+        self.pack_transfer.export = Some(PackTransferExport {
+            mode: pack_transfer::ExportMode::Account,
+            target_slot: Some(target_slot),
+            handled: false,
+        });
+        let outgoing = self
+            .pack_transfer
+            .coord
+            .start_export(pack_transfer::ExportMode::Account, now);
+        self.send_pack_transfer_requests(outgoing.into_iter().collect());
+    }
+    /// The other signed-in accounts this session's packs may be copied to. Set by the host
+    /// each frame; never persisted. Only labels the host's switcher shows are carried.
+    pub fn set_pack_copy_targets(&mut self, targets: Vec<PackCopyTarget>) {
+        self.pack_transfer.pack_copy_targets = targets;
+    }
+    /// Drain a staged "copy to another account" intent for the host to dispatch. Consumed once.
+    #[must_use]
+    pub fn take_pack_copy(&mut self) -> Option<PackCopyIntent> {
+        self.pack_transfer.pending_pack_copy.take()
+    }
+    /// Set the generic pack-transfer status note (never a pack name, title or label).
+    pub fn set_pack_transfer_notice(&mut self, msg: &str) {
+        self.pack_transfer.notice = Some(msg.to_string());
     }
     /// Begin an import from a JSON file: opens an "Open file" picker, reads it off the UI
     /// thread, parses/validates it, then resolves + previews before applying.
@@ -10917,7 +11019,8 @@ impl TelegramSession {
     }
     /// Reset all pack-transfer state (auth/account change or a full session reset). Drops any
     /// in-flight request, pending dialog, running worker, and the generic notice. A late reply
-    /// is then ignored because the coordinator no longer has a pending `@extra`.
+    /// is then ignored because the coordinator no longer has a pending `@extra`. The copy-to-
+    /// other-account target list is kept; the host refreshes it each frame.
     fn reset_pack_transfer(&mut self) {
         self.pack_transfer.coord.reset();
         self.pack_transfer.dialog = None;
@@ -10926,6 +11029,9 @@ impl TelegramSession {
         self.pack_transfer.notice = None;
         self.pack_transfer.modal_title = None;
         self.pack_transfer.pending_copy = None;
+        self.pack_transfer.pending_pack_copy = None;
+        self.pack_transfer.pack_copy_chooser_open = false;
+        self.pack_transfer.pack_copy_chooser_sel = None;
         self.pack_transfer.paste_input.clear();
     }
     /// Open a native dialog for the pack-transfer lane (save destination / pick import file).
@@ -11109,6 +11215,11 @@ impl TelegramSession {
                     .is_some_and(|e| !e.handled)
                 {
                     let mode = self.pack_transfer.export.as_ref().unwrap().mode;
+                    let target_slot = self
+                        .pack_transfer
+                        .export
+                        .as_ref()
+                        .and_then(|e| e.target_slot);
                     self.pack_transfer.export.as_mut().unwrap().handled = true;
                     match mode {
                         pack_transfer::ExportMode::File => {
@@ -11136,6 +11247,30 @@ impl TelegramSession {
                                 self.pack_transfer.notice = Some(format!("Copied {count} links"));
                             } else {
                                 self.pack_transfer.notice = Some("No packs to copy".to_string());
+                            }
+                            self.pack_transfer.coord.reset();
+                            self.pack_transfer.export = None;
+                        }
+                        pack_transfer::ExportMode::Account => {
+                            // The target slot must have been snapshotted when the copy began.
+                            let target_slot = target_slot.unwrap_or(0);
+                            let entries = self
+                                .pack_transfer
+                                .coord
+                                .collected()
+                                .map(pack_transfer::CollectedSets::to_import_entries)
+                                .unwrap_or_default();
+                            if entries.is_empty() {
+                                self.pack_transfer.notice = Some("No packs to copy".to_string());
+                            } else {
+                                let count = entries.len();
+                                self.pack_transfer.pending_pack_copy = Some(PackCopyIntent {
+                                    target_slot,
+                                    entries,
+                                });
+                                self.pack_transfer.notice = Some(format!(
+                                    "Sent {count} packs to the other account for review"
+                                ));
                             }
                             self.pack_transfer.coord.reset();
                             self.pack_transfer.export = None;
@@ -11218,6 +11353,68 @@ impl TelegramSession {
                 self.start_pack_transfer_import_links(now);
             }
         });
+        // Copy to another signed-in account: only offered when the host has given us target
+        // accounts, and disabled while a transfer is busy or the favorites are not ready.
+        if !self.pack_transfer.pack_copy_targets.is_empty() {
+            ui.horizontal(|ui| {
+                let copy_to = ui
+                    .add_enabled(
+                        ready && !busy,
+                        egui::Button::new("Copy packs to another account..."),
+                    )
+                    .clicked();
+                if copy_to {
+                    self.pack_transfer.pack_copy_chooser_open = true;
+                    if self.pack_transfer.pack_copy_chooser_sel.is_none() {
+                        self.pack_transfer.pack_copy_chooser_sel =
+                            self.pack_transfer.pack_copy_targets.first().map(|t| t.slot);
+                    }
+                }
+            });
+            if self.pack_transfer.pack_copy_chooser_open {
+                let targets = self.pack_transfer.pack_copy_targets.clone();
+                let current_label = self
+                    .pack_transfer
+                    .pack_copy_chooser_sel
+                    .and_then(|s| {
+                        targets
+                            .iter()
+                            .find(|t| t.slot == s)
+                            .map(|t| t.label.clone())
+                    })
+                    .unwrap_or_else(|| {
+                        targets.first().map(|t| t.label.clone()).unwrap_or_default()
+                    });
+                let mut do_copy = false;
+                let mut do_cancel = false;
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("pack-copy-target")
+                        .selected_text(current_label)
+                        .show_ui(ui, |ui| {
+                            for t in &targets {
+                                ui.selectable_value(
+                                    &mut self.pack_transfer.pack_copy_chooser_sel,
+                                    Some(t.slot),
+                                    &t.label,
+                                );
+                            }
+                        });
+                    if ui.button("Copy").clicked() {
+                        do_copy = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        do_cancel = true;
+                    }
+                });
+                if do_cancel {
+                    self.pack_transfer.pack_copy_chooser_open = false;
+                }
+                if do_copy && let Some(target_slot) = self.pack_transfer.pack_copy_chooser_sel {
+                    self.pack_transfer.pack_copy_chooser_open = false;
+                    self.start_pack_transfer_copy(target_slot, now);
+                }
+            }
+        }
     }
     /// Render the import preview/apply modal (shown only for import phases, never for an
     /// export). May show pack titles; status text stays generic.
@@ -32240,6 +32437,337 @@ mod tests {
         let plan = session.pack_transfer.coord.plan().unwrap();
         assert_eq!(plan.to_install.len(), 1, "only beta is installable");
         assert_eq!(plan.failed, 1, "alpha timed out and was marked failed");
+    }
+    /// Feed the four export lists for an Account-mode collection, in the order the
+    /// coordinator requests them (installed regular, installed emoji, archived regular,
+    /// archived emoji). `regular`/`emoji` are `(installed, archived)` rows.
+    fn pt_feed_account_export(
+        session: &mut TelegramSession,
+        fake: &FakeClient,
+        regular: (Vec<serde_json::Value>, Vec<serde_json::Value>),
+        emoji: (Vec<serde_json::Value>, Vec<serde_json::Value>),
+    ) {
+        let extra = fake
+            .last_extra_of_type("getInstalledStickerSets")
+            .expect("installed regular request");
+        pt_feed(session, pt_list_reply(&extra, regular.0));
+        let extra = fake
+            .last_extra_of_type("getInstalledStickerSets")
+            .expect("installed emoji request");
+        pt_feed(session, pt_list_reply(&extra, emoji.0));
+        let extra = fake
+            .last_extra_of_type("getArchivedStickerSets")
+            .expect("archived regular request");
+        pt_feed(session, pt_list_reply(&extra, regular.1));
+        let extra = fake
+            .last_extra_of_type("getArchivedStickerSets")
+            .expect("archived emoji request");
+        pt_feed(session, pt_list_reply(&extra, emoji.1));
+    }
+    /// An Account-mode copy from a ready source, with the four lists populated, stages the
+    /// correct intent (right slot and ordered entries with archived flags), posts a generic
+    /// (name-free) notice, and leaves the lane idle.
+    #[test]
+    fn pack_copy_account_export_stages_intent_and_keeps_lane_idle() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        session.set_pack_copy_targets(vec![PackCopyTarget {
+            slot: 1,
+            label: "Account 1".to_string(),
+        }]);
+        session.start_pack_transfer_copy(1, Instant::now());
+        pt_feed_account_export(
+            &mut session,
+            &fake,
+            (
+                vec![pt_set_row(1, "aa", true, false, "stickerTypeRegular")],
+                vec![pt_set_row(2, "bb", false, true, "stickerTypeRegular")],
+            ),
+            (
+                vec![pt_set_row(3, "cc", true, false, "stickerTypeCustomEmoji")],
+                vec![pt_set_row(4, "dd", false, true, "stickerTypeCustomEmoji")],
+            ),
+        );
+        let intent = session.take_pack_copy().expect("intent staged");
+        assert_eq!(intent.target_slot, 1);
+        assert_eq!(intent.entries.len(), 4);
+        assert_eq!(
+            intent.entries,
+            vec![
+                pack_transfer::ImportEntry {
+                    kind: pack_transfer::PackKind::Stickers,
+                    name: "aa".into(),
+                    archived: false,
+                },
+                pack_transfer::ImportEntry {
+                    kind: pack_transfer::PackKind::Stickers,
+                    name: "bb".into(),
+                    archived: true,
+                },
+                pack_transfer::ImportEntry {
+                    kind: pack_transfer::PackKind::Emoji,
+                    name: "cc".into(),
+                    archived: false,
+                },
+                pack_transfer::ImportEntry {
+                    kind: pack_transfer::PackKind::Emoji,
+                    name: "dd".into(),
+                    archived: true,
+                },
+            ]
+        );
+        // The notice is generic: no pack names, titles or labels.
+        assert_eq!(
+            session.pack_transfer.notice.as_deref(),
+            Some("Sent 4 packs to the other account for review")
+        );
+        assert_eq!(
+            session.pack_transfer.coord.phase(),
+            pack_transfer::TransferPhase::Idle
+        );
+        assert!(session.pack_transfer.export.is_none());
+    }
+    /// An empty Account-mode collection stages no intent and posts "No packs to copy".
+    #[test]
+    fn pack_copy_account_export_empty_collection_no_intent() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        session.set_pack_copy_targets(vec![PackCopyTarget {
+            slot: 1,
+            label: "Account 1".to_string(),
+        }]);
+        session.start_pack_transfer_copy(1, Instant::now());
+        pt_feed_account_export(
+            &mut session,
+            &fake,
+            (Vec::new(), Vec::new()),
+            (Vec::new(), Vec::new()),
+        );
+        assert!(session.take_pack_copy().is_none());
+        assert_eq!(
+            session.pack_transfer.notice.as_deref(),
+            Some("No packs to copy")
+        );
+        assert_eq!(
+            session.pack_transfer.coord.phase(),
+            pack_transfer::TransferPhase::Idle
+        );
+        assert!(session.pack_transfer.export.is_none());
+    }
+    /// A ready target receiving a copy resolves each name with `searchStickerSet`, keeps an
+    /// archived entry archived, and leaves an already-installed one untouched.
+    #[test]
+    fn pack_copy_receive_on_ready_target_resolves_and_applies() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        session.receive_pack_copy(
+            vec![
+                pack_transfer::ImportEntry {
+                    kind: pack_transfer::PackKind::Stickers,
+                    name: "alpha".into(),
+                    archived: true,
+                },
+                pack_transfer::ImportEntry {
+                    kind: pack_transfer::PackKind::Stickers,
+                    name: "already".into(),
+                    archived: false,
+                },
+            ],
+            Instant::now(),
+        );
+        // The drawer opens on InstalledPacks and the modal title is the copy one.
+        assert_eq!(session.cloud_section, CloudSection::InstalledPacks);
+        assert!(session.drawer.open);
+        assert!(session.drawer.show_cloud);
+        assert_eq!(
+            session.pack_transfer.modal_title.as_deref(),
+            Some("Copy packs from another account")
+        );
+        assert!(session.pack_transfer.notice.is_none());
+        // One search per entry, issued lazily in input order: the first is alpha.
+        let searches = fake.sent_bodies_of_type("searchStickerSet");
+        assert_eq!(searches.len(), 1);
+        assert_eq!(searches[0]["name"], "alpha");
+        // Resolve alpha (not installed): this issues the next search for "already".
+        let extra = fake
+            .last_extra_of_type("searchStickerSet")
+            .expect("alpha search");
+        pt_feed(
+            &mut session,
+            pt_set_reply(
+                &extra,
+                5,
+                "Alpha",
+                "alpha",
+                false,
+                false,
+                "stickerTypeRegular",
+            ),
+        );
+        let searches = fake.sent_bodies_of_type("searchStickerSet");
+        assert_eq!(searches.len(), 2);
+        assert_eq!(searches[1]["name"], "already");
+        // Resolve already (installed).
+        let extra = fake
+            .last_extra_of_type("searchStickerSet")
+            .expect("already search");
+        pt_feed(
+            &mut session,
+            pt_set_reply(
+                &extra,
+                6,
+                "Already",
+                "already",
+                true,
+                false,
+                "stickerTypeRegular",
+            ),
+        );
+        assert_eq!(
+            session.pack_transfer.coord.phase(),
+            pack_transfer::TransferPhase::Preview
+        );
+        let plan = session.pack_transfer.coord.plan().unwrap();
+        assert_eq!(plan.to_install.len(), 1);
+        assert!(
+            plan.to_install[0].is_archived,
+            "the archived flag is kept from the source"
+        );
+        assert_eq!(plan.already_installed, 1);
+        // Apply: only the archived entry gets a changeStickerSet, with is_archived true.
+        session.begin_pack_transfer_apply(Instant::now());
+        let changes = fake.sent_bodies_of_type("changeStickerSet");
+        assert_eq!(
+            changes.len(),
+            1,
+            "already-installed sets must not be changed"
+        );
+        assert_eq!(changes[0]["is_installed"], true);
+        assert_eq!(changes[0]["is_archived"], true);
+        let change_extra = changes[0]["@extra"].as_str().unwrap().to_string();
+        pt_feed(
+            &mut session,
+            serde_json::json!({ "@type": "ok", "@extra": change_extra }),
+        );
+        assert_eq!(
+            session.pack_transfer.coord.phase(),
+            pack_transfer::TransferPhase::Finished
+        );
+    }
+    /// A busy target receiving a copy sends nothing and leaves its running transfer alone.
+    #[test]
+    fn pack_copy_receive_on_busy_target_sends_nothing() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        session.pack_transfer.paste_input = "https://t.me/addstickers/busy".to_string();
+        session.start_pack_transfer_import_links(Instant::now());
+        assert_eq!(
+            session.pack_transfer.coord.phase(),
+            pack_transfer::TransferPhase::Resolving
+        );
+        let searches_before = fake.sent_bodies_of_type("searchStickerSet").len();
+        session.receive_pack_copy(
+            vec![pack_transfer::ImportEntry {
+                kind: pack_transfer::PackKind::Stickers,
+                name: "x".into(),
+                archived: false,
+            }],
+            Instant::now(),
+        );
+        assert_eq!(
+            fake.sent_bodies_of_type("searchStickerSet").len(),
+            searches_before,
+            "a busy target must not issue any new search"
+        );
+        assert_eq!(
+            session.pack_transfer.coord.phase(),
+            pack_transfer::TransferPhase::Resolving
+        );
+        assert_eq!(
+            session.pack_transfer.notice.as_deref(),
+            Some("Finish the current pack transfer first")
+        );
+    }
+    /// A not-ready target receiving a copy sends nothing and posts the sign-in notice.
+    #[test]
+    fn pack_copy_receive_on_not_ready_target_sends_nothing() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        assert!(!session.favorites_ready(), "precondition: not ready");
+        let before = fake.sent.borrow().len();
+        session.receive_pack_copy(
+            vec![pack_transfer::ImportEntry {
+                kind: pack_transfer::PackKind::Stickers,
+                name: "x".into(),
+                archived: false,
+            }],
+            Instant::now(),
+        );
+        assert_eq!(fake.sent.borrow().len(), before);
+        assert!(fake.sent_bodies_of_type("searchStickerSet").is_empty());
+        assert_eq!(
+            session.pack_transfer.notice.as_deref(),
+            Some("Sign in to add packs")
+        );
+    }
+    /// `reset_pack_transfer` drops a pending copy intent and the chooser state.
+    #[test]
+    fn pack_copy_reset_drops_pending_intent_and_chooser() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        session.pack_transfer.pending_pack_copy = Some(PackCopyIntent {
+            target_slot: 1,
+            entries: vec![pack_transfer::ImportEntry {
+                kind: pack_transfer::PackKind::Stickers,
+                name: "aa".into(),
+                archived: false,
+            }],
+        });
+        session.pack_transfer.pack_copy_chooser_open = true;
+        session.pack_transfer.pack_copy_chooser_sel = Some(1);
+        session.pack_transfer.pack_copy_targets = vec![PackCopyTarget {
+            slot: 1,
+            label: "Account 1".into(),
+        }];
+        session.reset_pack_transfer();
+        assert!(session.take_pack_copy().is_none());
+        assert!(!session.pack_transfer.pack_copy_chooser_open);
+        assert_eq!(session.pack_transfer.pack_copy_chooser_sel, None);
+        // The host-refreshed target list is deliberately not cleared.
+        assert_eq!(session.pack_transfer.pack_copy_targets.len(), 1);
+    }
+    /// With an empty target list the copy action is not started: no chooser opens and no
+    /// export collection request is issued by rendering the pack-transfer UI.
+    #[test]
+    fn pack_copy_empty_target_list_cannot_start() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        session.set_pack_copy_targets(Vec::new());
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                session.pack_transfer_ui(ui, Instant::now());
+            });
+        });
+        assert!(session.pack_transfer.export.is_none());
+        assert!(
+            fake.sent_bodies_of_type("getInstalledStickerSets")
+                .is_empty()
+        );
+        assert!(!session.pack_transfer.pack_copy_chooser_open);
     }
     #[test]
     fn pack_transfer_wrong_type_resolutions_land_in_skip() {

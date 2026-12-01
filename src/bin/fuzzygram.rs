@@ -35,7 +35,7 @@ use telegram::privacy_prefs::{
     FilterAction, FilterRule, FilterScope, KeywordAlert, MAX_FILTERS, MAX_KEYWORD_ALERTS,
     MAX_PATTERN_CHARS, NotificationRedaction, PrivacyPrefs,
 };
-use telegram::session::TelegramSession;
+use telegram::session::{PackCopyTarget, TelegramSession};
 use telegram::settings_presets::{self, PresetsUi, SettingsSnapshot};
 use telegram::settings_search::{SettingsNav, SettingsSection};
 use telegram::startup::{self, LastOpened, StartupPrefs, StartupTarget};
@@ -1666,6 +1666,23 @@ struct TelegramApp {
     prefs_notice: Option<String>,
 }
 
+/// Whether a staged "copy packs to another account" `target` slot may be used as the
+/// destination for `source`. Dropped when it is the source's own slot, when no session
+/// exists for it, or when that session is not signed in.
+#[must_use]
+fn resolve_pack_copy_target(
+    source: u32,
+    target: u32,
+    exists: bool,
+    signed_in: bool,
+) -> Option<u32> {
+    if target == source || !exists || !signed_in {
+        None
+    } else {
+        Some(target)
+    }
+}
+
 impl TelegramApp {
     const THEME_KEY: &str = "telegram_theme";
     const SCALE_KEY: &str = "telegram_ui_scale";
@@ -2881,6 +2898,89 @@ impl TelegramApp {
             self.settings_open = true;
             self.settings_nav.selected_section = Some(SettingsSection::ProxyAndNetwork);
             self.settings_nav.query.clear();
+        }
+    }
+
+    /// Give every session the list of other accounts it may copy packs to. Only slots other
+    /// than the session's own, whose session exists and is signed in (auth ready), are
+    /// offered; the label is the exact text the account switcher shows. Called every frame
+    /// before the session UI runs. Never persisted.
+    fn sync_pack_copy_targets(&mut self) {
+        let slot_ids: Vec<u32> = self.sessions.keys().copied().collect();
+        // Snapshot readiness and labels before mutating any session, so no session is
+        // borrowed while another is being read.
+        let mut signed_in: HashMap<u32, bool> = HashMap::new();
+        let mut labels: HashMap<u32, String> = HashMap::new();
+        for slot in &slot_ids {
+            let ready = self
+                .sessions
+                .get(slot)
+                .is_some_and(|s| s.state.auth.is_ready());
+            signed_in.insert(*slot, ready);
+            if ready {
+                labels.insert(*slot, self.account_label(*slot));
+            }
+        }
+        let mut batch: Vec<(u32, Vec<PackCopyTarget>)> = Vec::new();
+        for source in &slot_ids {
+            let mut targets = Vec::new();
+            for other in &slot_ids {
+                if other == source {
+                    continue;
+                }
+                if signed_in.get(other).copied().unwrap_or(false) {
+                    let label = labels.get(other).cloned().unwrap_or_default();
+                    targets.push(PackCopyTarget {
+                        slot: *other,
+                        label,
+                    });
+                }
+            }
+            batch.push((*source, targets));
+        }
+        for (slot, targets) in batch {
+            if let Some(session) = self.sessions.get_mut(&slot) {
+                session.set_pack_copy_targets(targets);
+            }
+        }
+    }
+
+    /// Drain each session's staged "copy packs to another account" intent and dispatch it to
+    /// the target account. The target is resolved at apply time: if it is missing, equals the
+    /// source slot, or is not signed in, the intent is dropped and the source is told via a
+    /// generic notice. Otherwise the target receives the entries for its own
+    /// resolve -> preview -> confirm -> apply import, and the app switches to that account so
+    /// the preview is visible.
+    fn sync_pack_copies(&mut self, now: Instant) {
+        let source_slots: Vec<u32> = self.sessions.keys().copied().collect();
+        for source in source_slots {
+            let intent = self
+                .sessions
+                .get_mut(&source)
+                .and_then(TelegramSession::take_pack_copy);
+            let Some(intent) = intent else {
+                continue;
+            };
+            let exists = self.sessions.contains_key(&intent.target_slot);
+            let signed_in = self
+                .sessions
+                .get(&intent.target_slot)
+                .is_some_and(|s| s.state.auth.is_ready());
+            match resolve_pack_copy_target(source, intent.target_slot, exists, signed_in) {
+                Some(target) => {
+                    if let Some(dest) = self.sessions.get_mut(&target) {
+                        dest.receive_pack_copy(intent.entries, now);
+                    }
+                    if self.registry.active() != target {
+                        self.switch_account(target);
+                    }
+                }
+                None => {
+                    if let Some(src) = self.sessions.get_mut(&source) {
+                        src.set_pack_transfer_notice("That account isn't available");
+                    }
+                }
+            }
         }
     }
 
@@ -4802,6 +4902,11 @@ impl eframe::App for TelegramApp {
         self.tick_proxy_all();
         self.process_notifications(ctx);
         self.check_open_proxy_settings();
+        // Give every session the list of other signed-in accounts it may copy packs to, then
+        // dispatch any copy intents before the session UI runs so the target's preview is
+        // visible after any account switch.
+        self.sync_pack_copy_targets();
+        self.sync_pack_copies(now);
         // Startup resolution (once per incarnation) must run before last-opened is
         // recorded, so `record_last_opened` only sees a slot whose startup target is
         // already applied (and never records the initial Main/no-chat state).
@@ -5466,6 +5571,19 @@ mod tests {
         assert_eq!(app.sessions.get(&1).unwrap().selected_chat, Some(9));
         assert_eq!(app.sessions.get(&2).unwrap().selected_chat, None);
         assert_eq!(app.account_label(1), "Account 1");
+    }
+
+    #[test]
+    fn resolve_pack_copy_target_rejects_missing_self_and_unavailable() {
+        use super::resolve_pack_copy_target;
+        // The source copying to its own slot.
+        assert_eq!(resolve_pack_copy_target(0, 0, true, true), None);
+        // A slot with no session.
+        assert_eq!(resolve_pack_copy_target(0, 1, false, true), None);
+        // A session that is not signed in.
+        assert_eq!(resolve_pack_copy_target(0, 1, true, false), None);
+        // A valid target.
+        assert_eq!(resolve_pack_copy_target(0, 1, true, true), Some(1));
     }
 
     #[test]
