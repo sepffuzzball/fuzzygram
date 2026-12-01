@@ -127,6 +127,9 @@ pub mod link_media;
 /// Local-only chat pins and hidden chats per account.
 pub mod local_chats;
 mod lru_map;
+/// Pure conversion of a message's rich text into standard Markdown for clipboard copy.
+/// Side-effect free; never logs.
+pub mod markdown_copy;
 pub mod media;
 /// Original-attachment resolution and the pure bulk export engine for the
 /// Shared-media panel: decides what the host must download/copy, owns download

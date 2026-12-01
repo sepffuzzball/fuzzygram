@@ -177,7 +177,7 @@ fn utf16_len(s: &str) -> usize {
 /// When `target` falls in the middle of a surrogate pair, `prefer_after` decides the
 /// direction: `false` snaps to the start of the code point, `true` to its end. This
 /// guarantees the returned offset is a valid `&str` index (never a panic).
-fn u16_to_byte(s: &str, target: usize, prefer_after: bool) -> usize {
+pub(crate) fn u16_to_byte(s: &str, target: usize, prefer_after: bool) -> usize {
     if target == 0 {
         return 0;
     }

@@ -122,6 +122,9 @@ pub struct Selection {
     chat: Option<i64>,
     ids: Vec<i64>,
     set: HashSet<i64>,
+    /// The `(chat_id, message_id)` last toggled by a plain click, used as the
+    /// shift-click range anchor. Cleared whenever the selection is cleared.
+    anchor: Option<(i64, i64)>,
 }
 
 impl Default for Selection {
@@ -138,6 +141,7 @@ impl Selection {
             chat: None,
             ids: Vec::new(),
             set: HashSet::new(),
+            anchor: None,
         }
     }
 
@@ -176,10 +180,12 @@ impl Selection {
         self.chat = None;
         self.ids.clear();
         self.set.clear();
+        self.anchor = None;
     }
 
     /// Toggle `message_id` in the selection for `chat_id`. If the caller switches
-    /// chats, the prior selection is cleared first (chat-scoped).
+    /// chats, the prior selection is cleared first (chat-scoped). The toggled id
+    /// becomes the shift-click range anchor.
     pub fn toggle(&mut self, chat_id: i64, message_id: i64) {
         self.rescope(chat_id);
         if self.set.contains(&message_id) {
@@ -187,11 +193,13 @@ impl Selection {
         } else if self.ids.len() < MAX_SELECTION {
             self.insert(message_id);
         }
+        self.anchor = Some((chat_id, message_id));
     }
 
     /// Add every id in the inclusive range `[from, to]` (order-insensitive),
     /// bounded by [`MAX_SELECTION`]. The selection is re-scoped to `chat_id`.
-    /// Used only by tests today (shift-click range selection is not yet wired).
+    /// A test-only convenience: runtime shift-click range selection goes through
+    /// [`Selection::add_range`].
     #[cfg(test)]
     pub fn select_range(&mut self, chat_id: i64, from: i64, to: i64) {
         self.rescope(chat_id);
@@ -202,6 +210,36 @@ impl Selection {
                 self.insert(id);
             }
             id = id.saturating_add(1);
+        }
+    }
+
+    /// The `(chat_id, message_id)` range anchor, if a plain click has set one. The
+    /// anchor persists as long as the selection is not cleared.
+    #[must_use]
+    pub fn anchor(&self) -> Option<(i64, i64)> {
+        self.anchor
+    }
+
+    /// Set the shift-click range anchor for `chat_id` to `message_id`. The selection is
+    /// re-scoped to `chat_id` first, so a selection belonging to another chat is never kept
+    /// under a new chat id.
+    pub fn set_anchor(&mut self, chat_id: i64, message_id: i64) {
+        self.rescope(chat_id);
+        self.anchor = Some((chat_id, message_id));
+    }
+
+    /// Add every id in `ids` (assumed already in display order) to the selection,
+    /// re-scoped to `chat_id`, respecting [`MAX_SELECTION`]. Existing ids are kept.
+    /// A range click only ever adds; it never deselects.
+    pub fn add_range(&mut self, chat_id: i64, ids: &[i64]) {
+        self.rescope(chat_id);
+        for &id in ids {
+            if self.ids.len() >= MAX_SELECTION {
+                break;
+            }
+            if !self.set.contains(&id) {
+                self.insert(id);
+            }
         }
     }
 
@@ -682,6 +720,10 @@ pub struct Moderation {
     /// Whether the user clicked "Copy" on the selection bar (a host-side clipboard action;
     /// it produces no TDLib request). Cleared by [`take_copy_requested`](Self::take_copy_requested).
     copy_requested: bool,
+    /// Whether the user clicked "Copy as Markdown" on the selection bar (a host-side
+    /// clipboard action; no TDLib request). Cleared by
+    /// [`take_copy_markdown_requested`](Self::take_copy_markdown_requested).
+    markdown_copy_requested: bool,
     sender_steps: Vec<(SenderStep, StepStatus)>,
     slow_mode_error: Option<String>,
     /// Rects of the buttons the last selection-bar render produced (tests/positioning).
@@ -716,6 +758,7 @@ impl Moderation {
             bulk_verify: None,
             forward_requested: false,
             copy_requested: false,
+            markdown_copy_requested: false,
             sender_steps: Vec::new(),
             slow_mode_error: None,
             bar_rects: Vec::new(),
@@ -1279,6 +1322,19 @@ impl Moderation {
         std::mem::take(&mut self.copy_requested)
     }
 
+    /// Record that the user clicked "Copy as Markdown" on the selection bar.
+    pub fn request_copy_markdown(&mut self) {
+        self.markdown_copy_requested = true;
+    }
+
+    /// Whether a "Copy as Markdown" request was made since the last call, clearing
+    /// the flag. The host should read this after rendering the selection bar and
+    /// copy the selection's Markdown to the system clipboard (no TDLib request).
+    #[must_use]
+    pub fn take_copy_markdown_requested(&mut self) -> bool {
+        std::mem::take(&mut self.markdown_copy_requested)
+    }
+
     // --------------------------------------------------------- correlation
 
     /// Process a raw reply tagged `fzmo`. Foreign tokens and stale epochs are
@@ -1544,9 +1600,19 @@ pub fn show_selection_bar(
     moderation: &mut Moderation,
     caps: &SelectionCaps,
     forwardable: bool,
+    copyable: bool,
+    markdown_copyable: bool,
 ) -> Vec<Cmd> {
     let mut rects = Vec::new();
-    let cmds = selection_bar(ui, moderation, caps, forwardable, &mut rects);
+    let cmds = selection_bar(
+        ui,
+        moderation,
+        caps,
+        forwardable,
+        copyable,
+        markdown_copyable,
+        &mut rects,
+    );
     moderation.bar_rects = rects;
     cmds
 }
@@ -1556,6 +1622,8 @@ fn selection_bar(
     moderation: &mut Moderation,
     caps: &SelectionCaps,
     forwardable: bool,
+    copyable: bool,
+    markdown_copyable: bool,
     rects: &mut Vec<egui::Rect>,
 ) -> Vec<Cmd> {
     rects.clear();
@@ -1615,10 +1683,18 @@ fn selection_bar(
                         }
                     }
                 }
-                let copy = ui.add_enabled(!empty, egui::Button::new("Copy"));
+                let copy = ui.add_enabled(!empty && copyable, egui::Button::new("Copy"));
                 rects.push(copy.rect);
                 if copy.clicked() {
                     moderation.request_copy();
+                }
+                let copy_md = ui.add_enabled(
+                    !empty && markdown_copyable,
+                    egui::Button::new("Copy as Markdown"),
+                );
+                rects.push(copy_md.rect);
+                if copy_md.clicked() {
+                    moderation.request_copy_markdown();
                 }
                 // Secret chats fail closed: ephemeral content isn't forwardable,
                 // so the bulk forward affordance is disabled for them.
@@ -1812,6 +1888,23 @@ mod tests {
         assert!(s.is_empty());
         assert_eq!(s.chat(), None);
         assert_eq!(s.count(), 0);
+        assert_eq!(s.anchor(), None);
+    }
+
+    #[test]
+    fn selection_add_range_respects_max_selection() {
+        let mut s = Selection::new();
+        for i in 0..(MAX_SELECTION / 2) {
+            s.toggle(5, i as i64);
+        }
+        assert_eq!(s.count(), MAX_SELECTION / 2);
+        // A range larger than the remaining capacity keeps only up to MAX_SELECTION.
+        let window: Vec<i64> = (0..(MAX_SELECTION as i64 + 100)).collect();
+        s.add_range(25, &window);
+        assert_eq!(s.count(), MAX_SELECTION);
+        assert_eq!(s.chat(), Some(25));
+        assert_eq!(s.ids().first().copied(), Some(0));
+        assert_eq!(s.ids().last().copied(), Some((MAX_SELECTION - 1) as i64));
     }
 
     // ------------------------------------------------------- request builders
@@ -2671,7 +2764,7 @@ mod tests {
         let mut out = (Vec::new(), Vec::new());
         let _ = ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                out.0 = show_selection_bar(ui, moderation, &caps, true);
+                out.0 = show_selection_bar(ui, moderation, &caps, true, true, true);
             });
         });
         out.1 = moderation.bar_rects().to_vec();
@@ -2707,8 +2800,8 @@ mod tests {
         assert!(cmds.is_empty());
         assert_eq!(
             m.bar_rects().len(),
-            4,
-            "Delete, Copy, Forward…, Clear buttons"
+            5,
+            "Delete, Copy, Copy as Markdown, Forward…, Clear buttons"
         );
     }
 
@@ -2725,7 +2818,7 @@ mod tests {
         // First pass: click the "Delete" button (index 0) — this issues `getMessageProperties`
         // probes, not a deletion.
         let (_cmds, rects) = render_bar(&ctx, screen, vec![], &mut m, SelectionCaps::all());
-        assert_eq!(rects.len(), 4);
+        assert_eq!(rects.len(), 5);
         let (cmds, _) = render_bar(
             &ctx,
             screen,

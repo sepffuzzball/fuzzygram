@@ -15099,23 +15099,175 @@ impl TelegramSession {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
     }
-    /// The concatenated text of the currently selected messages (in id order), one per line,
-    /// used by the selection bar's "Copy" action. Unknown/removed messages are skipped.
+    /// The selected message ids in the chat's display (timeline) order for the selection's
+    /// chat and the current topic scope (`forum_selected_topic`), which is the order a user
+    /// reads and therefore the order the copy output must follow. Ids present in that display
+    /// order are yielded in it; any selected id the display order does not contain (a service
+    /// notice, or a message outside the current paging window) is appended in ascending id
+    /// order as a fallback.
+    fn selected_ids_in_display_order(&self, sel_chat: i64, topic: Option<i32>) -> Vec<i64> {
+        let selected: HashSet<i64> = self.moderation.selection().ids().into_iter().collect();
+        let order = self.selectable_ids(sel_chat, topic);
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for id in order {
+            if selected.contains(&id) && seen.insert(id) {
+                out.push(id);
+            }
+        }
+        let mut rest: Vec<i64> = selected
+            .into_iter()
+            .filter(|id| !seen.contains(id))
+            .collect();
+        rest.sort_unstable();
+        out.extend(rest);
+        out
+    }
+
+    /// The concatenated text of the currently selected messages (in the chat's display order),
+    /// one per line, used by the selection bar's "Copy" action. Only messages that fail the
+    /// copy gate (or are not in the local store) are skipped; a media message with an empty
+    /// caption still contributes its friendly label.
     fn selection_copy_text(&self, chat_id: i64) -> String {
         let sel_chat = self.moderation.selection().chat().unwrap_or(chat_id);
-        self.moderation
-            .selection()
-            .ids()
-            .iter()
+        self.selected_ids_in_display_order(sel_chat, self.forum_selected_topic)
+            .into_iter()
             .filter_map(|id| {
-                self.state
+                let m = self
+                    .state
                     .messages
                     .get(&sel_chat)
-                    .and_then(|b| b.get(id))
-                    .map(friendly_content)
+                    .and_then(|b| b.get(&id))?;
+                if !self.message_copy_allowed(m) {
+                    return None;
+                }
+                Some(friendly_content(m))
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// The Markdown of the currently selected messages (in the chat's display order),
+    /// separated by a blank line, used by the selection bar's "Copy as Markdown" action.
+    /// Messages that fail the copy gate, are not real text (`ContentKind::Text`), or have
+    /// empty text are skipped: a media message with an empty caption is not Markdown content.
+    fn selection_copy_markdown(&self, chat_id: i64) -> String {
+        let sel_chat = self.moderation.selection().chat().unwrap_or(chat_id);
+        self.selected_ids_in_display_order(sel_chat, self.forum_selected_topic)
+            .into_iter()
+            .filter_map(|id| {
+                let m = self
+                    .state
+                    .messages
+                    .get(&sel_chat)
+                    .and_then(|b| b.get(&id))?;
+                if !self.markdown_copyable_message(m) {
+                    return None;
+                }
+                Some(super::markdown_copy::to_markdown(&m.text, &m.entities))
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
+    /// Whether a message's text may be copied as Markdown: it must pass the copy gate, be real
+    /// user text (a text message or a media caption), and have non-empty text. A media message
+    /// with an empty caption (a `ContentKind::NonText` proxy label) is excluded.
+    fn markdown_copyable_message(&self, m: &Message) -> bool {
+        self.message_copy_allowed(m) && m.content_kind == ContentKind::Text && !m.text.is_empty()
+    }
+
+    /// Whether any currently selected message passes the copy gate. Used to enable the plain
+    /// "Copy" action (which may still include a friendly label for media with no caption).
+    fn selection_copyable(&self, chat_id: i64) -> bool {
+        let sel_chat = self.moderation.selection().chat().unwrap_or(chat_id);
+        self.moderation.selection().ids().iter().any(|id| {
+            self.state
+                .messages
+                .get(&sel_chat)
+                .and_then(|b| b.get(id))
+                .is_some_and(|m| self.message_copy_allowed(m))
+        })
+    }
+
+    /// Whether any currently selected message passes the copy gate and has real Markdown text
+    /// (a text message or media caption, non-empty). Used to enable "Copy as Markdown".
+    fn selection_markdown_copyable(&self, chat_id: i64) -> bool {
+        let sel_chat = self.moderation.selection().chat().unwrap_or(chat_id);
+        self.moderation.selection().ids().iter().any(|id| {
+            self.state
+                .messages
+                .get(&sel_chat)
+                .and_then(|b| b.get(id))
+                .is_some_and(|m| self.markdown_copyable_message(m))
+        })
+    }
+
+    /// Whether a message's text may be copied to the clipboard. Fails closed: `false` for a
+    /// secret chat, a chat/message with protected content, or a message whose content is
+    /// hidden by a privacy filter or the SFW gate. Used by every copy path (per-message menu
+    /// and the selection bar).
+    fn message_copy_allowed(&self, m: &Message) -> bool {
+        if self.chat_is_secret(m.chat_id) {
+            return false;
+        }
+        if m.media_gate.protected_content {
+            return false;
+        }
+        let verdict = self.filter_verdict_for(m);
+        if verdict == FilterVerdict::Hide {
+            return false;
+        }
+        if verdict == FilterVerdict::Conceal && !self.filter_revealed.contains(&(m.chat_id, m.id)) {
+            return false;
+        }
+        if self.sfw_msg_concealed(m) {
+            return false;
+        }
+        true
+    }
+
+    /// The ids of the selectable messages currently displayed for `chat_id`/`topic` in
+    /// display order. Selectable means the same set that can be ticked today: a real remote
+    /// message (id > 0) that is not a service notice, within the given topic/thread scope.
+    fn selectable_ids(&self, chat_id: i64, topic: Option<i32>) -> Vec<i64> {
+        self.timeline_messages(chat_id, topic)
+            .into_iter()
+            .filter_map(|d| match d {
+                DisplayMsg::Remote(m) if m.id > 0 && m.service_notice.is_none() => Some(m.id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Handle a click on a selection checkbox (or the context-menu Select): a plain click
+    /// toggles, while a shift-click with an anchor in the same chat adds the loaded selectable
+    /// range between the anchor and the clicked message. A range click only ever adds.
+    fn moderation_toggle(
+        &mut self,
+        chat_id: i64,
+        message_id: i64,
+        topic: Option<i32>,
+        shift: bool,
+    ) {
+        if shift
+            && let Some((achat, aid)) = self.moderation.selection().anchor()
+            && achat == chat_id
+        {
+            let order = self.selectable_ids(chat_id, topic);
+            let ids = range_ids(&order, aid, message_id);
+            if ids.is_empty() {
+                // Anchor (or clicked) is not in this scope: act as a plain toggle.
+                self.moderation.selection_mut().toggle(chat_id, message_id);
+            } else {
+                self.moderation.selection_mut().add_range(chat_id, &ids);
+                self.moderation
+                    .selection_mut()
+                    .set_anchor(chat_id, message_id);
+            }
+        } else {
+            self.moderation.selection_mut().toggle(chat_id, message_id);
+        }
     }
     fn moderation_bar_ui(&mut self, ui: &mut egui::Ui, chat_id: i64) {
         if !self.moderation_selecting {
@@ -15143,13 +15295,31 @@ impl TelegramSession {
         // never confirm against a changed set, then render the bar (which drives the verification
         // and the confirm against the server-authoritative `getMessageProperties` result).
         self.moderation.sync_bulk_delete_selection();
-        let cmds =
-            super::moderation::show_selection_bar(ui, &mut self.moderation, &caps, forwardable);
+        // Copy is enabled when any selected message passes the copy gate; "Copy as Markdown"
+        // additionally requires real, non-empty text content.
+        let copyable = self.selection_copyable(chat_id);
+        let markdown_copyable = self.selection_markdown_copyable(chat_id);
+        let cmds = super::moderation::show_selection_bar(
+            ui,
+            &mut self.moderation,
+            &caps,
+            forwardable,
+            copyable,
+            markdown_copyable,
+        );
         self.dispatch_moderation_commands(cmds);
         // A "Copy" click is a host-side clipboard action (no TDLib request): copy the
         // concatenated text of the selected messages to the system clipboard.
         if self.moderation.take_copy_requested() {
             let text = self.selection_copy_text(chat_id);
+            if !text.is_empty() {
+                ui.ctx().copy_text(text);
+            }
+        }
+        // A "Copy as Markdown" click is likewise host-side: copy the Markdown of the
+        // selected messages (in timeline order, blank-line separated).
+        if self.moderation.take_copy_markdown_requested() {
+            let text = self.selection_copy_markdown(chat_id);
             if !text.is_empty() {
                 ui.ctx().copy_text(text);
             }
@@ -20856,7 +21026,8 @@ impl TelegramSession {
                         let mut flag = selected;
                         let cb = ui.checkbox(&mut flag, "");
                         if cb.changed() {
-                            self.moderation.selection_mut().toggle(m.chat_id, m.id);
+                            let shift = ui.input(|i| i.modifiers.shift);
+                            self.moderation_toggle(m.chat_id, m.id, m.topic_id, shift);
                         }
                         let b = if m.is_outgoing {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
@@ -21698,6 +21869,20 @@ impl TelegramSession {
                     egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "React")
                 });
             }
+            // Copy the message text to the clipboard. Offered for a real, non-pending
+            // message whose text is non-empty and that passes the copy gate (not a secret
+            // chat, not protected content, and not hidden by a privacy filter/SFW gate).
+            if copy_menu_available(m) && self.message_copy_allowed(m) {
+                if ui.button("Copy text").clicked() {
+                    ui.ctx().copy_text(m.text.clone());
+                    ui.close();
+                }
+                if ui.button("Copy as Markdown").clicked() {
+                    ui.ctx()
+                        .copy_text(super::markdown_copy::to_markdown(&m.text, &m.entities));
+                    ui.close();
+                }
+            }
             if let Some(media) = &m.media
                 && let Some(drag) = Self::connected_drag(m, media, self.epoch)
             {
@@ -21756,7 +21941,10 @@ impl TelegramSession {
                 let label = if selected { "Deselect" } else { "Select" };
                 if ui.button(label).clicked() {
                     self.moderation_selecting = true;
-                    self.moderation.selection_mut().toggle(m.chat_id, m.id);
+                    // A shift-click on "Select" also expands the chat-scoped range anchored at
+                    // the last plain toggle (never deselects).
+                    let shift = ui.input(|i| i.modifiers.shift);
+                    self.moderation_toggle(m.chat_id, m.id, m.topic_id, shift);
                     ui.close();
                 }
             }
@@ -24837,6 +25025,28 @@ fn first_link_url(m: &Message) -> Option<String> {
         }
         _ => None,
     })
+}
+
+/// Whether the per-message "Copy text" / "Copy as Markdown" menu items may be offered:
+/// only for a real, non-pending message whose text (or caption) is non-empty. The privacy
+/// gate (secret/protected/filter-hidden) is applied separately by the caller.
+fn copy_menu_available(m: &Message) -> bool {
+    m.id > 0 && !m.text.is_empty()
+}
+
+/// The ids strictly between the anchor and the clicked message in `order`, inclusive and in
+/// display order, or an empty Vec when either id is absent from `order`. Handles either
+/// direction. Used only by the shift-click range selection (it never deselects).
+fn range_ids(order: &[i64], anchor: i64, clicked: i64) -> Vec<i64> {
+    let apos = order.iter().position(|&id| id == anchor);
+    let cpos = order.iter().position(|&id| id == clicked);
+    match (apos, cpos) {
+        (Some(a), Some(c)) => {
+            let (lo, hi) = if a <= c { (a, c) } else { (c, a) };
+            order[lo..=hi].to_vec()
+        }
+        _ => Vec::new(),
+    }
 }
 
 fn friendly_content(m: &Message) -> String {
@@ -28526,10 +28736,13 @@ mod tests {
         session.moderation.selection_mut().toggle(-8, 2);
         assert_eq!(session.moderation.selection().count(), 1);
         assert_eq!(session.moderation.selection().chat(), Some(-8));
-        // Switching to another chat clears the chat-scoped selection and selection mode.
+        assert_eq!(session.moderation.selection().anchor(), Some((-8, 2)));
+        // Switching to another chat clears the chat-scoped selection, selection mode and
+        // the shift-click range anchor.
         session.open_chat(-9);
         assert!(session.moderation.selection().is_empty());
         assert_eq!(session.moderation.selection().chat(), None);
+        assert_eq!(session.moderation.selection().anchor(), None);
         assert!(!session.moderation_selecting);
     }
     /// In selection mode, an Escape key exits selection mode and drops the selection.
@@ -28569,6 +28782,11 @@ mod tests {
             "Esc must exit selection mode"
         );
         assert!(session.moderation.selection().is_empty());
+        assert_eq!(
+            session.moderation.selection().anchor(),
+            None,
+            "Esc must also clear the shift-click range anchor"
+        );
     }
     /// Bulk delete is verified server-side before the confirm is armed: clicking Delete issues
     /// `getMessageProperties` probes, not the deletion, and the armed scope reflects the server's
@@ -28634,6 +28852,239 @@ mod tests {
         session.moderation.selection_mut().toggle(5, 11);
         let text = session.selection_copy_text(5);
         assert_eq!(text, "hello\nworld");
+    }
+    /// The selection bar's "Copy as Markdown" action returns the Markdown of the selected
+    /// messages in timeline (display) order, separated by a blank line - never in the order
+    /// the messages were toggled.
+    #[test]
+    fn selection_copy_markdown_uses_timeline_order_not_toggle_order() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        // Toggle the later message first: output must still be timeline order (10 then 11).
+        session.moderation.selection_mut().toggle(5, 11);
+        session.moderation.selection_mut().toggle(5, 10);
+        let markdown = session.selection_copy_markdown(5);
+        assert_eq!(markdown, "hello\n\nworld");
+    }
+    /// The plain "Copy" action skips only messages that fail the copy gate (or are missing);
+    /// it never skips a message just for having empty text. A gated message is skipped from
+    /// both copy paths, and an empty-text message contributes only to the plain Copy (as an
+    /// empty line), never to "Copy as Markdown".
+    #[test]
+    fn selection_copy_skips_only_gated_messages() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        // Protect message 11 and add an empty-text message 13.
+        if let Some(m) = session
+            .state
+            .messages
+            .get_mut(&5)
+            .and_then(|b| b.get_mut(&11))
+        {
+            m.media_gate.protected_content = true;
+        }
+        session.apply(TgEvent::NewMessage(text_message(13, 5, false, "")));
+        session.moderation.selection_mut().toggle(5, 10);
+        session.moderation.selection_mut().toggle(5, 11);
+        session.moderation.selection_mut().toggle(5, 13);
+        assert!(
+            session.selection_copyable(5),
+            "message 10 is still copyable"
+        );
+        assert!(
+            session.selection_markdown_copyable(5),
+            "message 10 has real non-empty text"
+        );
+        // Plain Copy keeps the empty-text message 13 (an empty line) and drops gated 11.
+        assert_eq!(session.selection_copy_text(5), "hello\n");
+        // "Copy as Markdown" drops gated 11 and empty-text 13, keeping only real text.
+        assert_eq!(session.selection_copy_markdown(5), "hello");
+        // Protect message 10 too: only the empty-text message 13 passes the gate, so plain Copy
+        // stays enabled (it is the gate that matters) but "Copy as Markdown" has nothing.
+        if let Some(m) = session
+            .state
+            .messages
+            .get_mut(&5)
+            .and_then(|b| b.get_mut(&10))
+        {
+            m.media_gate.protected_content = true;
+        }
+        assert!(
+            session.selection_copyable(5),
+            "message 13 passes the gate even with empty text, so plain Copy stays available"
+        );
+        assert!(
+            !session.selection_markdown_copyable(5),
+            "no selected message is real Markdown text"
+        );
+        assert_eq!(session.selection_copy_text(5), "");
+        assert_eq!(session.selection_copy_markdown(5), "");
+    }
+    /// The copy gate fails closed for a secret chat, protected content, and filter-concealed or
+    /// filter-hidden text, while a regular message (and any outgoing message) stays copyable.
+    #[test]
+    fn message_copy_allowed_gates_secret_protected_and_filtered() {
+        use crate::telegram::privacy_prefs::{FilterAction, FilterRule, FilterScope};
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        let m11 = text_message(11, 5, false, "world");
+        assert!(
+            session.message_copy_allowed(&m11),
+            "a plain message must be copyable"
+        );
+        // A secret chat is never copyable (fail closed).
+        session.apply(secret_chat(6, 42, 5));
+        assert!(session.chat_is_secret(6), "seed must create a secret chat");
+        let secret = text_message(20, 6, false, "s3cr3t");
+        assert!(
+            !session.message_copy_allowed(&secret),
+            "secret chat content is never copied"
+        );
+        // Protected content is never copyable.
+        let mut protected = text_message(21, 5, false, "guarded");
+        protected.media_gate.protected_content = true;
+        assert!(
+            !session.message_copy_allowed(&protected),
+            "protected content is never copied"
+        );
+        // A Conceal rule hides the text until the user reveals it.
+        let mut prefs = crate::telegram::privacy_prefs::PrivacyPrefs::default();
+        prefs.filters.push(FilterRule {
+            id: 1,
+            scope: FilterScope::Global,
+            pattern: "world".to_string(),
+            is_regex: false,
+            case_sensitive: false,
+            action: FilterAction::Conceal,
+            enabled: true,
+        });
+        session.set_privacy(std::sync::Arc::new(prefs));
+        assert!(
+            !session.message_copy_allowed(&m11),
+            "concealed-and-unrevealed text is not copyable"
+        );
+        session.filter_revealed.insert((5, 11));
+        assert!(
+            session.message_copy_allowed(&m11),
+            "a user-revealed concealed message becomes copyable"
+        );
+        // A Hide rule also hides it; outgoing content always shows through.
+        let mut prefs_hide = crate::telegram::privacy_prefs::PrivacyPrefs::default();
+        prefs_hide.filters.push(FilterRule {
+            id: 2,
+            scope: FilterScope::Global,
+            pattern: "world".to_string(),
+            is_regex: false,
+            case_sensitive: false,
+            action: FilterAction::Hide,
+            enabled: true,
+        });
+        session.set_privacy(std::sync::Arc::new(prefs_hide));
+        assert!(
+            !session.message_copy_allowed(&m11),
+            "hide-filtered text is not copyable"
+        );
+        let outgoing = text_message(10, 5, true, "world");
+        assert!(
+            session.message_copy_allowed(&outgoing),
+            "outgoing content is never filter-hidden"
+        );
+    }
+    /// A plain click records the range anchor; a shift-click with a same-chat anchor adds the
+    /// contiguous selectable range between the anchor and the clicked message (never deselects).
+    #[test]
+    fn moderation_toggle_shift_click_adds_contiguous_range() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        for (id, text) in [(12, "m12"), (13, "m13"), (14, "m14")] {
+            session.apply(TgEvent::NewMessage(text_message(id, 5, false, text)));
+        }
+        // Plain click sets the anchor at 10.
+        session.moderation_toggle(5, 10, None, false);
+        assert!(session.moderation.selection().contains(10));
+        // Shift-click at 13 expands the range 10..13 inclusive, in timeline order.
+        session.moderation_toggle(5, 13, None, true);
+        assert_eq!(session.moderation.selection().ids(), vec![10, 11, 12, 13]);
+        assert_eq!(session.moderation.selection().anchor(), Some((5, 13)));
+        // A range click never deselects: re-shift-clicking moves the anchor but keeps the set.
+        session.moderation_toggle(5, 13, None, true);
+        assert_eq!(session.moderation.selection().count(), 4);
+    }
+    /// With no recorded anchor, a shift-click falls back to a plain toggle (it never tries to
+    /// build a range), and the toggled id becomes the new anchor.
+    #[test]
+    fn moderation_toggle_shift_click_without_anchor_is_plain_toggle() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        assert_eq!(session.moderation.selection().anchor(), None);
+        session.moderation_toggle(5, 11, None, true);
+        assert!(session.moderation.selection().contains(11));
+        assert_eq!(session.moderation.selection().count(), 1);
+        assert_eq!(session.moderation.selection().anchor(), Some((5, 11)));
+    }
+    /// A media message with an empty caption carries only a NonText proxy label: the plain
+    /// "Copy" action emits that friendly label (it does not skip empty text), while "Copy as
+    /// Markdown" excludes it because it is not real user text.
+    #[test]
+    fn selection_copy_media_with_empty_caption_is_label_only() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        let mut media = text_message(12, 5, false, "");
+        media.content_kind = ContentKind::NonText;
+        media.text = "messagePhoto".to_string();
+        session.apply(TgEvent::NewMessage(media));
+        session.moderation.selection_mut().toggle(5, 12);
+        assert!(
+            session.selection_copyable(5),
+            "the media message passes the copy gate"
+        );
+        assert!(
+            !session.selection_markdown_copyable(5),
+            "a NonText proxy label is not real Markdown text"
+        );
+        assert_eq!(session.selection_copy_text(5), "📷 Photo");
+        assert_eq!(session.selection_copy_markdown(5), "");
+    }
+    /// The pure range helper is inclusive and order-insensitive, and returns empty when either
+    /// endpoint is not in the display order (the caller then falls back to a plain toggle).
+    #[test]
+    fn range_ids_is_inclusive_and_order_insensitive() {
+        let order = vec![10, 11, 12, 13, 14];
+        assert_eq!(range_ids(&order, 10, 13), vec![10, 11, 12, 13]);
+        assert_eq!(range_ids(&order, 13, 10), vec![10, 11, 12, 13]);
+        assert_eq!(range_ids(&order, 12, 12), vec![12]);
+        assert_eq!(range_ids(&order, 14, 10), vec![10, 11, 12, 13, 14]);
+        assert!(
+            range_ids(&order, 10, 99).is_empty(),
+            "an unknown clicked id must yield no range"
+        );
+        assert!(
+            range_ids(&order, 99, 10).is_empty(),
+            "an unknown anchor id must yield no range"
+        );
+    }
+    /// "Copy text" / "Copy as Markdown" are only offered for a real, non-pending message with
+    /// non-empty text (the privacy gate is applied separately by the caller).
+    #[test]
+    fn copy_menu_available_requires_real_nonempty_text() {
+        let m = text_message(10, 5, true, "hello");
+        assert!(copy_menu_available(&m));
+        let empty = text_message(10, 5, true, "");
+        assert!(!copy_menu_available(&empty));
+        let pending = text_message(0, 5, true, "hi");
+        assert!(!copy_menu_available(&pending));
     }
     /// An egui smoke test of the measure bar: rendering the chat-scoped selection bar with a
     /// non-empty selection does not panic and the Delete/Forward/Clear affordances are offered.
