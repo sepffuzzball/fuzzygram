@@ -45,11 +45,12 @@
 
 use serde_json::Value;
 
-/// Hard cap on a single safe document download/transfer, in bytes (256 MiB).
+/// Hard cap on a single safe document download/transfer, in bytes (4 GiB).
 ///
-/// A document at or below this is considered safe to copy in one shot; anything larger
-/// is flagged by [`DocumentMeta::download_valid`].
-pub const MAX_DOWNLOAD_BYTES: i64 = 256 * 1024 * 1024;
+/// This matches Telegram's maximum single-file transfer size: TDLib never delivers a
+/// completed file larger than this, so a document at or below it is considered safe to
+/// copy in one shot; anything larger is flagged by [`DocumentMeta::download_valid`].
+pub const MAX_DOWNLOAD_BYTES: i64 = 4 * 1024 * 1024 * 1024;
 
 /// Maximum length (in characters) of a sanitized suggested basename. Kept well under
 /// common filesystem name limits while preserving the extension.

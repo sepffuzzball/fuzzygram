@@ -189,6 +189,9 @@ pub mod rich;
 /// parsing, local composer markup (parse_markup/to_markup), toggle helpers and an
 /// egui layout_job. Self-contained; another lane wires it into the session.
 pub mod rich_text;
+/// Worker-thread native Save/Choose-folder dialogs (rfd), with a non-desktop stub
+/// that reports [`save_dialog::DialogResult::Unavailable`].
+mod save_dialog;
 mod scheduled_queue;
 /// Per-chat scroll positions remembered for this run.
 pub mod scroll_memory;
@@ -248,6 +251,8 @@ pub mod tgs_stickers;
 /// feature, which also enables the `image` WebP codec).
 /// Upload progress, cancel and retry tracking for outgoing media messages.
 pub mod transfers;
+/// XDG Downloads directory resolver (no shell evaluation) and its pure parser.
+mod user_dirs;
 pub mod webp;
 mod youtube;
 /// Separate-window YouTube player via the WebKitGTK helper (browser fallback).

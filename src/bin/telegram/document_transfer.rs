@@ -96,7 +96,7 @@ pub enum TransferError {
     TdLibError,
 }
 
-/// The worker-dispatch inputs for the lead-owned `document_export::copy_completed`.
+/// The worker-dispatch inputs for the lead-owned `document_export::spawn_save`.
 ///
 /// This carries only derived, already-validated data: an authenticated epoch, a stable
 /// export token, the exact source (completed local path) and destination, plus the

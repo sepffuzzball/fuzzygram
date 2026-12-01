@@ -21,6 +21,7 @@ use crate::telegram::chat_members_panel::{BulkMemberActions, MembersPanelHost, M
 use crate::telegram::client::{TdConfig, TgClient};
 use crate::telegram::custom_emoji::CustomEmojiMeta;
 use crate::telegram::document::DocumentMeta;
+use crate::telegram::document_export::SaveError;
 use crate::telegram::document_transfer::{self, CopyDispatch, DocumentTransfer, TransferOutcome};
 use crate::telegram::drawer_gestures::{TileGesture, TileGestures};
 use crate::telegram::drawer_info;
@@ -1592,10 +1593,10 @@ struct ExportUi {
     /// Last copy error, if any.
     error: Option<String>,
 }
-/// Result of a copy worker thread.
+/// Result of a copy worker thread. The copy returns the final path actually written.
 struct WorkerDone {
     token: String,
-    result: std::io::Result<()>,
+    result: Result<std::path::PathBuf, SaveError>,
 }
 /// An explicit, unconfirmed pin/unpin intent awaiting the user's confirmation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2215,10 +2216,11 @@ pub struct TelegramSession {
     files_root: PathBuf,
     /// UI/status state for the explicit "Download…" dialog.
     export: ExportUi,
-    /// Cancellation guard shared with the copy worker; set true to abort/cancel a copy.
+    /// Cancellation guard shared with the in-flight copy worker; set to abort a copy
+    /// before it commits (no file is left behind).
     export_cancel: Arc<AtomicBool>,
     /// Receiver for copy-worker completion (polled each frame; one worker at a time).
-    export_rx: Option<mpsc::Receiver<WorkerDone>>,
+    export_rx: Option<mpsc::Receiver<(String, Result<PathBuf, SaveError>)>>,
     /// A confirmed reply target attached to the next composer send (if any).
     pub reply: Option<ReplyTarget>,
     /// The in-flight edit dialog for one text message (if any).
@@ -5724,9 +5726,10 @@ impl TelegramSession {
         }
     }
     /// Commit a completed download to the user-chosen absolute path **off the UI thread**,
-    /// using the lead's `document_export` worker (no overwrite, no automatic open). The
-    /// cancellation guard is shared with the worker so a stale/invalidated export aborts
-    /// before commit.
+    /// using the lead's `document_export` worker (no overwrite, no automatic open; a name
+    /// collision auto-renames instead of failing). The shared cancellation guard aborts an
+    /// in-flight copy before it commits (no file is left behind). The result is delivered
+    /// back over a channel the session polls.
     fn start_export_copy(&mut self, dispatch: CopyDispatch) {
         if self.export_rx.is_some()
             || dispatch.epoch != preview::AuthEpoch(self.epoch)
@@ -5735,23 +5738,19 @@ impl TelegramSession {
         {
             return;
         }
-        let expected_len = dispatch.size as u64;
+        let expected_len = Some(dispatch.size as u64);
         let source = dispatch.source_path.clone();
         let target = dispatch.target_path.clone();
         let files_root = self.files_root.clone();
-        let cancel = self.export_cancel.clone();
         let token = dispatch.token.clone();
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let result = crate::telegram::document_export::copy_completed(
-                &files_root,
-                &source,
-                expected_len,
-                &target,
-                &cancel,
-            );
-            let _ = tx.send(WorkerDone { token, result });
-        });
+        let rx = crate::telegram::document_export::spawn_save(
+            files_root,
+            source,
+            target,
+            expected_len,
+            self.export_cancel.clone(),
+            token,
+        );
         self.export_rx = Some(rx);
         self.export.copying = Some(dispatch.token);
         self.export.status = "Copying…".to_string();
@@ -5784,9 +5783,8 @@ impl TelegramSession {
         size: u64,
         suggested_name: &str,
     ) {
-        let dir = std::env::var("HOME")
-            .ok()
-            .map(std::path::PathBuf::from)
+        let dir = super::user_dirs::downloads_dir()
+            .or_else(|| std::env::var("HOME").ok().map(std::path::PathBuf::from))
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| std::path::PathBuf::from("."));
         let path = dir.join(suggested_name);
@@ -5799,11 +5797,10 @@ impl TelegramSession {
         self.export.error = None;
         self.export.copying = None;
     }
-    /// A sensible default absolute destination (user home + suggested filename).
+    /// A sensible default absolute destination (Downloads folder, else home) + suggested name.
     fn default_export_path(&self, meta: &DocumentMeta) -> PathBuf {
-        let dir = std::env::var("HOME")
-            .ok()
-            .map(PathBuf::from)
+        let dir = super::user_dirs::downloads_dir()
+            .or_else(|| std::env::var("HOME").ok().map(PathBuf::from))
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("."));
         dir.join(&meta.suggested_name)
@@ -5819,28 +5816,26 @@ impl TelegramSession {
             self.export.error = Some("Enter an absolute destination path".into());
             return;
         }
+        // Start each export with a fresh cancellation guard, so a stale cancel from a
+        // previous export can never abort this one.
         self.export_cancel = Arc::new(AtomicBool::new(false));
         self.export.error = None;
         self.export.copying = None;
         // Media save: copy the already-downloaded real local path directly (no re-download).
         if let Some(source) = self.export.media_source.clone() {
             self.export.status = "Copying…".into();
-            let expected_len = self.export.media_size;
+            let expected_len = Some(self.export.media_size);
             let target = dest;
             let files_root = self.files_root.clone();
-            let cancel = self.export_cancel.clone();
             let token = "media-export".to_string();
-            let (tx, rx) = mpsc::channel();
-            std::thread::spawn(move || {
-                let result = crate::telegram::document_export::copy_completed(
-                    &files_root,
-                    &source,
-                    expected_len,
-                    &target,
-                    &cancel,
-                );
-                let _ = tx.send(WorkerDone { token, result });
-            });
+            let rx = crate::telegram::document_export::spawn_save(
+                files_root,
+                source,
+                target,
+                expected_len,
+                self.export_cancel.clone(),
+                token,
+            );
             self.export_rx = Some(rx);
             self.export.copying = Some("media-export".to_string());
             return;
@@ -5918,9 +5913,9 @@ impl TelegramSession {
     /// Drain any finished copy-worker result (bounded: one worker at a time).
     fn poll_export_worker(&mut self) {
         match self.export_rx.as_ref().map(mpsc::Receiver::try_recv) {
-            Some(Ok(done)) => {
+            Some(Ok((token, result))) => {
                 self.export_rx = None;
-                self.apply_worker_result(done);
+                self.apply_worker_result(WorkerDone { token, result });
             }
             Some(Err(mpsc::TryRecvError::Disconnected)) => {
                 self.export_rx = None;
@@ -5931,18 +5926,19 @@ impl TelegramSession {
             _ => {}
         }
     }
-    /// Apply a copy-worker result to the export status (no overwrite is done here).
+    /// Apply a copy-worker result to the export status. The final path is not used for
+    /// display here; the `SaveError` message (never a path) is surfaced to the user.
     fn apply_worker_result(&mut self, done: WorkerDone) {
         if self.export.copying.as_deref() != Some(done.token.as_str()) {
             return;
         }
         self.export.copying = None;
         match done.result {
-            Ok(()) => {
+            Ok(_path) => {
                 self.export.error = None;
                 self.export.status = "Saved".to_string();
             }
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
+            Err(SaveError::Cancelled) => {
                 self.export.status = "Cancelled".to_string();
                 self.export.error = None;
             }
@@ -5958,8 +5954,9 @@ impl TelegramSession {
             self.apply_transfer_outcome(outcome);
         }
     }
-    /// Cancel the active export (and abort any in-flight copy worker) — used on invalidation
-    /// (edit/delete/auth loss/chat switch) before a copy could commit.
+    /// Cancel the active export (and abort any in-flight copy worker before it commits)
+    /// — used on invalidation (edit/delete/auth loss/chat switch) so a copy cannot land
+    /// a file after the message/export it belonged to is already gone.
     fn cancel_transfer(&mut self) {
         self.transfer.cancel();
         self.export_cancel.store(true, Ordering::Release);
@@ -22366,6 +22363,7 @@ mod tests {
     use std::path::PathBuf;
     use std::rc::Rc;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
     /// A fixture own-user profile for tests that must satisfy the `Me` event's `info`.
     fn me_user(name: &str) -> UserInfo {
         UserInfo {
@@ -27945,6 +27943,59 @@ mod tests {
             crate::telegram::downloads_ui::UiAction::OpenFolder { file_id: 7 },
         ]);
         assert!(session.player_note.is_none());
+    }
+    /// Cancelling an in-flight media export must abort the copy before commit: the
+    /// worker drops its staged temp and no file is left at the target destination.
+    #[test]
+    fn cancel_transfer_during_media_export_leaves_no_file_at_target() {
+        let session_dir = temp_session_dir();
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let cfg = config_in(&session_dir);
+        let fake = FakeClient::new();
+        let mut session = TelegramSession::new(Box::new(fake.clone()), &cfg);
+
+        // A completed, trustable download under an allowed cache subtree.
+        let files_root = cfg.session_dir.join("files");
+        let docs = files_root.join("documents");
+        std::fs::create_dir_all(&docs).unwrap();
+        let source = docs.join("voice.ogg");
+        // Large enough that the copy spans several chunks, so the cancel reliably lands
+        // before the commit rather than right after it.
+        std::fs::write(&source, vec![0u8; 2 * 1024 * 1024]).unwrap();
+
+        let out = session_dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let dest = out.join("voice (1).ogg");
+
+        session.export.target = Some((5, 20));
+        session.export.meta = None;
+        session.export.media_source = Some(source.clone());
+        session.export.media_size = 2 * 1024 * 1024;
+        session.export.path = dest.display().to_string();
+
+        session.confirm_export();
+        assert!(session.export_rx.is_some());
+        assert_eq!(session.export.copying.as_deref(), Some("media-export"));
+
+        // Abort the in-flight copy.
+        session.cancel_transfer();
+
+        // Drain the worker result.
+        for _ in 0..500 {
+            session.poll_export_worker();
+            if session.export_rx.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(session.export_rx.is_none(), "worker did not finish");
+        assert!(!dest.exists(), "a cancelled export left a file at {dest:?}");
+        // No stray staged temp should remain either.
+        let leftovers: Vec<String> = std::fs::read_dir(&out)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(leftovers.is_empty(), "left {leftovers:?}");
     }
     #[test]
     fn save_as_fails_closed_for_gated_media_row() {
