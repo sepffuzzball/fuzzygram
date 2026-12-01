@@ -5014,6 +5014,13 @@ impl eframe::App for TelegramApp {
                 }
             });
             session.finish_chat_drop_frame();
+            // Account-level windows (Downloads, media-export modal) must render whenever the
+            // account is authenticated, even with no chat open and in the compact layout, so
+            // they are drawn here — after the sidebar/chat view so modals sit on top — and
+            // never from chat_view_ui. The host draws them only for the active account.
+            if session.state.auth.is_ready() {
+                session.account_windows_ui(ctx);
+            }
         } else {
             self.error_screen(ctx);
         }

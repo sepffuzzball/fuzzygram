@@ -2634,6 +2634,12 @@ pub struct TelegramSession {
     downloads_ui: super::downloads_ui::DownloadsUiState,
     /// Whether the Downloads panel is currently open.
     downloads_open: bool,
+    /// Test-only counter of Downloads-window draws this session (reset per frame by tests).
+    #[cfg(test)]
+    downloads_panel_draws: u32,
+    /// Test-only counter of export-modal draws this session (reset per frame by tests).
+    #[cfg(test)]
+    export_modal_draws: u32,
     /// Whether the Shared-media panel is currently open (scoped to one chat/topic).
     shared_media_open: bool,
     /// A secret chat whose key image dialog is open (`secret_chat_id`), if any.
@@ -3010,6 +3016,10 @@ impl TelegramSession {
             downloads: super::downloads::Downloads::default(),
             downloads_ui: super::downloads_ui::DownloadsUiState::new(),
             downloads_open: false,
+            #[cfg(test)]
+            downloads_panel_draws: 0,
+            #[cfg(test)]
+            export_modal_draws: 0,
             shared_media_open: false,
             secret_key_dialog: None,
             av_player: None,
@@ -6041,6 +6051,10 @@ impl TelegramSession {
     fn export_modal_ui(&mut self, ctx: &egui::Context) {
         if self.export.target.is_none() {
             return;
+        }
+        #[cfg(test)]
+        {
+            self.export_modal_draws += 1;
         }
         let mut close = false;
         let busy = self.transfer.is_busy() || self.export_rx.is_some();
@@ -10127,6 +10141,10 @@ impl TelegramSession {
         if !self.downloads_open {
             return;
         }
+        #[cfg(test)]
+        {
+            self.downloads_panel_draws += 1;
+        }
         let view = super::downloads_ui::downloads_view(&self.downloads);
         let mut open = true;
         let mut actions: Vec<super::downloads_ui::UiAction> = Vec::new();
@@ -10142,6 +10160,27 @@ impl TelegramSession {
             self.downloads_open = false;
         }
         self.route_download_ui_actions(actions);
+    }
+    /// Open the Downloads window and kick a fresh search so the panel has rows. This is the
+    /// same flag/search path the Chat settings > Info entry uses; it is safe to call with no
+    /// chat open (it never depends on the selected chat).
+    pub fn open_downloads(&mut self) {
+        self.downloads_open = true;
+        let filter = super::downloads::Filter {
+            tab: self.downloads_ui.tab,
+            query: self.downloads_ui.search_query.trim().to_string(),
+        };
+        let cmds = self.downloads.search(filter);
+        self.route_download_commands(cmds);
+    }
+    /// Draw the account-level windows that must render whenever the session is authenticated,
+    /// independent of whether a chat is open or the layout is compact: the Downloads window
+    /// (if open), then the media-export modal (if targeted). The host calls this once per frame
+    /// for the active account only, after the sidebar/chat view, so these windows sit on top.
+    /// Each draws exactly once per frame; it must never be called when auth is not Ready.
+    pub fn account_windows_ui(&mut self, ctx: &egui::Context) {
+        self.downloads_panel_ui(ctx);
+        self.export_modal_ui(ctx);
     }
     /// Open the shared-media panel for a chat (and optional forum topic). This binds the
     /// coordinator scope, issues the bulk per-tab count request and primes the first page of the
@@ -15100,6 +15139,13 @@ impl TelegramSession {
                     self.join_link_open = true;
                     ui.close();
                 }
+                // The account-level Downloads window. It opens with no chat selected too
+                // (the panel is session-scoped, not chat-scoped), so it only needs the
+                // account to be ready; the flag/search path matches Chat settings > Info.
+                if ready && ui.button("Downloads").clicked() {
+                    self.open_downloads();
+                    ui.close();
+                }
                 // "Search all chats" mode: the sidebar search field drives a global
                 // (cross-chat) search instead of filtering the visible chat list. The
                 // debounced query is emitted by `GlobalSearch::tick` (already wired);
@@ -16484,10 +16530,10 @@ impl TelegramSession {
         self.media_modal_ui(ui.ctx());
         self.forward_modal_ui(ui.ctx());
         self.image_viewer_ui(ui.ctx());
-        self.export_modal_ui(ui.ctx());
+        // The account-level Downloads window and media-export modal are drawn from
+        // `account_windows_ui` (by the host, once per frame) so they render even when no
+        // chat is open; they are no longer drawn here.
         self.reaction_picker_ui(ui.ctx());
-        // The download manager panel (opened from the chat toolbar).
-        self.downloads_panel_ui(ui.ctx());
         // The shared-media panel (opened from the chat toolbar; scoped to the current chat/topic).
         self.shared_media_panel_ui(ui.ctx());
         // The chat-folder editor (from the rail) and its delete-confirm dialog.
@@ -28148,6 +28194,95 @@ mod tests {
             crate::telegram::downloads_ui::UiAction::OpenFolder { file_id: 7 },
         ]);
         assert!(session.player_note.is_none());
+    }
+    // ------------------------------------------------------- account-level windows
+    /// With no chat open (`selected` None), opening the Downloads window and drawing the
+    /// account-level windows must not panic and must leave the window open.
+    #[test]
+    fn open_downloads_and_account_windows_with_no_chat_open() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        establish_identity(&mut session, &handle);
+        assert!(
+            session.selected_chat.is_none(),
+            "precondition: no chat open"
+        );
+        session.open_downloads();
+        assert!(session.downloads_open, "open_downloads opens the window");
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            session.account_windows_ui(ctx);
+        });
+        assert!(
+            session.downloads_open,
+            "the Downloads window must stay open with no chat selected"
+        );
+    }
+    /// The export modal still renders and keeps its target when no chat is open: calling
+    /// `begin_media_export_dialog` and then drawing a frame with no chat must leave
+    /// `export.target` set (it is never consumed by the no-chat frame).
+    #[test]
+    fn export_modal_keeps_target_with_no_chat_open() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        establish_identity(&mut session, &handle);
+        assert!(
+            session.selected_chat.is_none(),
+            "precondition: no chat open"
+        );
+        session.begin_media_export_dialog(
+            5,
+            20,
+            std::path::PathBuf::from("/tmp/voice.ogg"),
+            4000,
+            "voice.ogg",
+        );
+        assert!(session.export.target.is_some());
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            session.account_windows_ui(ctx);
+        });
+        assert!(
+            session.export.target.is_some(),
+            "the export modal must keep its target with no chat open"
+        );
+    }
+    /// `chat_view_ui` no longer draws the Downloads window or the export modal: a frame that
+    /// calls both it and `account_windows_ui` draws each exactly once (from the account path).
+    /// A `cfg(test)` draw counter proves the removal rather than relying on text matching.
+    #[test]
+    fn account_windows_draw_each_window_once_per_frame_despite_chat_view() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        session.open_downloads();
+        session.begin_media_export_dialog(
+            5,
+            20,
+            std::path::PathBuf::from("/tmp/voice.ogg"),
+            4000,
+            "voice.ogg",
+        );
+        let ctx = egui::Context::default();
+        session.downloads_panel_draws = 0;
+        session.export_modal_draws = 0;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                session.chat_view_ui(ui);
+            });
+            session.account_windows_ui(ctx);
+        });
+        assert_eq!(
+            session.downloads_panel_draws, 1,
+            "Downloads window drawn exactly once (chat_view_ui no longer draws it)"
+        );
+        assert_eq!(
+            session.export_modal_draws, 1,
+            "export modal drawn exactly once (chat_view_ui no longer draws it)"
+        );
     }
     /// Cancelling an in-flight media export must abort the copy before commit: the
     /// worker drops its staged temp and no file is left at the target destination.
