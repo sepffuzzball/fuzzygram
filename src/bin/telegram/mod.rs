@@ -125,6 +125,10 @@ pub mod link_media;
 pub mod local_chats;
 mod lru_map;
 pub mod media;
+/// Original-attachment resolution and the pure bulk export engine for the
+/// Shared-media panel: decides what the host must download/copy, owns download
+/// cancellation and the item cap, and reports aggregate counts. Pure/host-independent.
+pub mod media_export;
 /// Persisted user-controlled media preferences (per-format autoplay switches,
 /// autoplay size cap, media/sticker size) and the pure autoplay gate.
 pub mod media_prefs;
