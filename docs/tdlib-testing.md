@@ -510,6 +510,19 @@ admin and another is not.
 - Chat folders: create a folder from **New folder…**, edit it, then delete it
   from its right-click menu. Confirm the delete prompt appears, cancelling sends
   nothing, and the rail and your phone change only after Telegram confirms.
+- **Message details (live update):** open the **Message details** panel on a
+  message, edit that message, and confirm the "edited" marker and the panel's
+  details counts update live without closing and reopening it.
+- **Forward to Saved Messages before it is loaded:** from a chat whose session
+  has never opened Saved Messages, use **Forward to Saved Messages** and confirm
+  Fuzzygram creates the Saved Messages chat (a `createPrivateChat`) and forwards
+  into it instead of failing or opening a regular chat.
+- **Remind me:** on a message, use **Remind me...** and schedule it (1 minute to
+  1 year ahead). Confirm the scheduled copy appears in Saved Messages' scheduled
+  list and nothing appears in the timeline until the time is reached.
+- **Protected chat (forward, copy, screenshot):** in a protected (can't be saved)
+  chat, confirm **Forward**, **Copy text** / **Copy as Markdown**, and the
+  selection-bar **Screenshot** are blocked or disabled.
 
 ## Appearance and navigation
 

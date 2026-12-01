@@ -34,4 +34,33 @@ observable result against the reference client. Separate internal architecture
 choices from externally observable behavior; Fuzzygram does not need SereinGram's
 code-generation stack or branding to meet the same user needs.
 
+## Composer and message tools
+
+The following behaviors from the `MSG` and `COMPOSE` families are implemented on
+`main` and are user-facing. They remain **unverified** until covered by an
+acceptance scenario against a reference client (see the
+[desktop checklist](desktop-parity.md)).
+
+- **Timestamps:** send time and an "edited" mark in every bubble, full date on
+  hover, a 12h/24h "Time format" setting, and a "Message details" panel.
+- **Copy:** "Copy text" and "Copy as Markdown" (standard Markdown; underline
+  dropped, spoiler as `||x||`) in the message menu and selection bar; shift-click
+  range selection in Select mode; copy is blocked in secret/protected chats and
+  for filter/SFW-hidden messages.
+- **Forwarding and reminders:** Saved Messages, Pinned (max 10) and Recent (max
+  5, in memory only) sections in the forward picker; "Forward to Saved Messages";
+  and "Remind me..." which schedules a copy to Saved Messages (1 minute to 1
+  year ahead); blocked for secret/protected messages.
+- **Composer:** an optional formatting toolbar (off by default), Clear
+  formatting, Quote, and Code block; templates (max 50, local, shared by all
+  accounts); and text replacements triggered on space (max 100) with Ctrl+Z
+  undo, skipped during IME.
+- **Settings:** rebindable formatting shortcuts and Ctrl+1..3 account switch
+  (Ctrl or Alt required; reserved keys rejected); and show/hide/reorder
+  message-menu items (admin/delete items fixed at the end; hiding never bypasses
+  a gate).
+- **Screenshots:** a selection-bar "Screenshot" of selected messages, cropped,
+  Save as PNG or Copy image; blocked in secret/protected chats, for hidden
+  messages, and when the selection is off screen.
+
 [matrix]: https://github.com/eltavine/SereinGram/blob/f4c2cfe2af865c08f8f4e6e82d282ca0b65a3c12/docs/serein/features.md
