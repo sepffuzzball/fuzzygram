@@ -46,6 +46,24 @@ pub struct Template {
     pub text: String,
 }
 
+/// A persisted keyboard-shortcut override: the action id (see
+/// [`crate::telegram::shortcuts::ShortcutAction::id`]) and a binding string in the
+/// canonical `"Ctrl+Shift+X"` format. Only overrides are stored; the default table
+/// always lives in code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShortcutOverride {
+    pub action: String,
+    pub binding: String,
+}
+
+/// A persisted per-item message-menu preference: the item id (see
+/// [`crate::telegram::message_menu::MenuItemId::id`]) and whether it is visible.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MenuItemPref {
+    pub id: String,
+    pub visible: bool,
+}
+
 /// A single text replacement rule: the typed word `from` is replaced by `to`
 /// when a space is typed immediately after it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +103,12 @@ pub struct MessagePrefs {
     /// Whether the text-replacement rules are active. On by default, but with
     /// an empty rule list typing behaves exactly as before.
     pub replacements_enabled: bool,
+    /// Per-action keyboard-shortcut overrides. Empty by default, so every action
+    /// uses its default binding (reproducing the historical shortcuts exactly).
+    pub shortcut_overrides: Vec<ShortcutOverride>,
+    /// Per-item message-menu visibility/order. Empty by default, which resolves to
+    /// the default order with every item visible.
+    pub message_menu: Vec<MenuItemPref>,
 }
 
 impl Default for MessagePrefs {
@@ -95,6 +119,8 @@ impl Default for MessagePrefs {
             templates: Vec::new(),
             replacements: Vec::new(),
             replacements_enabled: true,
+            shortcut_overrides: Vec::new(),
+            message_menu: Vec::new(),
         }
     }
 }
@@ -171,6 +197,9 @@ impl MessagePrefs {
             }
         }
         self.replacements = replacements;
+
+        crate::telegram::shortcuts::sanitize_overrides(&mut self.shortcut_overrides);
+        crate::telegram::message_menu::sanitize_menu(&mut self.message_menu);
     }
 }
 
@@ -191,6 +220,8 @@ mod tests {
         assert!(prefs.replacements_enabled);
         assert!(prefs.templates.is_empty());
         assert!(prefs.replacements.is_empty());
+        assert!(prefs.shortcut_overrides.is_empty());
+        assert!(prefs.message_menu.is_empty());
     }
 
     #[test]
@@ -240,6 +271,10 @@ mod tests {
         assert!(prefs.templates.is_empty());
         assert!(prefs.replacements.is_empty());
         assert!(prefs.replacements_enabled);
+        // The new shortcut/menu fields are absent from the old document and must
+        // default to empty (so the historical shortcuts and menu order apply).
+        assert!(prefs.shortcut_overrides.is_empty());
+        assert!(prefs.message_menu.is_empty());
     }
 
     #[test]

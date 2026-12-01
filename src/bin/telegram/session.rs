@@ -51,6 +51,7 @@ use crate::telegram::lru_map::LruMap;
 use crate::telegram::media::MediaKind;
 use crate::telegram::media_prefs::{AutoplayKind, MediaPrefs};
 use crate::telegram::message_details::DetailsNames;
+use crate::telegram::message_menu;
 use crate::telegram::message_prefs::{MAX_TEMPLATES, MessagePrefs, Template};
 use crate::telegram::mini_app_bridge::{self, HostCommand, MiniAppBridge, RenderSnapshot};
 use crate::telegram::mini_app_runtime::{self, MiniAppRuntime, RuntimeEvent, RuntimeState};
@@ -85,6 +86,7 @@ use crate::telegram::save_dialog::{self, DialogResult};
 use crate::telegram::scroll_memory::{ScrollMemory, ScrollPos};
 use crate::telegram::search::{MessageFilter, SearchCoordinator};
 use crate::telegram::secret_chats::{self, SecretChats};
+use crate::telegram::shortcuts;
 use crate::telegram::sponsored;
 use crate::telegram::sponsored::sponsored_media::{
     FileState, MediaKey, SponsoredMediaIdentity, SponsoredMediaKind, SponsoredMediaTracker,
@@ -14849,22 +14851,18 @@ impl TelegramSession {
     fn submit_composer(&mut self) {
         self.submit_composer_with_options(None);
     }
-    /// The rich-text shortcut currently pressed (Ctrl+B/I/U, Ctrl+Shift+X/P/M, Ctrl+K), if
-    /// the command modifier is held; `None` otherwise. The shortcut is only meaningful while
-    /// the composer has focus, which the caller checks first.
+    /// The rich-text shortcut currently pressed, resolved against the user's effective
+    /// (possibly rebound) bindings; `None` when none is pressed. The shortcut is only
+    /// meaningful while the composer has focus, which the caller checks first.
     fn composer_shortcut_style(&self, ui: &egui::Ui) -> Option<rich_text::MarkupStyle> {
         let mods = ui.input(|i| i.modifiers);
-        for key in [
-            egui::Key::B,
-            egui::Key::I,
-            egui::Key::U,
-            egui::Key::K,
-            egui::Key::X,
-            egui::Key::P,
-            egui::Key::M,
-        ] {
-            if ui.input(|i| i.key_pressed(key))
-                && let Some(style) = rich_text::apply_shortcut(mods, key)
+        for action in shortcuts::COMPOSER_ACTIONS {
+            let Some(style) = action.markup_style() else {
+                continue;
+            };
+            let sc = shortcuts::effective(&self.message_prefs, action);
+            if ui.input(|i| i.key_pressed(sc.logical_key))
+                && shortcuts::matches(&self.message_prefs, action, mods, sc.logical_key)
             {
                 return Some(style);
             }
@@ -14889,7 +14887,9 @@ impl TelegramSession {
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(writable, |ui| {
                 for style in rich_text::MarkupStyle::ALL {
-                    let resp = ui.button(style.label()).on_hover_text(style.shortcut());
+                    let action = shortcuts::ShortcutAction::from_markup_style(style);
+                    let binding = shortcuts::effective_text(&self.message_prefs, action);
+                    let resp = ui.button(style.label()).on_hover_text(binding);
                     if resp.clicked() {
                         let new_sel = apply_composer_style(&mut self.composer, sel.clone(), style);
                         self.replacement_undo = None;
@@ -19380,6 +19380,7 @@ impl TelegramSession {
             egui::Id::new(("forum-topic-composer", chat_id, self.forum_selected_topic)),
             &mut self.forum_composer,
             self.message_prefs.show_format_toolbar,
+            &self.message_prefs,
         ) {
             self.with_message_prefs_edit(|p| p.show_format_toolbar = show);
         }
@@ -21448,6 +21449,7 @@ impl TelegramSession {
                 editor_id,
                 &mut self.composer,
                 self.message_prefs.show_format_toolbar,
+                &self.message_prefs,
             )
         {
             self.with_message_prefs_edit(|p| p.show_format_toolbar = show);
@@ -22774,193 +22776,256 @@ impl TelegramSession {
             }
         }
         resp.context_menu(|ui| {
-            // Secret chats fail closed: ephemeral content is not forwardable or
-            // savable/exportable, so disable those affordances.
-            let secret = self.chat_is_secret(m.chat_id);
-            // Reply is a first-class row action: offered for any real, non-pending server
-            // message in a chat the user can compose in (never a failed/pending row, and
-            // never a service notice). It reuses the exact `MessageAction::Reply` path so
-            // the reply draft is set and the composer focused; in a forum topic that
-            // preserves the topic thread because `open_reply` targets only chat+message.
-            if m.id > 0 && self.can_compose_in(m.chat_id) && ui.button("Reply").clicked() {
-                *action = Some(MessageAction::Reply);
-                ui.close();
-            }
-            if m.id > 0 {
-                // No visible "React" word; the sparkle glyph is the only hint. The
-                // accessible label stays "React" for screen readers.
-                let react = ui.button("✨");
-                if react.clicked() {
-                    self.open_reaction_picker(m.chat_id, m.id);
-                    ui.close();
-                }
-                react.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "React")
-                });
-            }
-            // Copy the message text to the clipboard. Offered for a real, non-pending
-            // message whose text is non-empty and that passes the copy gate (not a secret
-            // chat, not protected content, and not hidden by a privacy filter/SFW gate).
-            if copy_menu_available(m) && self.message_copy_allowed(m) {
-                if ui.button("Copy text").clicked() {
-                    ui.ctx().copy_text(m.text.clone());
-                    ui.close();
-                }
-                if ui.button("Copy as Markdown").clicked() {
-                    ui.ctx()
-                        .copy_text(super::markdown_copy::to_markdown(&m.text, &m.entities));
-                    ui.close();
-                }
-            }
-            if let Some(media) = &m.media
-                && let Some(drag) = Self::connected_drag(m, media, self.epoch)
-            {
-                let label = match drag.kind {
-                    MediaKind::Animation => "Save to GIF root",
-                    MediaKind::Sticker => "Save to Sticker root",
+            self.context_menu_items(ui, m, action, save, regular_private);
+        });
+        resp
+    }
+    /// Render the per-message context-menu contents for one bubble.
+    ///
+    /// The arrangeable items (see [`crate::telegram::message_menu`]) are rendered in the
+    /// user's configured order/visibility, resolved against the persisted
+    /// [`MessagePrefs::message_menu`]. Hiding only hides; each item keeps its existing gate
+    /// and behavior. The admin/delete items are not arrangeable: they always render after the
+    /// arrangeable items, in their historical order, and can never be hidden.
+    fn context_menu_items(
+        &mut self,
+        ui: &mut egui::Ui,
+        m: &Message,
+        action: &mut Option<MessageAction>,
+        save: &mut Option<ConnectedDrag>,
+        regular_private: bool,
+    ) {
+        for id in message_menu::effective_order(&self.message_prefs) {
+            self.render_arrangeable_menu_item(ui, m, action, save, id);
+        }
+        // Admin-only moderation actions. These are offered only when the parsed
+        // membership status is known and the current user is an admin with the
+        // matching right; unknown status (no rights yet) offers nothing.
+        if let Some(caps) = self.moderation_caps(m.chat_id) {
+            let admin_actions =
+                caps.can_delete_messages || caps.can_restrict_members || caps.can_ban;
+            if admin_actions && let Some(sender) = self.sender_member(m) {
+                ui.separator();
+                let supergroup_id = match self.participation.group(m.chat_id) {
+                    Some(super::participation::Group::Super { id, .. }) => Some(id),
+                    _ => None,
                 };
-                if ui.add_enabled(!secret, egui::Button::new(label)).clicked() {
-                    *save = Some(drag);
+                // "Delete all from sender + ban + report spam" is confirm-gated;
+                // nothing is sent until the user confirms the armed dialog.
+                if ui
+                    .button("Delete all from sender + ban + report spam")
+                    .clicked()
+                {
+                    self.moderation.request_sender_cleanup(
+                        m.chat_id,
+                        supergroup_id,
+                        sender,
+                        vec![m.id],
+                        super::moderation::SenderCleanupOptions {
+                            delete_all: true,
+                            ban: true,
+                            report_spam: true,
+                        },
+                    );
                     ui.close();
                 }
-                if secret {
-                    ui.weak("Ephemeral secret-chat content");
-                } else {
-                    ui.weak("No download or playback beyond this preview.");
-                }
-            }
-            // Explicit document download (not a link preview): offer a path modal.
-            if let Some(meta) = &m.document
-                && ui
-                    .add_enabled(!secret, egui::Button::new("Download…"))
-                    .clicked()
-            {
-                self.begin_export_dialog(m.chat_id, m.id, meta.clone());
-                ui.close();
-            }
-            if m.id > 0
-                && !self.pins.snapshot().is_some_and(|p| p.message_id == m.id)
-                && ui
-                    .add_enabled(!self.pins.is_busy(), egui::Button::new("Pin…"))
-                    .clicked()
-            {
-                self.pin_confirm = Some(PinConfirm {
-                    chat_id: m.chat_id,
-                    message_id: m.id,
-                    pinning: true,
-                });
-                ui.close();
-            }
-            // Native single-message forwarding: a stable affordance for any loaded message.
-            // The destination picker is built only from existing, known-writable chats.
-            // Secret chats fail closed: ephemeral content is not forwarded.
-            if m.id > 0
-                && ui
-                    .add_enabled(!secret, egui::Button::new("Forward…"))
-                    .clicked()
-            {
-                self.open_forward(m.chat_id, m.id);
-                ui.close();
-            }
-            // Quick forwarding lanes: "Forward to Saved Messages" and "Remind me..." bypass the
-            // destination picker and target Saved Messages directly. Both are hidden in secret
-            // chats (ephemeral content fails closed) and, for Saved-Forward, when the current
-            // chat is Saved Messages itself (nothing to forward into itself). Forwardability is
-            // resolved by the probe; a refusal surfaces a notice rather than hiding the item.
-            let saved_id = self.self_user_id();
-            let in_saved_chat = saved_id.is_some_and(|id| id == m.chat_id);
-            let protected = m.media_gate.protected_content;
-            if super::forward::saved_forward_available(
-                m.id,
-                secret,
-                protected,
-                saved_id.is_some(),
-                in_saved_chat,
-            ) && ui.button("Forward to Saved Messages").clicked()
-            {
-                self.open_saved_forward(m.chat_id, m.id);
-                ui.close();
-            }
-            if super::forward::remind_available(m.id, secret, protected, saved_id.is_some())
-                && ui.button("Remind me...").clicked()
-            {
-                self.open_reminder(m.chat_id, m.id);
-                ui.close();
-            }
-            // Chat-scoped moderation multi-select: a "Select"/"Deselect" entry starts
-            // selection mode and toggles this message. Available for any real message.
-            if m.id > 0 {
-                let selected = self.moderation.selection().contains(m.id)
-                    && self.moderation.selection().chat() == Some(m.chat_id);
-                let label = if selected { "Deselect" } else { "Select" };
-                if ui.button(label).clicked() {
-                    self.moderation_selecting = true;
-                    // A shift-click on "Select" also expands the chat-scoped range anchored at
-                    // the last plain toggle (never deselects).
-                    let shift = ui.input(|i| i.modifiers.shift);
-                    self.moderation_toggle(m.chat_id, m.id, m.topic_id, shift);
-                    ui.close();
-                }
-            }
-            // Message details: a read-only panel for any real message. Placed after
-            // Forward/Select and before the admin actions.
-            if m.id > 0 && ui.button("Message details").clicked() {
-                self.message_details = Some((m.chat_id, m.id));
-                ui.close();
-            }
-            // Admin-only moderation actions. These are offered only when the parsed
-            // membership status is known and the current user is an admin with the
-            // matching right; unknown status (no rights yet) offers nothing.
-            if let Some(caps) = self.moderation_caps(m.chat_id) {
-                let admin_actions =
-                    caps.can_delete_messages || caps.can_restrict_members || caps.can_ban;
-                if admin_actions && let Some(sender) = self.sender_member(m) {
-                    ui.separator();
-                    let supergroup_id = match self.participation.group(m.chat_id) {
-                        Some(super::participation::Group::Super { id, .. }) => Some(id),
-                        _ => None,
-                    };
-                    // "Delete all from sender + ban + report spam" is confirm-gated;
-                    // nothing is sent until the user confirms the armed dialog.
-                    if ui
-                        .button("Delete all from sender + ban + report spam")
-                        .clicked()
-                    {
-                        self.moderation.request_sender_cleanup(
-                            m.chat_id,
-                            supergroup_id,
-                            sender,
-                            vec![m.id],
-                            super::moderation::SenderCleanupOptions {
-                                delete_all: true,
-                                ban: true,
-                                report_spam: true,
-                            },
-                        );
-                        ui.close();
-                    }
-                    // Restrict (mute) presets: each arms a confirm-gated restriction.
-                    if caps.can_restrict_members {
-                        for preset in super::moderation::RestrictPreset::all() {
-                            if ui.button(preset.label()).clicked() {
-                                self.moderation.request_restrict(
-                                    m.chat_id,
-                                    sender,
-                                    preset,
-                                    super::send_modes::now_unix(),
-                                );
-                                ui.close();
-                            }
+                // Restrict (mute) presets: each arms a confirm-gated restriction.
+                if caps.can_restrict_members {
+                    for preset in super::moderation::RestrictPreset::all() {
+                        if ui.button(preset.label()).clicked() {
+                            self.moderation.request_restrict(
+                                m.chat_id,
+                                sender,
+                                preset,
+                                super::send_modes::now_unix(),
+                            );
+                            ui.close();
                         }
                     }
                 }
             }
-            if regular_private {
-                ui.separator();
-                add_action_menu(ui, m, action);
+        }
+        if regular_private {
+            ui.separator();
+            add_action_menu(ui, m, action);
+        }
+    }
+    /// Render one arrangeable context-menu item, applying its own gate and behavior.
+    ///
+    /// Each item keeps the exact gate and action it always had; this method only chooses which
+    /// item to render and respects the user's visibility/order. Items whose gate is not met
+    /// (for example "Reply" on a pending row, or "Copy text" in a secret chat) simply do not
+    /// render, exactly as before.
+    fn render_arrangeable_menu_item(
+        &mut self,
+        ui: &mut egui::Ui,
+        m: &Message,
+        action: &mut Option<MessageAction>,
+        save: &mut Option<ConnectedDrag>,
+        id: message_menu::MenuItemId,
+    ) {
+        use message_menu::MenuItemId;
+        // Secret chats fail closed: ephemeral content is not forwardable or
+        // savable/exportable, so disable those affordances.
+        let secret = self.chat_is_secret(m.chat_id);
+        let saved_id = self.self_user_id();
+        let in_saved_chat = saved_id.is_some_and(|id| id == m.chat_id);
+        let protected = m.media_gate.protected_content;
+        match id {
+            MenuItemId::Reply => {
+                // Reply is a first-class row action: offered for any real, non-pending server
+                // message in a chat the user can compose in (never a failed/pending row, and
+                // never a service notice). It reuses the exact `MessageAction::Reply` path so
+                // the reply draft is set and the composer focused; in a forum topic that
+                // preserves the topic thread because `open_reply` targets only chat+message.
+                if m.id > 0 && self.can_compose_in(m.chat_id) && ui.button("Reply").clicked() {
+                    *action = Some(MessageAction::Reply);
+                    ui.close();
+                }
             }
-        });
-        resp
+            MenuItemId::React => {
+                if m.id > 0 {
+                    // No visible "React" word; the sparkle glyph is the only hint. The
+                    // accessible label stays "React" for screen readers.
+                    let react = ui.button("✨");
+                    if react.clicked() {
+                        self.open_reaction_picker(m.chat_id, m.id);
+                        ui.close();
+                    }
+                    react.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            ui.is_enabled(),
+                            "React",
+                        )
+                    });
+                }
+            }
+            MenuItemId::CopyText | MenuItemId::CopyMarkdown => {
+                // Copy the message text to the clipboard. Offered for a real, non-pending
+                // message whose text is non-empty and that passes the copy gate (not a secret
+                // chat, not protected content, and not hidden by a privacy filter/SFW gate).
+                if copy_menu_available(m) && self.message_copy_allowed(m) {
+                    if id == MenuItemId::CopyText {
+                        if ui.button("Copy text").clicked() {
+                            ui.ctx().copy_text(m.text.clone());
+                            ui.close();
+                        }
+                    } else if ui.button("Copy as Markdown").clicked() {
+                        ui.ctx()
+                            .copy_text(super::markdown_copy::to_markdown(&m.text, &m.entities));
+                        ui.close();
+                    }
+                }
+            }
+            MenuItemId::Save => {
+                if let Some(media) = &m.media
+                    && let Some(drag) = Self::connected_drag(m, media, self.epoch)
+                {
+                    let label = match drag.kind {
+                        MediaKind::Animation => "Save to GIF root",
+                        MediaKind::Sticker => "Save to Sticker root",
+                    };
+                    if ui.add_enabled(!secret, egui::Button::new(label)).clicked() {
+                        *save = Some(drag);
+                        ui.close();
+                    }
+                    if secret {
+                        ui.weak("Ephemeral secret-chat content");
+                    } else {
+                        ui.weak("No download or playback beyond this preview.");
+                    }
+                }
+            }
+            MenuItemId::Download => {
+                // Explicit document download (not a link preview): offer a path modal.
+                if let Some(meta) = &m.document
+                    && ui
+                        .add_enabled(!secret, egui::Button::new("Download…"))
+                        .clicked()
+                {
+                    self.begin_export_dialog(m.chat_id, m.id, meta.clone());
+                    ui.close();
+                }
+            }
+            MenuItemId::Pin => {
+                if m.id > 0
+                    && !self.pins.snapshot().is_some_and(|p| p.message_id == m.id)
+                    && ui
+                        .add_enabled(!self.pins.is_busy(), egui::Button::new("Pin…"))
+                        .clicked()
+                {
+                    self.pin_confirm = Some(PinConfirm {
+                        chat_id: m.chat_id,
+                        message_id: m.id,
+                        pinning: true,
+                    });
+                    ui.close();
+                }
+            }
+            MenuItemId::Forward => {
+                // Native single-message forwarding: a stable affordance for any loaded message.
+                // The destination picker is built only from existing, known-writable chats.
+                // Secret chats fail closed: ephemeral content is not forwarded.
+                if m.id > 0
+                    && ui
+                        .add_enabled(!secret, egui::Button::new("Forward…"))
+                        .clicked()
+                {
+                    self.open_forward(m.chat_id, m.id);
+                    ui.close();
+                }
+            }
+            MenuItemId::ForwardSaved => {
+                // Quick forwarding lane: "Forward to Saved Messages" bypasses the destination
+                // picker and targets Saved Messages directly. Hidden in secret chats (ephemeral
+                // content fails closed) and when the current chat is Saved Messages itself.
+                if super::forward::saved_forward_available(
+                    m.id,
+                    secret,
+                    protected,
+                    saved_id.is_some(),
+                    in_saved_chat,
+                ) && ui.button("Forward to Saved Messages").clicked()
+                {
+                    self.open_saved_forward(m.chat_id, m.id);
+                    ui.close();
+                }
+            }
+            MenuItemId::RemindMe => {
+                if super::forward::remind_available(m.id, secret, protected, saved_id.is_some())
+                    && ui.button("Remind me...").clicked()
+                {
+                    self.open_reminder(m.chat_id, m.id);
+                    ui.close();
+                }
+            }
+            MenuItemId::Select => {
+                // Chat-scoped moderation multi-select: a "Select"/"Deselect" entry starts
+                // selection mode and toggles this message. Available for any real message.
+                if m.id > 0 {
+                    let selected = self.moderation.selection().contains(m.id)
+                        && self.moderation.selection().chat() == Some(m.chat_id);
+                    let label = if selected { "Deselect" } else { "Select" };
+                    if ui.button(label).clicked() {
+                        self.moderation_selecting = true;
+                        // A shift-click on "Select" also expands the chat-scoped range anchored at
+                        // the last plain toggle (never deselects).
+                        let shift = ui.input(|i| i.modifiers.shift);
+                        self.moderation_toggle(m.chat_id, m.id, m.topic_id, shift);
+                        ui.close();
+                    }
+                }
+            }
+            MenuItemId::Details => {
+                // Message details: a read-only panel for any real message. Placed after
+                // Forward/Select and before the admin actions.
+                if m.id > 0 && ui.button("Message details").clicked() {
+                    self.message_details = Some((m.chat_id, m.id));
+                    ui.close();
+                }
+            }
+        }
     }
     /// Render a text bubble that contains inline custom-emoji spans.
     ///
@@ -25968,6 +26033,7 @@ fn composer_format_menu_ui(
     id: egui::Id,
     text: &mut String,
     show_format_toolbar: bool,
+    prefs: &MessagePrefs,
 ) -> Option<bool> {
     let sel = egui::TextEdit::load_state(ui.ctx(), id)
         .and_then(|s| s.cursor.char_range())
@@ -25990,7 +26056,8 @@ fn composer_format_menu_ui(
                     state.store(ui.ctx(), id);
                     ui.close();
                 }
-                ui.weak(style.shortcut());
+                let action = shortcuts::ShortcutAction::from_markup_style(style);
+                ui.weak(shortcuts::effective_text(prefs, action));
             });
         }
         ui.separator();
@@ -43704,6 +43771,111 @@ mod tests {
         let caret = insert_template_at(&mut empty, 3..3, "XYZ");
         assert_eq!(empty, "abcXYZ");
         assert_eq!(caret, 6);
+    }
+    /// A rebound composer shortcut is honored: once Bold is rebound to Ctrl+Shift+B,
+    /// the effective binding triggers the style and the old Ctrl+B no longer does.
+    #[test]
+    fn composer_shortcut_style_respects_rebound_binding() {
+        use crate::telegram::message_prefs::ShortcutOverride;
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        {
+            let prefs = std::sync::Arc::make_mut(&mut session.message_prefs);
+            prefs.shortcut_overrides.push(ShortcutOverride {
+                action: "bold".to_string(),
+                binding: "Ctrl+Shift+B".to_string(),
+            });
+            prefs.sanitize();
+        }
+        let ctx = egui::Context::default();
+        // The rebound Ctrl+Shift+B triggers Bold.
+        let mut rebound = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                modifiers: egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                events: vec![egui::Event::Key {
+                    key: egui::Key::B,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rebound = session.composer_shortcut_style(ui);
+                });
+            },
+        );
+        assert_eq!(rebound, Some(rich_text::MarkupStyle::Bold));
+        // The old Ctrl+B no longer matches.
+        let mut old = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                modifiers: egui::Modifiers::COMMAND,
+                events: vec![egui::Event::Key {
+                    key: egui::Key::B,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    old = session.composer_shortcut_style(ui);
+                });
+            },
+        );
+        assert_eq!(old, None);
+    }
+    /// A gated context-menu item stays hidden even when the user marks it visible in
+    /// prefs: a pending row (id <= 0) never offers "Reply", while a real message does.
+    #[test]
+    fn gated_context_menu_item_stays_hidden_even_when_marked_visible() {
+        use crate::telegram::message_prefs::MenuItemPref;
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        // Mark "Reply" explicitly visible in prefs; the gate must still hide it when
+        // it does not apply.
+        {
+            let prefs = std::sync::Arc::make_mut(&mut session.message_prefs);
+            prefs.message_menu.push(MenuItemPref {
+                id: "reply".to_string(),
+                visible: true,
+            });
+            prefs.sanitize();
+        }
+
+        // A real message offers Reply.
+        let real = text_message(10, 5, true, "hello");
+        let real_text = render_collected_text(&mut session, |s, ui| {
+            let mut action = None;
+            let mut save = None;
+            s.context_menu_items(ui, &real, &mut action, &mut save, true);
+        });
+        assert!(
+            real_text.contains("Reply"),
+            "expected Reply for a real message: {real_text}"
+        );
+
+        // A pending row (id <= 0) hides Reply even though prefs mark it visible.
+        let pending = text_message(0, 5, true, "hello");
+        let pending_text = render_collected_text(&mut session, |s, ui| {
+            let mut action = None;
+            let mut save = None;
+            s.context_menu_items(ui, &pending, &mut action, &mut save, true);
+        });
+        assert!(
+            !pending_text.contains("Reply"),
+            "Reply must stay hidden for a message with id <= 0: {pending_text}"
+        );
     }
     /// The composer formatting toolbar defaults off, and every toolbar style button
     /// routes through the identical `apply_composer_style` path as the "Aa" menu

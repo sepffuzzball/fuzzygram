@@ -152,6 +152,9 @@ impl MarkupStyle {
     }
 
     /// Human-readable shortcut hint, e.g. `"Ctrl+B"`.
+    // Kept as the canonical default-format reference; the effective (possibly rebound)
+    // binding text is resolved by [`crate::telegram::shortcuts::effective_text`].
+    #[allow(dead_code)]
     pub fn shortcut(self) -> &'static str {
         match self {
             MarkupStyle::Bold => "Ctrl+B",
@@ -1282,6 +1285,10 @@ fn clamp_to_boundary(s: &str, mut i: usize) -> usize {
 
 /// Map a keyboard shortcut to a [`MarkupStyle`]:
 /// Ctrl+B/I/U, Ctrl+Shift+X/P/M, Ctrl+K.
+///
+/// The historical hard-coded mapping; the effective (possibly rebound) mapping is
+/// resolved by [`crate::telegram::shortcuts::effective`].
+#[allow(dead_code)]
 pub fn apply_shortcut(modifiers: egui::Modifiers, key: egui::Key) -> Option<MarkupStyle> {
     let ctrl = modifiers.command || modifiers.ctrl;
     if !ctrl {

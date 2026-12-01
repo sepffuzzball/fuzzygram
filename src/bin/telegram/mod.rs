@@ -143,6 +143,9 @@ pub mod media_export;
 pub mod media_prefs;
 /// Pure builder for the "Message details" modal rows (name resolution injected).
 pub mod message_details;
+/// Pure, user-arrangeable per-message context-menu item model (ids, default order,
+/// [`effective_order`](message_menu::effective_order)).
+pub mod message_menu;
 /// Persisted user-controlled message display preferences (12/24-hour clock).
 pub mod message_prefs;
 /// Two-way Telegram Mini App bridge: a pure state machine that validates every
@@ -239,6 +242,9 @@ pub mod sfw;
 /// paging, per-tab cap, timeout, raw result `Value`s. Self-contained; not wired into the session
 /// or parse dispatch — the lead owns the gate.
 pub mod shared_media;
+/// Pure, rebindable keyboard-shortcut definitions (action list, binding format,
+/// default table, conflict checks, effective-helper) for the desktop client.
+pub mod shortcuts;
 /// Standalone typed handling of TDLib sponsored messages (impression request /
 /// response correlation, click/report/view helpers, destination classification).
 /// Self-contained; not wired into the session or parse dispatch — the future

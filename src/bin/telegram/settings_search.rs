@@ -213,12 +213,42 @@ const KW_COMPOSER_REPLACEMENTS: &[&str] = &[
     "composer",
     "space",
 ];
+const KW_COMPOSER_SHORTCUTS: &[&str] = &[
+    "shortcut",
+    "hotkey",
+    "keyboard",
+    "binding",
+    "ctrl",
+    "rebind",
+    "composer",
+    "bold",
+    "italic",
+    "underline",
+    "strike",
+    "spoiler",
+    "code",
+    "link",
+];
+const KW_MESSAGE_MENU: &[&str] = &[
+    "context menu",
+    "right click",
+    "menu",
+    "reorder",
+    "hide",
+    "show",
+    "copy",
+    "reply",
+    "forward",
+    "pin",
+    "save",
+    "download",
+];
 
 /// The static catalog of every known setting, in canonical section order.
 ///
 /// The host renders each row by `id`; nothing here depends on how the row is
 /// actually implemented.
-pub static ENTRIES: [SettingEntry; 50] = [
+pub static ENTRIES: [SettingEntry; 52] = [
     // ------------------------------------------------------------- Appearance
     SettingEntry {
         id: "theme",
@@ -328,6 +358,18 @@ pub static ENTRIES: [SettingEntry; 50] = [
         section: SettingsSection::Media,
         title: "Text replacements",
         keywords: KW_COMPOSER_REPLACEMENTS,
+    },
+    SettingEntry {
+        id: "composer_shortcuts",
+        section: SettingsSection::Media,
+        title: "Keyboard shortcuts",
+        keywords: KW_COMPOSER_SHORTCUTS,
+    },
+    SettingEntry {
+        id: "message_menu",
+        section: SettingsSection::Media,
+        title: "Message context menu",
+        keywords: KW_MESSAGE_MENU,
     },
     // --------------------------------------------------------------- Accounts
     SettingEntry {
@@ -779,9 +821,12 @@ mod tests {
 
     #[test]
     fn search_keyword_only_matches() {
-        // "ctrl" appears only as a keyword of account shortcuts.
+        // "ctrl" is a keyword of both the composer-rebind row and the account-switch row.
         let hits = ids("ctrl");
-        assert_eq!(hits, vec!["account_shortcuts"]);
+        assert!(hits.contains(&"composer_shortcuts"));
+        assert!(hits.contains(&"account_shortcuts"));
+        // It is not a keyword of unrelated rows.
+        assert!(!hits.contains(&"proxy_list"));
     }
 
     #[test]
@@ -869,7 +914,7 @@ mod tests {
         // The Media section is part of the canonical set and the catalog grew by 5.
         assert!(SettingsSection::ALL.contains(&SettingsSection::Media));
         assert_eq!(SettingsSection::ALL.len(), 9);
-        assert_eq!(ENTRIES.len(), 50);
+        assert_eq!(ENTRIES.len(), 52);
     }
 
     #[test]

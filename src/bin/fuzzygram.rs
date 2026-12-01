@@ -29,8 +29,10 @@ use telegram::desktop_notify::{DbusToasts, ToastInput, ToastSink, compose_toast}
 use telegram::filters::{FilterVerdict, Matcher};
 use telegram::local_chats::{LocalChats, LocalChatsStore};
 use telegram::media_prefs::MediaPrefs;
+use telegram::message_menu::{self, MenuItemId};
 use telegram::message_prefs::{
-    MAX_REPLACEMENTS, MAX_TEMPLATES, MessagePrefs, Replacement, Template, TimeFormat,
+    MAX_REPLACEMENTS, MAX_TEMPLATES, MenuItemPref, MessagePrefs, Replacement, ShortcutOverride,
+    Template, TimeFormat,
 };
 use telegram::model::AuthState;
 use telegram::notifications::{AudioSoundPlayer, NotificationPolicy, Notifier, SoundPlayer};
@@ -41,6 +43,7 @@ use telegram::privacy_prefs::{
 use telegram::session::{PackCopyTarget, TelegramSession};
 use telegram::settings_presets::{self, PresetsUi, SettingsSnapshot};
 use telegram::settings_search::{SettingsNav, SettingsSection};
+use telegram::shortcuts::{self, ShortcutAction};
 use telegram::startup::{self, LastOpened, StartupPrefs, StartupTarget};
 use telegram::td_hub::TdHub;
 use ui::appearance::{AppearancePrefs, BubbleShape, Density};
@@ -1493,6 +1496,10 @@ struct ComposerUiState {
     replacement_from: String,
     /// The `to` field for "Add replacement".
     replacement_to: String,
+    /// The action currently capturing a new key binding (Settings > Shortcuts).
+    shortcut_capture: Option<ShortcutAction>,
+    /// An inline validation error to show next to the row that just tried a rebind.
+    shortcut_error: Option<(ShortcutAction, String)>,
 }
 
 /// A connected multi-account Telegram desktop client.
@@ -1705,6 +1712,89 @@ fn resolve_pack_copy_target(
         None
     } else {
         Some(target)
+    }
+}
+
+/// The first non-repeat key press in this frame, with the modifiers at the time of the
+/// press. Used while capturing a new shortcut binding in Settings > Shortcuts.
+#[must_use]
+fn captured_key_press(ui: &egui::Ui) -> Option<(egui::Modifiers, egui::Key)> {
+    ui.input(|i| {
+        i.events.iter().find_map(|ev| match ev {
+            egui::Event::Key {
+                key,
+                pressed: true,
+                repeat: false,
+                modifiers,
+                ..
+            } => Some((*modifiers, *key)),
+            _ => None,
+        })
+    })
+}
+
+/// The account-switch digit (`1..=3`) whose effective binding was just pressed, if any.
+///
+/// Resolves each switch action against the user's rebindable bindings, so an override
+/// such as `Alt+1` moves the trigger away from the historical `Ctrl+1`. Used by the
+/// host's `Ctrl/Cmd+1..3` account-switching check.
+#[must_use]
+fn account_switch_digit(prefs: &MessagePrefs, input: &egui::InputState) -> Option<u32> {
+    for (digit, action) in [
+        (1u32, ShortcutAction::SwitchAccount1),
+        (2, ShortcutAction::SwitchAccount2),
+        (3, ShortcutAction::SwitchAccount3),
+    ] {
+        let sc = shortcuts::effective(prefs, action);
+        if input.key_pressed(sc.logical_key)
+            && shortcuts::matches(prefs, action, input.modifiers, sc.logical_key)
+        {
+            return Some(digit);
+        }
+    }
+    None
+}
+
+/// Set the visibility flag of one context-menu item. An entry is created (defaulting to
+/// the given visibility) when the item is not already present in the persisted list.
+fn set_menu_item_visible(prefs: &mut MessagePrefs, id: MenuItemId, visible: bool) {
+    for entry in &mut prefs.message_menu {
+        if MenuItemId::from_id(&entry.id) == Some(id) {
+            entry.visible = visible;
+            return;
+        }
+    }
+    prefs.message_menu.push(MenuItemPref {
+        id: id.id().to_string(),
+        visible,
+    });
+}
+
+/// Re-materialize the persisted menu list from a full ordered id list, preserving each
+/// item's current visibility and dropping any stale/unknown entries.
+fn overwrite_menu_order(prefs: &mut MessagePrefs, ids: &[MenuItemId]) {
+    let new_menu: Vec<MenuItemPref> = ids
+        .iter()
+        .map(|id| MenuItemPref {
+            id: id.id().to_string(),
+            visible: message_menu::is_visible(prefs, *id),
+        })
+        .collect();
+    prefs.message_menu = new_menu;
+}
+
+/// Move the context-menu item at `index` one row up (`up = true`) or down, re-materializing
+/// the persisted order. No-op when the move is out of range.
+fn reorder_menu_item(prefs: &mut MessagePrefs, index: usize, up: bool) {
+    let mut order = message_menu::ordered_ids(prefs);
+    let j = if up {
+        index.saturating_sub(1)
+    } else {
+        index + 1
+    };
+    if j < order.len() && j != index {
+        order.swap(index, j);
+        overwrite_menu_order(prefs, &order);
     }
 }
 
@@ -4009,6 +4099,118 @@ impl TelegramApp {
             ));
             ui.add_space(6.0);
         }
+        if self.settings_nav.entry_visible("composer_shortcuts") {
+            ui.label(egui::RichText::new("Keyboard shortcuts").strong());
+            ui.weak(
+                "Rebind each action to any Ctrl or Alt key. Esc, Enter/Shift+Enter, \
+                 Ctrl+Z/C/V/X/A and the media-player keys stay fixed.",
+            );
+            let prefs = Arc::make_mut(&mut self.message_prefs);
+            // Resolve an active capture: Esc cancels, any other key press is a candidate.
+            let mut captured: Option<(ShortcutAction, String)> = None;
+            let mut cancelled = false;
+            if let Some(action) = self.composer_ui.shortcut_capture {
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    cancelled = true;
+                } else if let Some((mods, key)) = captured_key_press(ui) {
+                    let sc = egui::KeyboardShortcut::new(shortcuts::canonical_modifiers(mods), key);
+                    captured = Some((action, shortcuts::format_binding(&sc)));
+                }
+            }
+            // Apply a captured candidate (valid) or expose its error; stop capturing.
+            if let Some((action, binding)) = &captured {
+                if let Some(err) = shortcuts::binding_error(prefs, *action, binding) {
+                    self.composer_ui.shortcut_error = Some((*action, err));
+                } else {
+                    prefs
+                        .shortcut_overrides
+                        .retain(|o| ShortcutAction::from_id(&o.action) != Some(*action));
+                    prefs.shortcut_overrides.push(ShortcutOverride {
+                        action: action.id().to_string(),
+                        binding: binding.clone(),
+                    });
+                    prefs.sanitize();
+                    self.composer_ui.shortcut_error = None;
+                }
+                self.composer_ui.shortcut_capture = None;
+            } else if cancelled {
+                self.composer_ui.shortcut_capture = None;
+                self.composer_ui.shortcut_error = None;
+            }
+            if ui
+                .add_enabled(
+                    !prefs.shortcut_overrides.is_empty(),
+                    egui::Button::new("Reset all"),
+                )
+                .clicked()
+            {
+                prefs.shortcut_overrides.clear();
+            }
+            let capturing = self.composer_ui.shortcut_capture;
+            let mut next_capture = capturing;
+            let mut next_error = self.composer_ui.shortcut_error.clone();
+            for action in ShortcutAction::ALL {
+                ui.horizontal(|ui| {
+                    ui.label(action.label());
+                    if capturing == Some(action) {
+                        ui.weak("Press a key... (Esc to cancel)");
+                    } else {
+                        ui.weak(shortcuts::effective_text(prefs, action));
+                    }
+                    if capturing.is_none() && ui.button("Change").clicked() {
+                        next_capture = Some(action);
+                        next_error = None;
+                    }
+                    if shortcuts::has_override(prefs, action) && ui.button("Reset").clicked() {
+                        prefs
+                            .shortcut_overrides
+                            .retain(|o| ShortcutAction::from_id(&o.action) != Some(action));
+                        if next_error.as_ref().is_some_and(|(a, _)| *a == action) {
+                            next_error = None;
+                        }
+                    }
+                });
+                if let Some((err_action, err)) = &next_error
+                    && *err_action == action
+                {
+                    ui.weak(err.clone());
+                }
+            }
+            self.composer_ui.shortcut_capture = next_capture;
+            self.composer_ui.shortcut_error = next_error;
+            ui.add_space(6.0);
+        }
+        if self.settings_nav.entry_visible("message_menu") {
+            ui.label(egui::RichText::new("Message context menu").strong());
+            ui.weak(
+                "Show, hide and reorder the items in a message's right-click menu. \
+                 Items that don't apply to a message are still hidden.",
+            );
+            let prefs = Arc::make_mut(&mut self.message_prefs);
+            let order = message_menu::ordered_ids(prefs);
+            let mut move_at: Option<(usize, bool)> = None; // (index, up)
+            for (i, id) in order.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    let mut visible = message_menu::is_visible(prefs, *id);
+                    if ui.checkbox(&mut visible, id.label()).changed() {
+                        set_menu_item_visible(prefs, *id, visible);
+                    }
+                    if i > 0 && ui.button("Up").clicked() {
+                        move_at = Some((i, true));
+                    }
+                    if i + 1 < order.len() && ui.button("Down").clicked() {
+                        move_at = Some((i, false));
+                    }
+                });
+            }
+            if let Some((i, up)) = move_at {
+                reorder_menu_item(prefs, i, up);
+            }
+            if ui.button("Reset to default").clicked() {
+                prefs.message_menu.clear();
+            }
+            ui.add_space(6.0);
+        }
     }
 
     /// Privacy & security: privacy toggles, sign-out (armed confirm) and active
@@ -5193,25 +5395,22 @@ impl eframe::App for TelegramApp {
             .inner_margin(egui::Margin::symmetric(10, 4));
         let active = self.registry.active();
 
+        // A leftover shortcut-capture from a previously-closed Settings dialog must never
+        // block account switching: clear it as soon as the dialog is not open.
+        if !self.settings_open {
+            self.composer_ui.shortcut_capture = None;
+            self.composer_ui.shortcut_error = None;
+        }
+
         // Ctrl/Cmd+1..3 account switching. Skipped while a text field is focused (or
-        // when the app wants keyboard input) so typing is never stolen. Position 0..2
-        // maps to the slot at that display order.
-        if !ctx.memory(|m| m.focused().is_some()) && !ctx.wants_keyboard_input() {
-            let mut pressed_digit: Option<u32> = None;
-            ctx.input(|input| {
-                if input.modifiers.command {
-                    for (digit, key) in [
-                        (1u32, egui::Key::Num1),
-                        (2, egui::Key::Num2),
-                        (3, egui::Key::Num3),
-                    ] {
-                        if input.key_pressed(key) {
-                            pressed_digit = Some(digit);
-                            break;
-                        }
-                    }
-                }
-            });
+        // when the app wants keyboard input) so typing is never stolen, and while a
+        // shortcut is being captured in Settings. Position 0..2 maps to the slot at
+        // that display order, resolved against the effective (rebindable) binding.
+        if !ctx.memory(|m| m.focused().is_some())
+            && !ctx.wants_keyboard_input()
+            && self.composer_ui.shortcut_capture.is_none()
+        {
+            let pressed_digit = ctx.input(|input| account_switch_digit(&self.message_prefs, input));
             if let Some(digit) = pressed_digit
                 && let Some(position) = Self::shortcut_position(digit)
             {
@@ -7365,5 +7564,82 @@ mod tests {
             app.tray_rows_ui(ui);
             app.startup_rows_ui(ui);
         });
+    }
+
+    fn input_state(mods: egui::Modifiers, key: egui::Key) -> egui::InputState {
+        let mut input = egui::InputState::default();
+        input.modifiers = mods;
+        input.events = vec![egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: mods,
+        }];
+        input
+    }
+
+    /// The account-switch digit check must honor a rebinding: SwitchAccount1 set to
+    /// `Alt+1` fires on Alt+1 (not Ctrl+1), while the untouched Ctrl+2 still fires.
+    #[test]
+    fn account_switch_digit_respects_rebound_binding() {
+        let mut prefs = MessagePrefs::default();
+        prefs.shortcut_overrides.push(ShortcutOverride {
+            action: "switch_account_1".to_string(),
+            binding: "Alt+1".to_string(),
+        });
+        prefs.sanitize();
+
+        let alt1 =
+            account_switch_digit(&prefs, &input_state(egui::Modifiers::ALT, egui::Key::Num1));
+        assert_eq!(alt1, Some(1));
+        let ctrl1 = account_switch_digit(
+            &prefs,
+            &input_state(egui::Modifiers::COMMAND, egui::Key::Num1),
+        );
+        assert_eq!(ctrl1, None);
+        let ctrl2 = account_switch_digit(
+            &prefs,
+            &input_state(egui::Modifiers::COMMAND, egui::Key::Num2),
+        );
+        assert_eq!(ctrl2, Some(2));
+    }
+
+    /// The context-menu reorder/visibility helpers are pure host-side state mutators:
+    /// moving the first row up is a no-op, moving it down swaps, and hiding then
+    /// resetting restores the default order and full visibility.
+    #[test]
+    fn menu_item_visibility_and_reorder_helpers() {
+        let mut prefs = MessagePrefs::default();
+
+        // Hiding an item removes it from the effective (rendered) order.
+        set_menu_item_visible(&mut prefs, MenuItemId::React, false);
+        assert!(!message_menu::effective_order(&prefs).contains(&MenuItemId::React));
+
+        // Moving the first row up is a no-op.
+        let before = message_menu::ordered_ids(&prefs);
+        reorder_menu_item(&mut prefs, 0, true);
+        assert_eq!(message_menu::ordered_ids(&prefs), before);
+
+        // Moving the first row down swaps it with the second; the rest is unchanged.
+        reorder_menu_item(&mut prefs, 0, false);
+        let after = message_menu::ordered_ids(&prefs);
+        assert_eq!(after[0], before[1]);
+        assert_eq!(after[1], before[0]);
+        assert_eq!(&after[2..], &before[2..]);
+        // The hidden item stays hidden through the reorder.
+        assert!(!message_menu::effective_order(&prefs).contains(&MenuItemId::React));
+
+        // Hiding then resetting (clearing the persisted list) restores the default.
+        set_menu_item_visible(&mut prefs, MenuItemId::Pin, false);
+        prefs.message_menu.clear();
+        assert_eq!(
+            message_menu::ordered_ids(&prefs),
+            message_menu::default_order().to_vec()
+        );
+        assert_eq!(
+            message_menu::effective_order(&prefs),
+            message_menu::default_order().to_vec()
+        );
     }
 }
