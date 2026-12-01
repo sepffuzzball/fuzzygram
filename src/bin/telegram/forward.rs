@@ -73,6 +73,132 @@ pub fn is_forward_extra(extra: &str) -> bool {
         .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
 }
 
+// ------------------------------------------------------- picker quick sections
+
+/// A forward-picker destination. The session owns the full `ChatInfo`/titles; the pure
+/// sectioning logic only needs the chat id to enforce the write/priority rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dest {
+    pub id: i64,
+}
+
+/// The top sections of the forward destination picker, in display order (Saved > Pinned >
+/// Recent). Each entry is a chat id the session renders; ids never appear in a top section
+/// more than once, and the full destination list below is left unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuickSections {
+    /// The Saved Messages chat (own user id), if the own identity is known.
+    pub saved: Option<i64>,
+    /// Pinned Main-list chats that are writable destinations, in pinned order, capped.
+    pub pinned: Vec<i64>,
+    /// The most recently forwarded-to writable chats, most recent first, capped.
+    pub recent: Vec<i64>,
+}
+
+/// The maximum number of pinned chats offered in the quick sections.
+pub const MAX_PINNED_SECTIONS: usize = 10;
+/// The maximum number of recent forwards offered in the quick sections.
+pub const MAX_RECENT_SECTIONS: usize = 5;
+
+/// Build the prioritized top sections of the forward picker.
+///
+/// * `all` is the full writable destination list (already filtered to known-writable chats).
+/// * `saved_chat` is the Saved Messages chat id (`Some` only when the own user id is known).
+/// * `pinned` is the pinned Main-list chat ids **in pinned order**.
+/// * `recent` is the session-scoped recent forward destinations, **most recent first**.
+///
+/// Rules:
+/// * Saved is offered whenever `saved_chat` is `Some`, independent of `all` (a not-yet-loaded
+///   Saved Messages chat is resolved via `createPrivateChat` before forwarding).
+/// * Pinned and Recent are filtered to chats that are actually in `all` (writable), and each
+///   is deduped against the sections above it with priority Saved > Pinned > Recent.
+/// * Pinned is capped at [`MAX_PINNED_SECTIONS`]; Recent is capped at [`MAX_RECENT_SECTIONS`].
+pub fn quick_sections(
+    all: &[Dest],
+    saved_chat: Option<i64>,
+    pinned: &[i64],
+    recent: &[i64],
+) -> QuickSections {
+    let mut out = QuickSections {
+        saved: saved_chat,
+        ..Default::default()
+    };
+
+    let in_all = |id: i64| all.iter().any(|d| d.id == id);
+    let mut used = std::collections::HashSet::new();
+    if let Some(saved) = out.saved {
+        used.insert(saved);
+    }
+
+    // Pinned: only writable (in `all`), deduped against Saved, in pinned order, capped.
+    for &id in pinned {
+        if out.pinned.len() >= MAX_PINNED_SECTIONS {
+            break;
+        }
+        if used.contains(&id) || !in_all(id) {
+            continue;
+        }
+        used.insert(id);
+        out.pinned.push(id);
+    }
+
+    // Recent: only writable, deduped against Saved + Pinned, most recent first, capped.
+    for &id in recent {
+        if out.recent.len() >= MAX_RECENT_SECTIONS {
+            break;
+        }
+        if used.contains(&id) || !in_all(id) {
+            continue;
+        }
+        used.insert(id);
+        out.recent.push(id);
+    }
+
+    out
+}
+
+// ----------------------------------------------------- menu availability
+
+/// Whether the "Forward to Saved Messages" menu item may be offered.
+///
+/// Mirrors the gates on the ordinary "Forward..." affordance (`message_id > 0`, not a secret
+/// chat) plus the extra requirements that the own identity is known, the message's content is
+/// not protected (forwardability of protected content is refused by the probe), and the current
+/// chat is not Saved Messages itself.
+#[must_use]
+pub fn saved_forward_available(
+    message_id: i64,
+    secret: bool,
+    protected: bool,
+    own_id_known: bool,
+    in_saved_chat: bool,
+) -> bool {
+    message_id > 0 && !secret && !protected && own_id_known && !in_saved_chat
+}
+
+/// Whether the "Remind me..." menu item may be offered.
+///
+/// Same forward gates as above (`message_id > 0`, not a secret chat, not protected content)
+/// plus the own identity being known. Unlike "Forward to Saved Messages", it stays available
+/// inside Saved Messages.
+#[must_use]
+pub fn remind_available(
+    message_id: i64,
+    secret: bool,
+    protected: bool,
+    own_id_known: bool,
+) -> bool {
+    message_id > 0 && !secret && !protected && own_id_known
+}
+
+/// Whether a protected (non-forwardable) or secret message must hide the direct-forward
+/// menu items. A `can_forward` of `false` (e.g. a refusal already probed, or a protected
+/// message that cannot be forwarded) hides both items.
+#[must_use]
+pub fn direct_forward_gated(secret: bool, can_forward: bool) -> bool {
+    secret || !can_forward
+}
+
 /// Correlated source identity (chat + message) and the auth/account epoch the action was
 /// captured under. Exact chat/target correlation derives from these plus the `@extra`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,6 +276,20 @@ pub fn build_props_request(source: &Source, extra: &str) -> String {
 /// attributed forward (`send_copy = false`; no copy UI). `options` is null (default send
 /// options); `topic_id` null; `remove_caption` false.
 pub fn build_forward_request(source: &Source, destination: i64, extra: &str) -> String {
+    build_forward_request_full(source, destination, extra, &Value::Null, false)
+}
+
+/// The `forwardMessages` request JSON (with `@extra`) with caller-supplied `options` and
+/// `send_copy`. `topic_id` null and `remove_caption` false, matching the existing
+/// single-message conventions. `options` must already be a `messageSendOptions` value
+/// (or null); the scheduled reminder path supplies a scheduling state here.
+pub fn build_forward_request_full(
+    source: &Source,
+    destination: i64,
+    extra: &str,
+    options: &Value,
+    send_copy: bool,
+) -> String {
     serde_json::json!({
         "@type": "forwardMessages",
         "@extra": extra,
@@ -157,8 +297,8 @@ pub fn build_forward_request(source: &Source, destination: i64, extra: &str) -> 
         "topic_id": null,
         "from_chat_id": source.chat_id,
         "message_ids": [source.message_id],
-        "options": null,
-        "send_copy": false,
+        "options": options,
+        "send_copy": send_copy,
         "remove_caption": false,
     })
     .to_string()
@@ -300,6 +440,20 @@ impl ForwardFlow {
     /// to send, or `None` when not ready / already sending / stale epoch / invalid destination
     /// (no duplicate, no cross-epoch, no mis-targeted send). Always a native attributed forward.
     pub fn confirm(&mut self, destination: i64, extra: &str, epoch: u64) -> Option<String> {
+        self.confirm_with(destination, extra, epoch, &Value::Null, false)
+    }
+
+    /// Confirm a forward to `destination` with caller-supplied `options` and `send_copy`.
+    /// Same gates as [`Self::confirm`]; used by the scheduled reminder flow which sends a copy
+    /// (not a native forward) with a scheduling state in `options`.
+    pub fn confirm_with(
+        &mut self,
+        destination: i64,
+        extra: &str,
+        epoch: u64,
+        options: &Value,
+        send_copy: bool,
+    ) -> Option<String> {
         if self.send_extra.is_some() || !self.ready() || !valid_destination(destination) {
             return None;
         }
@@ -311,7 +465,13 @@ impl ForwardFlow {
         self.destination = Some(destination);
         self.send_extra = Some(extra.to_string());
         self.deadline = Some(Instant::now() + self.ttl);
-        Some(build_forward_request(&source, destination, extra))
+        Some(build_forward_request_full(
+            &source,
+            destination,
+            extra,
+            options,
+            send_copy,
+        ))
     }
 
     /// Handle one raw reply/error. `now` is the host clock, used to expire a request whose
@@ -806,5 +966,150 @@ mod tests {
             "a Ready flow waiting on the picker is not dropped"
         );
         assert!(f.ready());
+    }
+
+    // ------------------------------------------------------- quick sections
+
+    fn dests(ids: &[i64]) -> Vec<Dest> {
+        ids.iter().map(|&id| Dest { id }).collect()
+    }
+
+    #[test]
+    fn quick_sections_prioritize_saved_over_pinned_over_recent() {
+        let all = dests(&[1, 2, 3, 4]);
+        let sections = quick_sections(&all, Some(2), &[2, 3], &[2, 3, 4]);
+        // Saved wins: it must not be duplicated into pinned or recent.
+        assert_eq!(sections.saved, Some(2));
+        assert_eq!(sections.pinned, vec![3]);
+        assert_eq!(sections.recent, vec![4]);
+    }
+
+    #[test]
+    fn quick_sections_excludes_non_writable_chats() {
+        // `all` does not contain 9, so neither Pinned nor Recent may offer it.
+        let all = dests(&[1, 2]);
+        let sections = quick_sections(&all, None, &[1, 9], &[9, 2]);
+        assert_eq!(sections.pinned, vec![1]);
+        assert_eq!(sections.recent, vec![2]);
+    }
+
+    #[test]
+    fn quick_sections_unknown_own_id_has_no_saved() {
+        let all = dests(&[1, 2]);
+        let sections = quick_sections(&all, None, &[1], &[2]);
+        assert_eq!(sections.saved, None);
+    }
+
+    #[test]
+    fn quick_sections_caps_pinned_at_ten() {
+        let all: Vec<Dest> = (0..12).map(|id| Dest { id }).collect();
+        let pinned: Vec<i64> = (0..12).collect();
+        let sections = quick_sections(&all, None, &pinned, &[]);
+        assert_eq!(sections.pinned.len(), MAX_PINNED_SECTIONS);
+        assert_eq!(sections.pinned, (0..10).collect::<Vec<i64>>());
+    }
+
+    #[test]
+    fn quick_sections_caps_recent_at_five_and_preserves_order() {
+        let all: Vec<Dest> = (0..8).map(|id| Dest { id }).collect();
+        // Recent is most-recent-first; cap 5 must keep the first five.
+        let recent: Vec<i64> = vec![7, 6, 5, 4, 3, 2, 1, 0];
+        let sections = quick_sections(&all, None, &[], &recent);
+        assert_eq!(sections.recent.len(), MAX_RECENT_SECTIONS);
+        assert_eq!(sections.recent, vec![7, 6, 5, 4, 3]);
+    }
+
+    #[test]
+    fn quick_sections_keeps_a_chat_in_at_most_one_top_section() {
+        let all = dests(&[1, 2]);
+        // Saved 1, pinned 1 (already used) -> recent 2.
+        let sections = quick_sections(&all, Some(1), &[1], &[1, 2]);
+        assert_eq!(sections.saved, Some(1));
+        assert!(sections.pinned.is_empty());
+        assert_eq!(sections.recent, vec![2]);
+    }
+
+    #[test]
+    fn saved_section_is_offered_even_when_not_in_the_writable_list() {
+        let all = dests(&[5]);
+        let sections = quick_sections(&all, Some(7), &[], &[]);
+        assert_eq!(sections.saved, Some(7));
+        assert!(sections.pinned.is_empty());
+        assert!(sections.recent.is_empty());
+    }
+
+    // ------------------------------------------------------- menu availability
+
+    #[test]
+    fn saved_forward_availability_gates() {
+        // A normal message in a normal chat with a known identity: available.
+        assert!(saved_forward_available(10, false, false, true, false));
+        // Secret chat -> unavailable.
+        assert!(!saved_forward_available(10, true, false, true, false));
+        // Protected content -> unavailable (the probe would refuse it).
+        assert!(!saved_forward_available(10, false, true, true, false));
+        // Unknown own identity -> unavailable.
+        assert!(!saved_forward_available(10, false, false, false, false));
+        // In Saved Messages itself -> unavailable (nothing to forward into itself).
+        assert!(!saved_forward_available(10, false, false, true, true));
+        // Service/pending (non-positive) id -> unavailable.
+        assert!(!saved_forward_available(0, false, false, true, false));
+    }
+
+    #[test]
+    fn remind_availability_gates() {
+        assert!(remind_available(10, false, false, true));
+        assert!(!remind_available(10, true, false, true));
+        assert!(!remind_available(10, false, true, true));
+        assert!(!remind_available(10, false, false, false));
+        assert!(!remind_available(0, false, false, true));
+        // Remind is still available inside Saved Messages (a copy is scheduled there).
+        assert!(remind_available(10, false, false, true));
+    }
+
+    #[test]
+    fn direct_forward_gated_hides_on_secret_or_refused() {
+        assert!(!direct_forward_gated(false, true));
+        assert!(direct_forward_gated(true, true));
+        assert!(direct_forward_gated(false, false));
+    }
+
+    // ------------------------------------------------------- request builders
+
+    #[test]
+    fn build_forward_request_is_unchanged_from_before() {
+        let s = Source {
+            chat_id: 5,
+            message_id: 100,
+            epoch: 1,
+        };
+        let json = build_forward_request(&s, 10, "fzfw0");
+        let v: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["send_copy"], false);
+        assert!(v["options"].is_null());
+        assert_eq!(v["remove_caption"], false);
+    }
+
+    #[test]
+    fn build_forward_request_full_carries_options_and_send_copy() {
+        let s = Source {
+            chat_id: 5,
+            message_id: 100,
+            epoch: 1,
+        };
+        let options = json!({
+            "@type": "messageSendOptions",
+            "scheduling_state": {
+                "@type": "messageSchedulingStateSendAtDate",
+                "send_date": 1_752_123_456,
+                "repeat_period": 0,
+            }
+        });
+        let json = build_forward_request_full(&s, 10, "fzfw1", &options, true);
+        let v: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["send_copy"], true);
+        assert_eq!(v["options"]["scheduling_state"]["send_date"], 1_752_123_456);
+        assert_eq!(v["from_chat_id"], 5);
+        assert_eq!(v["message_ids"], json!([100]));
     }
 }

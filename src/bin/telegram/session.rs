@@ -2175,6 +2175,48 @@ struct ScrollRestore {
     chat_id: i64,
     pos: ScrollPos,
 }
+/// How long a transient direct-forward/reminder notice stays visible. The companion
+/// `forward_note` (picker) is a different, modal-scoped note; this notice is a transient toast.
+const FORWARD_NOTICE_TTL: Duration = Duration::from_secs(4);
+/// Whether a direct-forward/reminder notice with expiry `till` is still visible at `now`.
+/// Pure so it can be tested deterministically with injected time.
+fn notice_visible(till: Instant, now: Instant) -> bool {
+    till > now
+}
+
+/// The direct Saved-Messages action armed by a context-menu click after the forwardable
+/// probe resolves. A `Remind` carries the concrete UTC instant chosen in the reminder modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirectForward {
+    /// Forward the message natively into Saved Messages.
+    Forward,
+    /// Schedule a copy into Saved Messages at `send_at` (UTC Unix seconds).
+    Remind { send_at: i64 },
+}
+/// A pending `createPrivateChat` resolution for the Saved Messages chat, held while the
+/// server materialises the chat so a direct forward/reminder (or a bulk forward) can then be
+/// dispatched. `bulk` distinguishes a moderation-scoped multi-message forward from a single
+/// `DirectForward` action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SavedChatPending {
+    extra: String,
+    epoch: u64,
+    saved: i64,
+    action: DirectForward,
+    bulk: bool,
+}
+/// The open "Remind me..." modal state. Owns the selected preset and (for a custom time) the
+/// wall-clock fields; the resolved instant is recomputed each frame by the UI, never stored.
+#[derive(Debug, Clone)]
+struct ReminderState {
+    /// The source (chat, message) whose copy is being scheduled.
+    source: (i64, i64),
+    preset: super::reminder::ReminderPreset,
+    /// `YYYY-MM-DD` local wall-clock date field (custom preset only).
+    custom_date: String,
+    /// `HH:MM` local wall-clock time field (custom preset only).
+    custom_time: String,
+}
 /// A full connected session: the client plus UI-managed state.
 pub struct TelegramSession {
     pub client: Box<dyn TgClient>,
@@ -2515,6 +2557,23 @@ pub struct TelegramSession {
     forward_note: Option<String>,
     /// Whether the forward destination picker modal is open.
     forward_open: bool,
+    /// The directly-armed Saved-Messages forward/reminder, consumed when the probe resolves.
+    /// `None` during the ordinary destination-picker flow.
+    forward_direct: Option<DirectForward>,
+    /// The direct Saved-Messages action that has actually been dispatched (a `forwardMessages`
+    /// request is in flight). Cleared when the send reply settles success/failure or on the
+    /// auth/account reset, so the success/failure notice is reported at the right time (never
+    /// when the request is merely sent).
+    forward_direct_sent: Option<DirectForward>,
+    /// A pending `createPrivateChat` resolution for the Saved Messages chat before a direct
+    /// forward/reminder is dispatched (only when the Saved chat is not yet in `state.chats`).
+    saved_chat_pending: Option<SavedChatPending>,
+    /// Session-scoped recent forward destinations, most recent first, capped (never persisted).
+    forward_recent: Vec<i64>,
+    /// A transient forward notice (success or failure), shown as a small toast; event-scoped.
+    forward_notice: Option<(String, std::time::Instant)>,
+    /// The open "Remind me..." modal state, if any. Cleared on chat switch / auth reset.
+    reminder: Option<ReminderState>,
     /// In-conversation message search coordinator (bounded, correlated, never auto-runs).
     pub search: SearchCoordinator,
     /// Draft text of the in-chat search input (only sent on explicit submit).
@@ -3188,6 +3247,12 @@ impl TelegramSession {
             forward_dest: None,
             forward_note: None,
             forward_open: false,
+            forward_direct: None,
+            forward_direct_sent: None,
+            saved_chat_pending: None,
+            forward_recent: Vec::new(),
+            forward_notice: None,
+            reminder: None,
             search: SearchCoordinator::new(),
             search_query: String::new(),
             search_filter: MessageFilter::default(),
@@ -4745,6 +4810,12 @@ impl TelegramSession {
             self.folder_editor_open = false;
             self.folder_delete_confirm = None;
             self.message_details = None;
+            self.reminder = None;
+            self.forward_recent.clear();
+            self.saved_chat_pending = None;
+            self.forward_direct = None;
+            self.forward_direct_sent = None;
+            self.forward_notice = None;
             // Global search and shared-media browsing are account/session scoped: drop any
             // in-flight correlated request and the debounce/epoch so a stale reply (from the
             // previous account) can never apply, and close their open UI state.
@@ -9137,6 +9208,12 @@ impl TelegramSession {
                     self.clear_participation();
                     self.close_scheduled_queue();
                     self.message_details = None;
+                    self.reminder = None;
+                    self.forward_recent.clear();
+                    self.saved_chat_pending = None;
+                    self.forward_direct = None;
+                    self.forward_direct_sent = None;
+                    self.forward_notice = None;
                     self.scheduled_queue.set_auth_not_ready();
                     self.current_list = ChatListId::Main;
                     // Folders and every per-list position are account/session scoped:
@@ -9526,6 +9603,7 @@ impl TelegramSession {
                 }
             }
             TgEvent::SavedMessagesReply { extra, chat } => self.apply_saved_messages(&extra, chat),
+            TgEvent::SavedChatReply { extra, chat } => self.apply_saved_chat_reply(&extra, chat),
             TgEvent::ChatMute(raw) => {
                 if self.favorites_ready()
                     && let Some(super::chat_mute::Cmd::Send(request)) =
@@ -14313,6 +14391,8 @@ impl TelegramSession {
             self.chat_settings = None;
             self.chat_filters_seeded = None;
             self.message_details = None;
+            self.reminder = None;
+            self.forward_notice = None;
             // Remember the previous chat's scroll position before leaving it (a
             // run-scoped, non-persistent recall for reopening), and arm a one-time
             // restore for the chat we are about to open.
@@ -14681,6 +14761,8 @@ impl TelegramSession {
         self.chat_settings = None;
         self.chat_filters_seeded = None;
         self.message_details = None;
+        self.reminder = None;
+        self.forward_notice = None;
         if let Some(chat_id) = self.selected_chat.take() {
             // Remember the chat's scroll position before leaving it, and clear any
             // pending one-time restore so it never leaks into the next chat.
@@ -16795,15 +16877,47 @@ impl TelegramSession {
         pending_send_extra: Option<String>,
         value: &serde_json::Value,
     ) {
+        let direct = self.forward_direct;
         match outcome {
             ForwardOutcome::Ignored => {}
             ForwardOutcome::Ready => {
-                // The probe resolved forwardable; show the destination picker.
+                // The probe resolved forwardable. If a direct Saved-Messages action is armed,
+                // dispatch to Saved Messages (resolving the Saved chat first if needed) instead
+                // of showing the destination picker.
+                if let Some(action) = direct {
+                    self.forward_direct = None;
+                    if let Some(saved) = self.self_user_id() {
+                        self.resolve_saved_and_dispatch(saved, action);
+                    } else {
+                        // Identity vanished mid-flight: the forward flow is left Ready with no
+                        // picker, so reset it and report the failure for the armed action.
+                        self.cancel_forward();
+                        match action {
+                            DirectForward::Forward => {
+                                self.set_forward_notice("Couldn't forward the message");
+                            }
+                            DirectForward::Remind { .. } => {
+                                self.set_forward_notice("Couldn't set the reminder");
+                            }
+                        }
+                    }
+                    return;
+                }
                 self.forward_note = None;
             }
-            ForwardOutcome::NotForwardable => {
-                self.forward_note = Some("This message can’t be forwarded.".to_string());
-            }
+            ForwardOutcome::NotForwardable => match direct {
+                Some(DirectForward::Forward) => {
+                    self.forward_direct = None;
+                    self.set_forward_notice("This message can't be forwarded");
+                }
+                Some(DirectForward::Remind { .. }) => {
+                    self.forward_direct = None;
+                    self.set_forward_notice("Couldn't set the reminder");
+                }
+                None => {
+                    self.forward_note = Some("This message can’t be forwarded.".to_string());
+                }
+            },
             ForwardOutcome::Failed(msg) => {
                 if let Some(entry) = pending_send_extra
                     .as_ref()
@@ -16812,18 +16926,53 @@ impl TelegramSession {
                     entry.status = SendStatus::Failed;
                     entry.error = Some(msg.clone());
                 }
-                self.forward_note = Some(msg);
+                // Prefer the remembered dispatched action, then an armed-but-unsent probe. Report
+                // direct-lane failures through the transient notice, never the closed picker.
+                let action = self.forward_direct_sent.or(self.forward_direct);
+                if let Some(action) = action {
+                    self.forward_direct_sent = None;
+                    self.forward_direct = None;
+                    match action {
+                        DirectForward::Forward => {
+                            self.set_forward_notice("Couldn't forward the message");
+                        }
+                        DirectForward::Remind { .. } => {
+                            self.set_forward_notice("Couldn't set the reminder");
+                        }
+                    }
+                } else {
+                    self.forward_note = Some(msg);
+                }
             }
             ForwardOutcome::Sent {
                 message_id,
                 chat_id,
                 permanent,
             } => {
+                // Settle the outbox/timeline before reporting, so a scheduled copy never shows a
+                // "Sending" bubble or a premature timeline row. See `settle_forward_send`.
                 self.settle_forward_send(pending_send_extra, chat_id, message_id, permanent, value);
                 // A successful dispatch is never auto-retried; close the picker and reset.
                 self.forward.reset();
                 self.forward_open = false;
                 self.forward_note = None;
+                // Report success only after the send reply confirms the forward/schedule, never
+                // when the request is merely sent.
+                if let Some(action) = self.forward_direct_sent.take() {
+                    match action {
+                        DirectForward::Forward => {
+                            self.set_forward_notice("Forwarded to Saved Messages");
+                        }
+                        DirectForward::Remind { send_at } => {
+                            let shown = super::msg_time::full_datetime(
+                                send_at,
+                                self.utc_offset_secs.unwrap_or(0),
+                                self.message_prefs.time_format,
+                            );
+                            self.set_forward_notice(&format!("Reminder set for {shown}"));
+                        }
+                    }
+                }
             }
         }
     }
@@ -16845,6 +16994,18 @@ impl TelegramSession {
         }) else {
             return;
         };
+        // A forwarded copy accepted for a future instant carries a non-null `scheduling_state`
+        // (the reminder path). Follow the scheduled-text-send pattern: drop the local pending
+        // bubble immediately (no "Sending" in the timeline) and do NOT insert anything, so
+        // nothing appears in Saved Messages before the schedule fires and
+        // `updateMessageSendSucceeded` delivers the concrete message.
+        if value
+            .pointer("/messages/0/scheduling_state")
+            .is_some_and(|s| !s.is_null())
+        {
+            self.outbox.remove(pos);
+            return;
+        }
         if permanent {
             self.outbox.remove(pos);
             // The forwarded message is already concrete: insert it into the destination chat so it
@@ -16885,6 +17046,20 @@ impl TelegramSession {
             self.forward_note = Some("The message changed — close and retry.".to_string());
             return;
         }
+        // Saved Messages may not yet be in the local chat list (the own private chat is
+        // materialised on demand). Selecting Saved from the quick section still forwards,
+        // resolving the chat via `createPrivateChat` first.
+        let saved = self.self_user_id();
+        if saved == Some(chat_id)
+            && !self
+                .state
+                .chats
+                .get(&chat_id)
+                .is_some_and(|chat| self.forward_destination_valid(chat))
+        {
+            self.resolve_saved_and_dispatch(chat_id, DirectForward::Forward);
+            return;
+        }
         if !self
             .state
             .chats
@@ -16911,6 +17086,7 @@ impl TelegramSession {
             error: None,
         });
         self.client.send(json);
+        self.record_recent(chat_id);
         // Dispatch is explicit and non-duplicating; close the picker and let the outbox bubble
         // reflect sending/failure.
         self.forward_dest = None;
@@ -16956,9 +17132,21 @@ impl TelegramSession {
         let mut confirmed = false;
         let mut cancelled = false;
         let source = self.forward.source();
-        // For a bulk forward the "From" is the chat the moderation selection is scoped
-        // to; the single-message flow uses the tracked source instead.
+        // The bulk forward's "From" is the chat the moderation selection is scoped to.
         let bulk_source = self.moderation.selection().chat();
+        // Quick top sections (Saved/Pinned/Recent). These are pure, filtered to writable and
+        // deduped with Saved > Pinned > Recent priority; Saved is offered even when the own
+        // private chat is not yet in the local chat list.
+        let saved_section = self.self_user_id();
+        let sections = {
+            let pinned = self.pinned_chat_ids();
+            let recent = self.forward_recent.clone();
+            let all: Vec<forward::Dest> = candidates
+                .iter()
+                .map(|c| forward::Dest { id: c.id })
+                .collect();
+            forward::quick_sections(&all, saved_section, &pinned, &recent)
+        };
         let modal = egui::Modal::new(egui::Id::new("forward")).show(ctx, |ui| {
             ui.heading("Forward to…");
             let source_chat = if bulk {
@@ -16979,6 +17167,39 @@ impl TelegramSession {
             if probing {
                 ui.weak("Checking…");
             } else if ready {
+                // Quick top sections, offered above the full destination list. Each entry is a
+                // writable chat (Saved is offered unconditionally when the own id is known).
+                let mut section_clicked: Option<i64> = None;
+                if let Some(saved) = sections.saved {
+                    let selected = dest == Some(saved);
+                    // Saved Messages always renders by its literal name (never the own id alias).
+                    if ui.selectable_label(selected, "Saved Messages").clicked() {
+                        section_clicked = Some(saved);
+                    }
+                }
+                if !sections.pinned.is_empty() {
+                    ui.label(egui::RichText::new("Pinned").weak().small());
+                    for &id in &sections.pinned {
+                        let title = self.section_chat_title(id, saved_section);
+                        let selected = dest == Some(id);
+                        if ui.selectable_label(selected, &title).clicked() {
+                            section_clicked = Some(id);
+                        }
+                    }
+                }
+                if !sections.recent.is_empty() {
+                    ui.label(egui::RichText::new("Recent").weak().small());
+                    for &id in &sections.recent {
+                        let title = self.section_chat_title(id, saved_section);
+                        let selected = dest == Some(id);
+                        if ui.selectable_label(selected, &title).clicked() {
+                            section_clicked = Some(id);
+                        }
+                    }
+                }
+                if let Some(id) = section_clicked {
+                    dest = Some(id);
+                }
                 if candidates.is_empty() {
                     ui.weak("No writable chats available.");
                 } else {
@@ -17053,6 +17274,20 @@ impl TelegramSession {
             self.forward_note = Some("Secret-chat messages aren't forwarded.".to_string());
             return;
         }
+        // Saved Messages may not yet be in the local chat list (the own private chat is
+        // materialised on demand). Selecting Saved from the quick section still forwards,
+        // resolving the chat via `createPrivateChat` first.
+        let saved = self.self_user_id();
+        if saved == Some(chat_id)
+            && !self
+                .state
+                .chats
+                .get(&chat_id)
+                .is_some_and(|chat| self.forward_destination_valid(chat))
+        {
+            self.resolve_saved_bulk(chat_id);
+            return;
+        }
         if !self
             .state
             .chats
@@ -17064,6 +17299,7 @@ impl TelegramSession {
         }
         let cmds = self.moderation.forward_selection(chat_id);
         self.dispatch_moderation_commands(cmds);
+        self.record_recent(chat_id);
         self.forward_open = false;
         self.forward_bulk = false;
         self.forward_dest = None;
@@ -17076,6 +17312,374 @@ impl TelegramSession {
         self.forward_bulk = false;
         self.forward_dest = None;
         self.forward_note = None;
+    }
+    // ------------------------------------------------------- direct saved forward / reminder
+    /// Set a transient forward notice (success or failure), shown as a short toast.
+    fn set_forward_notice(&mut self, text: &str) {
+        self.forward_notice = Some((text.to_string(), Instant::now() + FORWARD_NOTICE_TTL));
+    }
+    /// Record a just-forwarded destination at the front of the session-scoped recent list,
+    /// capping at [`forward::MAX_RECENT_SECTIONS`]. Never persisted; never logs ids.
+    fn record_recent(&mut self, chat_id: i64) {
+        if let Some(pos) = self.forward_recent.iter().position(|&c| c == chat_id) {
+            self.forward_recent.remove(pos);
+        }
+        self.forward_recent.insert(0, chat_id);
+        self.forward_recent.truncate(forward::MAX_RECENT_SECTIONS);
+    }
+    /// The pinned Main-list chat ids, in pinned (main-list) order. Used only to feed the
+    /// picker's "Pinned" quick section; [`forward::quick_sections`] re-filters to writable.
+    fn pinned_chat_ids(&self) -> Vec<i64> {
+        let mut chats: Vec<ChatInfo> = self
+            .state
+            .chats
+            .values()
+            .filter(|c| self.chat_flags.is_pinned_main(c.id))
+            .cloned()
+            .collect();
+        chats.sort_by_key(|c| std::cmp::Reverse(c.order.unwrap_or(i64::MIN)));
+        chats.into_iter().map(|c| c.id).collect()
+    }
+    /// A display title for a quick-section chat: Saved Messages by its literal name (never the
+    /// own id alias), otherwise the chat's display title (falling back to the raw id only if a
+    /// pinned/recent entry somehow left the chat list).
+    fn section_chat_title(&self, id: i64, saved: Option<i64>) -> String {
+        if saved == Some(id) {
+            return "Saved Messages".to_string();
+        }
+        self.state
+            .chats
+            .get(&id)
+            .map(|c| self.chat_display_title(c))
+            .unwrap_or_else(|| id.to_string())
+    }
+    /// Begin a probe of the source message for a direct Saved-Messages action (no picker).
+    /// Returns `false` if nothing was armed (source invalid / token exhausted).
+    fn probe_direct(&mut self, action: DirectForward, chat_id: i64, message_id: i64) -> bool {
+        let source = forward::Source {
+            chat_id,
+            message_id,
+            epoch: self.epoch,
+        };
+        let Some(extra) = forward::fresh_extra() else {
+            self.set_forward_notice("Couldn't forward the message");
+            return false;
+        };
+        let Some(json) = self.forward.begin(source, &extra) else {
+            self.set_forward_notice("Couldn't forward the message");
+            return false;
+        };
+        self.client.send(json);
+        self.forward_direct = Some(action);
+        self.forward_dest = None;
+        self.forward_note = None;
+        true
+    }
+    /// "Forward to Saved Messages": probe the source, then dispatch straight to Saved
+    /// Messages (resolving the Saved chat via `createPrivateChat` if it is not loaded).
+    fn open_saved_forward(&mut self, chat_id: i64, message_id: i64) {
+        if self.forward.send_extra().is_some() || !self.forward_target_valid(chat_id, message_id) {
+            return;
+        }
+        if self.self_user_id().is_none() {
+            return;
+        }
+        self.cancel_forward();
+        self.probe_direct(DirectForward::Forward, chat_id, message_id);
+    }
+    /// "Remind me...": open the reminder modal for `(chat_id, message_id)`, one at a time.
+    fn open_reminder(&mut self, chat_id: i64, message_id: i64) {
+        if self.self_user_id().is_none() {
+            return;
+        }
+        self.reminder = Some(ReminderState {
+            source: (chat_id, message_id),
+            preset: super::reminder::ReminderPreset::In1Hour,
+            custom_date: String::new(),
+            custom_time: String::new(),
+        });
+    }
+    /// "Set reminder": close the modal, then probe the source and schedule the copy at
+    /// `send_at` once forwardable.
+    fn begin_reminder(&mut self, chat_id: i64, message_id: i64, send_at: i64) {
+        self.reminder = None;
+        if self.forward.send_extra().is_some() || !self.forward_target_valid(chat_id, message_id) {
+            self.set_forward_notice("Couldn't set the reminder");
+            return;
+        }
+        self.cancel_forward();
+        self.probe_direct(DirectForward::Remind { send_at }, chat_id, message_id);
+    }
+    /// After a probe resolves forwardable, ensure the Saved Messages chat exists, then dispatch.
+    fn resolve_saved_and_dispatch(&mut self, saved: i64, action: DirectForward) {
+        self.begin_saved_resolution(saved, action, false);
+    }
+    /// Resolve the Saved Messages chat before a bulk forward of the moderation selection.
+    fn resolve_saved_bulk(&mut self, saved: i64) {
+        self.begin_saved_resolution(saved, DirectForward::Forward, true);
+    }
+    /// Ensure the Saved Messages chat is materialised, then dispatch the armed action (single or
+    /// bulk). When the chat is already loaded, dispatch immediately; otherwise issue a correlated
+    /// `createPrivateChat` on the distinct `fzfs:fz:` lane.
+    fn begin_saved_resolution(&mut self, saved: i64, action: DirectForward, bulk: bool) {
+        if self.state.chats.contains_key(&saved) {
+            if bulk {
+                self.send_bulk_forward_to(saved);
+            } else {
+                self.dispatch_saved(saved, action);
+            }
+            return;
+        }
+        // The Saved chat is not loaded: materialise it before forwarding. Correlated on a
+        // distinct `fzfs:fz:` lane so the reply routes only here.
+        let extra = format!("fzfs:{}", self.client.fresh_extra());
+        self.client.send(
+            serde_json::json!({
+                "@type": "createPrivateChat",
+                "@extra": extra,
+                "user_id": saved,
+                "force": false,
+            })
+            .to_string(),
+        );
+        self.saved_chat_pending = Some(SavedChatPending {
+            extra,
+            epoch: self.epoch,
+            saved,
+            action,
+            bulk,
+        });
+    }
+    /// Dispatch the armed action to the (now-loaded) Saved chat.
+    fn dispatch_saved(&mut self, saved: i64, action: DirectForward) {
+        match action {
+            DirectForward::Forward => self.send_forward_to(saved),
+            DirectForward::Remind { send_at } => self.send_reminder_to(saved, send_at),
+        }
+    }
+    /// Forward the moderation selection into the (now-loaded) Saved chat via the bulk lane.
+    fn send_bulk_forward_to(&mut self, saved: i64) {
+        let cmds = self.moderation.forward_selection(saved);
+        self.dispatch_moderation_commands(cmds);
+        self.record_recent(saved);
+        self.forward_dest = None;
+        self.forward_open = false;
+        self.forward_bulk = false;
+        self.forward_note = None;
+    }
+    /// Send a native (attributed) forward of the probed source into `saved`.
+    fn send_forward_to(&mut self, saved: i64) {
+        let Some(extra) = forward::fresh_extra() else {
+            self.set_forward_notice("Couldn't forward the message");
+            return;
+        };
+        let Some(json) = self.forward.confirm(saved, &extra, self.epoch) else {
+            self.set_forward_notice("Couldn't forward the message");
+            return;
+        };
+        self.outbox.push(OutboxEntry {
+            extra: extra.clone(),
+            chat_id: saved,
+            text: "Forwarded message".to_string(),
+            status: SendStatus::Sending,
+            tdlib_id: None,
+            error: None,
+        });
+        self.client.send(json);
+        self.record_recent(saved);
+        self.forward_dest = None;
+        self.forward_open = false;
+        self.forward_note = None;
+        // The request is dispatched; the success notice is reported only when the
+        // `forwardMessages` reply confirms (see `apply_forward_outcome`).
+        self.forward_direct_sent = Some(DirectForward::Forward);
+    }
+    /// Send a scheduled copy (`send_copy = true`) of the probed source into Saved Messages at
+    /// `send_at`, via the `messageSendOptions` scheduling state.
+    fn send_reminder_to(&mut self, saved: i64, send_at: i64) {
+        let options = super::send_modes::message_send_options(
+            &super::send_modes::SendOptions::schedule_at(send_at),
+        );
+        let Some(extra) = forward::fresh_extra() else {
+            self.set_forward_notice("Couldn't set the reminder");
+            return;
+        };
+        let Some(json) = self
+            .forward
+            .confirm_with(saved, &extra, self.epoch, &options, true)
+        else {
+            self.set_forward_notice("Couldn't set the reminder");
+            return;
+        };
+        self.outbox.push(OutboxEntry {
+            extra: extra.clone(),
+            chat_id: saved,
+            text: "Forwarded message".to_string(),
+            status: SendStatus::Sending,
+            tdlib_id: None,
+            error: None,
+        });
+        self.client.send(json);
+        self.record_recent(saved);
+        self.forward_dest = None;
+        self.forward_open = false;
+        self.forward_note = None;
+        // The schedule is dispatched; the success notice is reported only when the
+        // `forwardMessages` reply confirms (see `apply_forward_outcome`).
+        self.forward_direct_sent = Some(DirectForward::Remind { send_at });
+    }
+    /// Handle a correlated `createPrivateChat` reply for the direct Saved-Messages lane. Rejects a
+    /// stale epoch (sends nothing), validates the chat is the own private Saved chat, then
+    /// dispatches the armed action (single forward/reminder, or a bulk forward).
+    fn apply_saved_chat_reply(&mut self, extra: &str, chat: Option<ChatInfo>) {
+        let Some(pending) = self.saved_chat_pending.take_if(|p| p.extra == extra) else {
+            return;
+        };
+        // Stale epoch / not authorised: drop without sending (the next action re-arms).
+        if !self.state.auth.is_ready() || self.epoch != pending.epoch {
+            self.forward.reset();
+            self.forward_direct = None;
+            self.forward_direct_sent = None;
+            self.forward_open = false;
+            return;
+        }
+        let valid = chat.filter(|chat| {
+            chat.id > 0 && chat.kind == ChatKind::Private && chat.user_id == Some(pending.saved)
+        });
+        let Some(chat) = valid else {
+            self.forward.reset();
+            self.forward_direct = None;
+            self.forward_direct_sent = None;
+            self.forward_open = false;
+            self.set_forward_notice("Couldn't forward the message");
+            return;
+        };
+        let id = chat.id;
+        self.apply_chat_update(ChatUpdate::Full(chat));
+        // The forward flow is still Ready (the probe resolved); confirm into the loaded chat.
+        if pending.bulk {
+            self.send_bulk_forward_to(id);
+        } else {
+            self.dispatch_saved(id, pending.action);
+        }
+    }
+    /// Render the "Remind me..." modal (one at a time; cleared on chat switch / auth reset).
+    fn reminder_modal_ui(&mut self, ctx: &egui::Context) {
+        let Some(mut reminder) = self.reminder.take() else {
+            return;
+        };
+        let utc_offset = self.utc_offset_secs.unwrap_or(0);
+        let fmt = self.message_prefs.time_format;
+        let now_unix = super::send_modes::now_unix();
+        let mut set = false;
+        let mut cancelled = false;
+        // The chosen instant is captured here (the closure cannot safely export its local
+        // `send_at`, it is only used for rendering inside the modal).
+        let mut chosen_send_at: Option<i64> = None;
+        let modal = egui::Modal::new(egui::Id::new("reminder")).show(ctx, |ui| {
+            ui.heading("Remind me...");
+            for preset in [
+                super::reminder::ReminderPreset::In1Hour,
+                super::reminder::ReminderPreset::In3Hours,
+                super::reminder::ReminderPreset::TomorrowAt9,
+                super::reminder::ReminderPreset::NextMondayAt9,
+                super::reminder::ReminderPreset::Custom,
+            ] {
+                let label = super::reminder::preset_label(preset, fmt);
+                if ui
+                    .selectable_label(reminder.preset == preset, label)
+                    .clicked()
+                {
+                    reminder.preset = preset;
+                }
+            }
+            if reminder.preset == super::reminder::ReminderPreset::Custom {
+                ui.horizontal(|ui| {
+                    ui.label("When:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut reminder.custom_date)
+                            .hint_text("YYYY-MM-DD")
+                            .desired_width(110.0),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut reminder.custom_time)
+                            .hint_text("HH:MM")
+                            .desired_width(60.0),
+                    );
+                });
+            }
+            let send_at: Option<i64> = match reminder.preset {
+                super::reminder::ReminderPreset::Custom => {
+                    let (d, t) = (reminder.custom_date.trim(), reminder.custom_time.trim());
+                    let mut dp = d.split('-');
+                    let year = dp.next().and_then(|s| s.parse::<i64>().ok());
+                    let month = dp.next().and_then(|s| s.parse::<i64>().ok());
+                    let day = dp.next().and_then(|s| s.parse::<i64>().ok());
+                    let mut tp = t.split(':');
+                    let hour = tp.next().and_then(|s| s.parse::<i64>().ok());
+                    let minute = tp.next().and_then(|s| s.parse::<i64>().ok());
+                    match (year, month, day, hour, minute) {
+                        (Some(y), Some(mo), Some(da), Some(h), Some(mi)) => {
+                            // The pure helper validates the wall-clock fields and builds the UTC
+                            // epoch; an impossible date/time yields None.
+                            super::reminder::custom_time(y, mo, da, h, mi, utc_offset)
+                        }
+                        _ => None,
+                    }
+                }
+                _ => Some(super::reminder::preset_time(
+                    reminder.preset,
+                    now_unix,
+                    utc_offset,
+                )),
+            };
+            // Show the chosen local instant before confirming (never the message text/ids).
+            if let Some(ts) = send_at {
+                let shown = super::msg_time::full_datetime(ts, utc_offset, fmt);
+                if !shown.is_empty() {
+                    ui.label(format!("Will send {shown}"));
+                }
+            }
+            let (can_set, reason) = match send_at {
+                Some(ts) => match super::reminder::validate(ts, now_unix) {
+                    Ok(()) => (true, None),
+                    Err(super::reminder::ReminderError::NotFarEnough) => {
+                        (false, Some("Pick a time in the future".to_string()))
+                    }
+                    Err(super::reminder::ReminderError::TooFar) => {
+                        (false, Some("Pick a time within a year".to_string()))
+                    }
+                },
+                None => (false, Some("Pick a valid date/time".to_string())),
+            };
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(can_set, egui::Button::new("Set reminder"))
+                    .clicked()
+                {
+                    set = true;
+                    chosen_send_at = send_at;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancelled = true;
+                }
+            });
+            if let Some(reason) = &reason {
+                ui.weak(reason);
+            }
+        });
+        if modal.should_close() {
+            cancelled = true;
+        }
+        let (chat_id, message_id) = reminder.source;
+        self.reminder = Some(reminder);
+        if set {
+            if let Some(ts) = chosen_send_at {
+                self.begin_reminder(chat_id, message_id, ts);
+            }
+        } else if cancelled {
+            self.reminder = None;
+        }
     }
     fn send_typing_if_needed(&mut self) {
         if self.composer.trim().is_empty() {
@@ -19101,6 +19705,7 @@ impl TelegramSession {
         self.poll_compose_modal_ui(ui.ctx());
         self.media_modal_ui(ui.ctx());
         self.forward_modal_ui(ui.ctx());
+        self.reminder_modal_ui(ui.ctx());
         self.image_viewer_ui(ui.ctx());
         // The account-level Downloads window and media-export modal are drawn from
         // `account_windows_ui` (by the host, once per frame) so they render even when no
@@ -20445,6 +21050,16 @@ impl TelegramSession {
         }) {
             ui.label("Message scheduled.");
             ui.ctx().request_repaint_after(Duration::from_secs(1));
+        }
+        // A transient direct-forward / reminder notice (success or failure). It ages out so it
+        // never lingers, and never logs message text/ids.
+        if let Some((notice, till)) = &self.forward_notice {
+            if notice_visible(*till, Instant::now()) {
+                ui.label(notice);
+                ui.ctx().request_repaint_after(Duration::from_secs(1));
+            } else {
+                self.forward_notice = None;
+            }
         }
         ui.vertical(|ui| {
             // While a Mini App is open, its native chrome (main/secondary/back/settings)
@@ -21931,6 +22546,31 @@ impl TelegramSession {
                     .clicked()
             {
                 self.open_forward(m.chat_id, m.id);
+                ui.close();
+            }
+            // Quick forwarding lanes: "Forward to Saved Messages" and "Remind me..." bypass the
+            // destination picker and target Saved Messages directly. Both are hidden in secret
+            // chats (ephemeral content fails closed) and, for Saved-Forward, when the current
+            // chat is Saved Messages itself (nothing to forward into itself). Forwardability is
+            // resolved by the probe; a refusal surfaces a notice rather than hiding the item.
+            let saved_id = self.self_user_id();
+            let in_saved_chat = saved_id.is_some_and(|id| id == m.chat_id);
+            let protected = m.media_gate.protected_content;
+            if super::forward::saved_forward_available(
+                m.id,
+                secret,
+                protected,
+                saved_id.is_some(),
+                in_saved_chat,
+            ) && ui.button("Forward to Saved Messages").clicked()
+            {
+                self.open_saved_forward(m.chat_id, m.id);
+                ui.close();
+            }
+            if super::forward::remind_available(m.id, secret, protected, saved_id.is_some())
+                && ui.button("Remind me...").clicked()
+            {
+                self.open_reminder(m.chat_id, m.id);
                 ui.close();
             }
             // Chat-scoped moderation multi-select: a "Select"/"Deselect" entry starts
@@ -30544,6 +31184,545 @@ mod tests {
         );
         assert!(session.outbox.is_empty());
     }
+    /// A `messageProperties` reply for a forward probe. `protected` sets both protection flags.
+    fn forward_props(extra: &str, can_forward: bool, protected: bool) -> String {
+        let (cur, other) = if protected {
+            (true, false)
+        } else {
+            (false, false)
+        };
+        serde_json::json!({
+            "@type": "messageProperties",
+            "@extra": extra,
+            "can_be_forwarded": can_forward,
+            "has_protected_content_by_current_user": cur,
+            "has_protected_content_by_other_user": other,
+        })
+        .to_string()
+    }
+    /// A Saved Messages `ChatInfo` (own private chat id 7) for a `SavedChatReply` fixture.
+    fn saved_chat_info() -> ChatInfo {
+        ChatInfo {
+            id: 7,
+            title: "Saved Messages".to_string(),
+            unread_count: 0,
+            last_message: None,
+            order: Some(100),
+            kind: ChatKind::Private,
+            user_id: Some(7),
+            avatar: None,
+            permissions: ChatPermissions::default(),
+            message_auto_delete_time: None,
+            notification_settings: None,
+            positions: Vec::new(),
+        }
+    }
+    #[test]
+    fn saved_forward_dispatches_directly_when_saved_chat_is_loaded() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        // Load the Saved Messages chat (own id 7) so the direct lane can dispatch immediately.
+        session.apply(private_chat(7, 7));
+        session.open_saved_forward(5, 10);
+        let probe = fake.last_extra_of_type("getMessageProperties").unwrap();
+        session.apply_forward(forward_props(&probe, true, false));
+        // A native forward into Saved: no createPrivateChat, chat_id 7, attributed copy off.
+        assert!(!fake.sent_any("\"@type\":\"createPrivateChat\""));
+        let sends = fake.sent_bodies_of_type("forwardMessages");
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0]["chat_id"], 7);
+        assert_eq!(sends[0]["send_copy"], false);
+        assert!(session.forward_recent.contains(&7));
+        assert_eq!(session.forward_direct, None);
+    }
+    #[test]
+    fn saved_forward_resolves_missing_saved_chat_before_forwarding() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        // Saved Messages (own id 7) is not yet in the local chat list.
+        assert!(!session.state.chats.contains_key(&7));
+        session.open_saved_forward(5, 10);
+        let probe = fake.last_extra_of_type("getMessageProperties").unwrap();
+        session.apply_forward(forward_props(&probe, true, false));
+        // Materialise the Saved chat via createPrivateChat on the fzfs:fz: lane.
+        let extra = fake.last_extra_of_type("createPrivateChat").unwrap();
+        assert!(extra.starts_with("fzfs:fz:"), "lane prefix {extra}");
+        assert!(!fake.sent_any("\"@type\":\"forwardMessages\""));
+        // The correlated reply resolves the chat, then forwards into it.
+        session.apply(TgEvent::SavedChatReply {
+            extra,
+            chat: Some(saved_chat_info()),
+        });
+        let sends = fake.sent_bodies_of_type("forwardMessages");
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0]["chat_id"], 7);
+        assert!(session.state.chats.contains_key(&7));
+        assert!(session.forward_recent.contains(&7));
+    }
+    #[test]
+    fn reminder_schedules_a_copy_into_saved_messages() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        assert!(!session.state.chats.contains_key(&7));
+        let send_at = super::super::send_modes::now_unix() + 3_600;
+        session.begin_reminder(5, 10, send_at);
+        assert!(
+            session.reminder.is_none(),
+            "begin_reminder must close the reminder modal"
+        );
+        let probe = fake.last_extra_of_type("getMessageProperties").unwrap();
+        session.apply_forward(forward_props(&probe, true, false));
+        let extra = fake.last_extra_of_type("createPrivateChat").unwrap();
+        session.apply(TgEvent::SavedChatReply {
+            extra,
+            chat: Some(saved_chat_info()),
+        });
+        let sends = fake.sent_bodies_of_type("forwardMessages");
+        assert_eq!(sends.len(), 1);
+        let send = &sends[0];
+        assert_eq!(send["chat_id"], 7);
+        assert_eq!(
+            send["send_copy"], true,
+            "a reminder sends a copy, not a native forward"
+        );
+        assert_eq!(
+            send["options"]["scheduling_state"]["@type"],
+            "messageSchedulingStateSendAtDate"
+        );
+        assert_eq!(send["options"]["scheduling_state"]["send_date"], send_at);
+        assert_eq!(send["options"]["scheduling_state"]["repeat_period"], 0);
+        assert!(session.forward_recent.contains(&7));
+    }
+    #[test]
+    fn reminder_modal_renders_without_consuming_state() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        session.open_reminder(5, 11);
+        assert!(session.reminder.is_some());
+        let ctx = egui::Context::default();
+        let screen =
+            egui::Rect::from_min_size(egui::Pos2::new(0.0, 0.0), egui::vec2(1200.0, 800.0));
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |_ui| {
+                    session.reminder_modal_ui(ctx);
+                });
+            },
+        );
+        // Nothing was clicked, so the modal stays open after a frame.
+        assert!(session.reminder.is_some());
+    }
+    #[test]
+    fn pinned_chat_ids_feed_sections_in_main_list_order() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        establish_identity(&mut session, &fake);
+        for id in [3, 4, 5] {
+            session.apply(private_chat(id, id));
+        }
+        session.state.chats.get_mut(&3).unwrap().order = Some(50);
+        session.state.chats.get_mut(&4).unwrap().order = Some(10);
+        session.state.chats.get_mut(&5).unwrap().order = Some(90);
+        // Mark each as pinned to the Main list via the server chat-position lane.
+        for (id, order) in [(3, "50"), (4, "10"), (5, "90")] {
+            session.apply(TgEvent::ArchiveUpdate(format!(
+                r#"{{"@type":"updateChatDraftMessage","chat_id":{id},"positions":[{{"@type":"chatPosition","list":{{"@type":"chatListMain"}},"order":"{order}","is_pinned":true}}]}}"#
+            )));
+        }
+        // Pinned order is newest first: order 90, 50, 10 -> ids 5, 3, 4.
+        assert_eq!(session.pinned_chat_ids(), vec![5, 3, 4]);
+    }
+    #[test]
+    fn recent_forward_destinations_are_recorded_and_capped() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        establish_identity(&mut session, &fake);
+        for id in [1, 2, 3, 4, 5, 6, 7] {
+            session.record_recent(id);
+        }
+        assert_eq!(session.forward_recent.len(), forward::MAX_RECENT_SECTIONS);
+        assert_eq!(session.forward_recent, vec![7, 6, 5, 4, 3]);
+        // Re-recording an existing id moves it to the front without duplicating.
+        session.record_recent(5);
+        assert_eq!(session.forward_recent, vec![5, 7, 6, 4, 3]);
+    }
+    #[test]
+    fn stale_epoch_saved_chat_reply_sends_nothing() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        session.open_saved_forward(5, 10);
+        let probe = fake.last_extra_of_type("getMessageProperties").unwrap();
+        session.apply_forward(forward_props(&probe, true, false));
+        let extra = fake.last_extra_of_type("createPrivateChat").unwrap();
+        // Advance the epoch, then deliver the reply: it must be dropped (no send).
+        session.epoch += 1;
+        session.apply(TgEvent::SavedChatReply {
+            extra,
+            chat: Some(saved_chat_info()),
+        });
+        assert!(!fake.sent_any("\"@type\":\"forwardMessages\""));
+        assert_eq!(session.forward_direct, None);
+    }
+
+    // ------------------------------------------ quick-forward lifecycle follow-ups
+
+    #[test]
+    fn forward_notice_is_visible_until_ttl_elapses() {
+        let now = Instant::now();
+        let till = now + FORWARD_NOTICE_TTL;
+        // A notice with expiry `now + 4s` is visible immediately and survives a same-instant poll.
+        assert!(notice_visible(till, now));
+        assert!(notice_visible(till, now));
+        // After the TTL (4s) elapses it is gone, well before now + 5s.
+        assert!(!notice_visible(till, now + FORWARD_NOTICE_TTL));
+        assert!(!notice_visible(till, now + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn set_forward_notice_uses_a_positive_ttl() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        session.set_forward_notice("hi");
+        let (_, till) = session.forward_notice.as_ref().expect("notice set");
+        // The stored instant is an expiry in the future, not a "now" that instantly expires.
+        assert!(*till > Instant::now());
+        assert!(notice_visible(*till, Instant::now()));
+    }
+
+    #[test]
+    fn saved_forward_success_notice_only_after_send_reply() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        session.apply(private_chat(7, 7));
+        session.open_saved_forward(5, 10);
+        let probe = fake.last_extra_of_type("getMessageProperties").unwrap();
+        session.apply_forward(forward_props(&probe, true, false));
+        // The request is dispatched but the reply has not confirmed yet: no premature success.
+        assert!(session.forward_notice.is_none());
+        assert_eq!(session.forward_direct_sent, Some(DirectForward::Forward));
+        let extra = fake.last_extra_of_type("forwardMessages").unwrap();
+        let reply = serde_json::json!({
+            "@type":"messages","@extra":extra,
+            "messages":[{"id":55,"chat_id":7,"sending_state":null}],
+        });
+        session.apply_forward(reply.to_string());
+        let notice = session.forward_notice.as_ref().map(|(n, _)| n.clone());
+        assert_eq!(notice.as_deref(), Some("Forwarded to Saved Messages"));
+        assert_eq!(session.forward_direct_sent, None);
+    }
+
+    #[test]
+    fn saved_forward_failure_reply_surfaces_direct_notice() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        session.apply(private_chat(7, 7));
+        session.open_saved_forward(5, 10);
+        let probe = fake.last_extra_of_type("getMessageProperties").unwrap();
+        session.apply_forward(forward_props(&probe, true, false));
+        let extra = fake.last_extra_of_type("forwardMessages").unwrap();
+        let reply = serde_json::json!({
+            "@type":"error","@extra":extra,"code":400,"message":"Chat not found"
+        });
+        session.apply_forward(reply.to_string());
+        let notice = session.forward_notice.as_ref().map(|(n, _)| n.clone());
+        assert_eq!(notice.as_deref(), Some("Couldn't forward the message"));
+        // The closed picker's note is never used for a direct lane failure.
+        assert!(session.forward_note.is_none());
+        assert_eq!(session.forward_direct, None);
+        assert_eq!(session.forward_direct_sent, None);
+        // The downstream pending bubble is marked failed, never left Sending forever.
+        assert!(
+            session
+                .outbox
+                .iter()
+                .any(|e| e.status == SendStatus::Failed)
+        );
+        assert!(
+            !session
+                .outbox
+                .iter()
+                .any(|e| e.status == SendStatus::Sending)
+        );
+    }
+
+    #[test]
+    fn reminder_success_drops_outbox_without_timeline_entry() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        assert!(!session.state.chats.contains_key(&7));
+        let send_at = super::super::send_modes::now_unix() + 3_600;
+        session.begin_reminder(5, 10, send_at);
+        let probe = fake.last_extra_of_type("getMessageProperties").unwrap();
+        session.apply_forward(forward_props(&probe, true, false));
+        let extra = fake.last_extra_of_type("createPrivateChat").unwrap();
+        session.apply(TgEvent::SavedChatReply {
+            extra,
+            chat: Some(saved_chat_info()),
+        });
+        // The scheduled copy is dispatched: the pending bubble exists until the reply confirms.
+        let send_extra = fake.last_extra_of_type("forwardMessages").unwrap();
+        assert!(session.outbox.iter().any(|e| e.extra == send_extra));
+        let reply = serde_json::json!({
+            "@type":"messages","@extra":send_extra,
+            "messages":[{
+                "id":55,"chat_id":7,"sending_state":null,
+                "scheduling_state":{"@type":"messageSchedulingStateSendAtDate","send_date":send_at,"repeat_period":0}
+            }],
+        });
+        session.apply_forward(reply.to_string());
+        // Follow the scheduled-text-send pattern: no bubble sits on "Sending" and nothing
+        // appears in the Saved Messages timeline before the scheduled time.
+        assert!(session.outbox.is_empty(), "outbox {:?}", session.outbox);
+        assert!(
+            !session
+                .state
+                .messages
+                .get(&7)
+                .is_some_and(|m| m.contains_key(&55)),
+            "no premature timeline row in Saved Messages"
+        );
+        assert_eq!(session.forward_direct_sent, None);
+    }
+
+    #[test]
+    fn saved_forward_identity_gone_resets_flow_and_notices() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        session.apply(private_chat(7, 7));
+        session.open_saved_forward(5, 10);
+        let probe = fake.last_extra_of_type("getMessageProperties").unwrap();
+        // Identity vanishes before the probe resolves: the flow must not stay Ready with
+        // no picker, and the failure must be reported for the armed action.
+        session.identity = None;
+        session.apply_forward(forward_props(&probe, true, false));
+        let notice = session.forward_notice.as_ref().map(|(n, _)| n.clone());
+        assert_eq!(notice.as_deref(), Some("Couldn't forward the message"));
+        assert_eq!(session.forward_direct, None);
+        assert_eq!(session.forward_direct_sent, None);
+        assert!(!session.forward_open);
+        assert_eq!(session.forward_dest, None);
+    }
+
+    #[test]
+    fn direct_probe_refusal_forward_and_remind_sends_nothing() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        session.apply(private_chat(7, 7));
+        // "Forward to Saved Messages" refusal: no forwardMessages, direct lane cleared, notice set.
+        session.open_saved_forward(5, 10);
+        let probe = fake.last_extra_of_type("getMessageProperties").unwrap();
+        session.apply_forward(forward_props(&probe, false, false));
+        assert!(!fake.sent_any("\"@type\":\"forwardMessages\""));
+        assert_eq!(session.forward_direct, None);
+        let notice = session.forward_notice.as_ref().map(|(n, _)| n.clone());
+        assert_eq!(notice.as_deref(), Some("This message can't be forwarded"));
+        // "Remind me..." refusal: same, but with the reminder notice.
+        let send_at = super::super::send_modes::now_unix() + 3_600;
+        session.begin_reminder(5, 10, send_at);
+        let probe = fake.last_extra_of_type("getMessageProperties").unwrap();
+        session.apply_forward(forward_props(&probe, false, false));
+        assert!(!fake.sent_any("\"@type\":\"forwardMessages\""));
+        assert_eq!(session.forward_direct, None);
+        let notice = session.forward_notice.as_ref().map(|(n, _)| n.clone());
+        assert_eq!(notice.as_deref(), Some("Couldn't set the reminder"));
+    }
+
+    #[test]
+    fn quick_menu_availability_hides_secret_and_protected() {
+        // Secret chat: both quick lanes hidden.
+        assert!(!forward::saved_forward_available(
+            10, true, false, true, false
+        ));
+        assert!(!forward::remind_available(10, true, false, true));
+        // Protected content: both quick lanes hidden (never rely on the probe alone).
+        assert!(!forward::saved_forward_available(
+            10, false, true, true, false
+        ));
+        assert!(!forward::remind_available(10, false, true, true));
+        // The ordinary forwardable case remains available.
+        assert!(forward::saved_forward_available(
+            10, false, false, true, false
+        ));
+        assert!(forward::remind_available(10, false, false, true));
+    }
+
+    #[test]
+    fn protected_message_fails_forward_copy_gate() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        let clean = session.state.messages[&5][&10].clone();
+        assert!(session.message_copy_allowed(&clean));
+        session
+            .state
+            .messages
+            .get_mut(&5)
+            .unwrap()
+            .get_mut(&10)
+            .unwrap()
+            .media_gate
+            .protected_content = true;
+        let protected = session.state.messages[&5][&10].clone();
+        assert!(!session.message_copy_allowed(&protected));
+    }
+
+    #[test]
+    fn reminder_cleared_on_chat_switch_and_auth_reset() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        session.apply(private_chat(6, 6));
+        session.open_reminder(5, 11);
+        assert!(session.reminder.is_some());
+        // Switching to another chat clears the open reminder modal.
+        session.open_chat(6);
+        assert!(session.reminder.is_none());
+        // Re-open and reset auth: the reminder is cleared too.
+        session.open_reminder(5, 11);
+        assert!(session.reminder.is_some());
+        session.apply(TgEvent::auth(AuthState::LoggingOut));
+        assert!(session.reminder.is_none());
+    }
+
+    #[test]
+    fn forward_recent_cleared_on_auth_reset_but_kept_on_chat_switch() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        session.apply(private_chat(6, 6));
+        session.record_recent(7);
+        session.record_recent(9);
+        assert_eq!(session.forward_recent, vec![9, 7]);
+        // Switching chats keeps the session-scoped recent list.
+        session.open_chat(6);
+        assert_eq!(session.forward_recent, vec![9, 7]);
+        // Auth/log-out drops it wholesale.
+        session.apply(TgEvent::auth(AuthState::LoggingOut));
+        assert!(session.forward_recent.is_empty());
+    }
+
+    #[test]
+    fn own_id_unknown_no_saved_section_and_no_direct_actions() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        // Drop the identity so self_user_id() is None.
+        session.identity = None;
+        // Pure quick_sections: no Saved section when the own id is unknown.
+        let sections =
+            forward::quick_sections(&[forward::Dest { id: 5 }], session.self_user_id(), &[], &[]);
+        assert_eq!(sections.saved, None);
+        // open_saved_forward with no own id: no probe armed, no picker opened.
+        session.open_saved_forward(5, 10);
+        assert!(!fake.sent_any("\"@type\":\"getMessageProperties\""));
+        assert!(!session.forward_open);
+        // open_reminder with no own id: no modal opened.
+        session.open_reminder(5, 11);
+        assert!(session.reminder.is_none());
+    }
+
+    #[test]
+    fn in_one_hour_preset_end_to_end_schedules_a_copy() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        // Open the reminder modal (its default preset is "In 1 hour").
+        session.open_reminder(5, 10);
+        let state = session.reminder.as_ref().expect("modal open");
+        assert_eq!(
+            state.preset,
+            super::super::reminder::ReminderPreset::In1Hour
+        );
+        let utc_offset = session.utc_offset_secs.unwrap_or(0);
+        let now_unix = super::super::send_modes::now_unix();
+        let send_at = super::super::reminder::preset_time(
+            super::super::reminder::ReminderPreset::In1Hour,
+            now_unix,
+            utc_offset,
+        );
+        let expect = now_unix + 3_600;
+        assert_eq!(send_at, expect);
+        // "Set reminder": probe, resolve the Saved chat, then dispatch the scheduled copy.
+        session.begin_reminder(5, 10, send_at);
+        let probe = fake.last_extra_of_type("getMessageProperties").unwrap();
+        session.apply_forward(forward_props(&probe, true, false));
+        let extra = fake.last_extra_of_type("createPrivateChat").unwrap();
+        session.apply(TgEvent::SavedChatReply {
+            extra,
+            chat: Some(saved_chat_info()),
+        });
+        let sends = fake.sent_bodies_of_type("forwardMessages");
+        assert_eq!(sends.len(), 1);
+        let send = &sends[0];
+        assert_eq!(send["chat_id"], 7);
+        assert_eq!(send["send_copy"], true);
+        assert_eq!(
+            send["options"]["scheduling_state"]["@type"],
+            "messageSchedulingStateSendAtDate"
+        );
+        assert_eq!(send["options"]["scheduling_state"]["send_date"], expect);
+        assert_eq!(send["options"]["scheduling_state"]["repeat_period"], 0);
+    }
+
+    #[test]
+    fn saved_forward_not_offered_inside_saved_messages_chat() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        session.apply(private_chat(7, 7));
+        session.open_chat(7);
+        // A message inside Saved Messages itself: forwarding into Saved is not offered (the id
+        // equals the own id), but "Remind me..." stays available.
+        let saved = session.self_user_id();
+        let in_saved_chat = saved.is_some_and(|id| id == 7);
+        assert!(!super::super::forward::saved_forward_available(
+            10,
+            false,
+            false,
+            saved.is_some(),
+            in_saved_chat
+        ));
+        assert!(super::super::forward::remind_available(
+            10,
+            false,
+            false,
+            saved.is_some()
+        ));
+    }
+
     #[test]
     fn document_sending_requires_current_permission_and_known_chat() {
         let fake = FakeClient::new();

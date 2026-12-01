@@ -890,6 +890,13 @@ pub enum TgEvent {
         extra: String,
         chat: Option<ChatInfo>,
     },
+    /// A correlated `createPrivateChat` reply for the direct saved-Messages forward/reminder
+    /// lane (`fzfs:` `@extra`). Carries the resolved chat object (or `None` on an error) so the
+    /// session can forward into Saved Messages once it has been materialised locally.
+    SavedChatReply {
+        extra: String,
+        chat: Option<ChatInfo>,
+    },
     ChatMute(String),
     /// A correlated sponsored-message reply (`sponsoredMessages` / `error` /
     /// `reportSponsoredResult*` / `ok`) tagged with `fzsp` `@extra`, carried raw so
@@ -1227,6 +1234,11 @@ impl fmt::Debug for TgEvent {
             TgEvent::Membership(s) => f.debug_tuple("Membership").field(s).finish(),
             TgEvent::SavedMessagesReply { extra, chat } => f
                 .debug_struct("SavedMessagesReply")
+                .field("extra", extra)
+                .field("chat", chat)
+                .finish(),
+            TgEvent::SavedChatReply { extra, chat } => f
+                .debug_struct("SavedChatReply")
                 .field("extra", extra)
                 .field("chat", chat)
                 .finish(),

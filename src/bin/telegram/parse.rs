@@ -284,6 +284,23 @@ pub fn parse_update(raw: &str) -> Option<TgEvent> {
             chat: (kind == "chat").then(|| chat_from(&v)).flatten(),
         });
     }
+    // The direct Saved-Messages forward/reminder lane resolves the Saved chat via
+    // `createPrivateChat`; its reply carries a `fzfs:fz:`-prefixed `@extra` (hex suffix,
+    // matching the `fzsm:fz:` Saved-Messages lane shape), so a foreign `@extra` that merely
+    // starts with `fzfs` is not mis-claimed.
+    if !kind.starts_with("update")
+        && v["@extra"].as_str().is_some_and(|extra| {
+            extra
+                .strip_prefix("fzfs:fz:")
+                .is_some_and(|suffix| !suffix.is_empty() && u64::from_str_radix(suffix, 16).is_ok())
+        })
+    {
+        let extra = v["@extra"].as_str().unwrap_or("").to_string();
+        return Some(TgEvent::SavedChatReply {
+            extra,
+            chat: (kind == "chat").then(|| chat_from(&v)).flatten(),
+        });
+    }
     // `fzfw`-prefixed replies belong to the forward coordinator (`getMessageProperties` /
     // `forwardMessages` / `error`). Raw JSON is retained so the coordinator can exact-correlate
     // and revalidate the source permission and the dispatch outcome.
@@ -1998,7 +2015,7 @@ mod tests {
             "fzs", "fzr", "fzi", "fzf", "fzip", "fzdp", "fzds", "fzpg", "fzsv", "fzsp", "fzgp",
             "fzci", "fzli", "fzft", "fzfa", "fzme", "fzib", "fzkb", "fzma", "fzcl", "fzcm", "fzcf",
             "fzsq", "fzq", "fzsm", "fzfw", "fzcp", "fzw", "fzx", "fzce", "fztg", "fzra", "fzbm",
-            "fzbr", "fzbot", "fzpe",
+            "fzbr", "fzbot", "fzpe", "fzfs",
         ];
         // The generic `fz:` prefix must never be prefixed by, nor prefix, any lane tag.
         for &tag in lane_tags {
@@ -3813,6 +3830,7 @@ mod tests {
         "fzhs",
         "fzhm",
         "fzfe",
+        "fzfs",
     ];
     #[test]
     fn write_lane_prefixes_never_collide_with_existing_lanes() {
@@ -3847,5 +3865,38 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn saved_chat_lane_is_fzfs_prefixed_and_not_stolen() {
+        // A fzfs: reply routes to SavedChatReply with the chat object.
+        let raw = r#"{"@type":"chat","@extra":"fzfs:fz:2a","id":"7","type":{"@type":"chatTypePrivate","user_id":"7"}}"#;
+        assert!(matches!(
+            super::parse_update(raw),
+            Some(super::TgEvent::SavedChatReply { extra, chat: Some(_) }) if extra == "fzfs:fz:2a"
+        ));
+        // A non-hex suffix is not claimed (foreign).
+        let foreign = r#"{"@type":"chat","@extra":"fzfs:fz:zz","id":"7","type":{"@type":"chatTypePrivate","user_id":"7"}}"#;
+        assert!(
+            !matches!(
+                super::parse_update(foreign),
+                Some(super::TgEvent::SavedChatReply { .. })
+            ),
+            "fzfs:fz:zz must not be claimed"
+        );
+        // `fzf` (favorites) is the only textual prefix of `fzfs`; its digit-only tail check
+        // must ensure it does not mis-claim a `fzfs:` reply, and a real favorites token must
+        // never route to SavedChatReply.
+        assert!(
+            !crate::telegram::favorites::is_favorites_extra("fzfs:fz:2a"),
+            "fzfs must not be claimed by the fzf favorites lane"
+        );
+        let fav = r#"{"@type":"animations","@extra":"fzf1"}"#;
+        assert!(matches!(
+            super::parse_update(fav),
+            Some(super::TgEvent::Favorites(_))
+        ));
+        // The new tag is disjoint from the generic `fz:` token.
+        let tag = "fzfs:";
+        assert!(!tag.starts_with("fz:") && !"fz:".starts_with(tag));
     }
 }

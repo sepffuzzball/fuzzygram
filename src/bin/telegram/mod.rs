@@ -205,6 +205,8 @@ pub mod raster;
 pub mod raw;
 /// Typed, bounded parsers and request builders for TDLib message reactions (self-contained).
 pub mod reactions;
+/// Pure "Remind me..." time computation and validation (UTC offset injected).
+pub mod reminder;
 pub mod resend;
 pub mod rich;
 /// Typed composition + rendering for TDLib `formattedText`: inbound/outbound
