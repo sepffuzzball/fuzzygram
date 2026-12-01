@@ -369,6 +369,11 @@ const TGS_TILE_CAP: usize = 96;
 /// playback without re-downloading; the entry set is pruned to this bound, and
 /// only inactive entries (no live player/download) are evicted.
 const AUTOPLAY_MAX_ENTRIES: usize = 12;
+/// Bound on the session's manual play-once override set. When it overflows the
+/// least-recently-used key is evicted, so a long scroll never grows the set unbounded.
+const MANUAL_AUTOPLAY_CAP: usize = 64;
+/// Diameter (px) of the centered play-once badge, scaled down to fit a tiny tile.
+const PLAY_BADGE_DIAMETER: f32 = 40.0;
 /// Maximum number of `getChatSponsoredMessages` roster fetches per frame. Sponsored
 /// rosters are requested by *bounded selected-chat work* (the selected chat, the
 /// user-chosen prepare target, then visible candidates) rather than asking every known
@@ -1000,13 +1005,15 @@ impl Autoplay {
         self.loop_overrides.remove(&key);
     }
     /// Stop every entry the given prefs no longer allow, so a disabled autoplay
-    /// switch never leaves a live player running. Returns the number of entries
-    /// retired (test-only bookkeeping; the value is ignored in release builds).
-    fn retire_disabled(&mut self, media: &MediaPrefs) -> usize {
+    /// switch never leaves a live player running. Keys in `manual` (the session's
+    /// play-once override set) are treated as allowed and never retired. Returns the
+    /// number of entries retired (test-only bookkeeping; the value is ignored in
+    /// release builds).
+    fn retire_disabled(&mut self, media: &MediaPrefs, manual: &HashSet<(i64, i64)>) -> usize {
         let disabled: Vec<(i64, i64)> = self
             .entries
             .iter()
-            .filter(|(_, e)| !media.allows(e.source.kind, e.source.size))
+            .filter(|(k, e)| !manual.contains(k) && !media.allows(e.source.kind, e.source.size))
             .map(|(k, _)| *k)
             .collect();
         for key in &disabled {
@@ -2313,6 +2320,11 @@ pub struct TelegramSession {
     /// Per-row GPU textures for an actively played animation frame (bounded by the
     /// visibility of the current chat).
     autoplay_textures: HashMap<(i64, i64), egui::TextureHandle>,
+    /// Bounded set of `(chat_id, message_id)` rows the user explicitly clicked the
+    /// play-once badge on, so autoplay treats them as allowed even though their kind
+    /// switch or size cap would otherwise block them. Evicts the oldest key past
+    /// [`MANUAL_AUTOPLAY_CAP`]. Cleared on auth/epoch change or full preview reset.
+    manual_autoplay: LruMap<(i64, i64), ()>,
     /// Set when an inline media overlay control (Replay/Loop toggle) was clicked this
     /// frame, so the bubble's click handler never opens the static image viewer from a
     /// video control. Reset at the start of every bubble render.
@@ -2323,6 +2335,11 @@ pub struct TelegramSession {
     /// registered on top of the interact and win the click (egui treats the last-registered
     /// widget as the front-most on an overlapping tie). Reset per bubble.
     autoplay_control_rect: Option<egui::Rect>,
+    /// The play-once badge circle rect recorded for the row being rendered, drawn and
+    /// hit-tested *after* the media interact is registered (so the badge is front-most
+    /// over the tile and wins its own click). Cleared at the start of each bubble render
+    /// and consumed by [`Self::render_play_badge`].
+    play_badge_rect: Option<egui::Rect>,
     /// The explicit per-message interaction id used for the media surface, recorded in
     /// test builds so a test can assert it is stable across playback states (never churns
     /// between a "bubble-media" id and the inner frame response id).
@@ -2898,8 +2915,10 @@ impl TelegramSession {
             drawer_drop: None,
             autoplay,
             autoplay_textures: HashMap::new(),
+            manual_autoplay: LruMap::new(MANUAL_AUTOPLAY_CAP),
             media_control_clicked: false,
             autoplay_control_rect: None,
+            play_badge_rect: None,
             #[cfg(test)]
             media_interact_id: None,
             #[cfg(test)]
@@ -3049,8 +3068,9 @@ impl TelegramSession {
         // Retire players that the new prefs disable: an inline autoplay entry whose
         // kind+size is no longer allowed is stopped (so it never keeps a live FFmpeg
         // child), and the bounded WebM emoji players are stopped when animated emoji
-        // are disabled.
-        let retirements = self.autoplay.retire_disabled(&prefs)
+        // are disabled. A row the user manually overrode to play once stays.
+        let manual: HashSet<(i64, i64)> = self.manual_autoplay.iter().map(|(k, _)| *k).collect();
+        let retirements = self.autoplay.retire_disabled(&prefs, &manual)
             + usize::from(self.autoplay_emoji_disabled(&prefs));
         self.media = prefs;
         // `retirements` is only read in test builds (to prove a ptr-identical Arc is
@@ -10788,6 +10808,9 @@ impl TelegramSession {
         self.preview.set_epoch(preview::AuthEpoch(self.epoch));
         self.raster.set_epoch(preview::AuthEpoch(self.epoch));
         self.autoplay.set_epoch(self.epoch);
+        // A play-once override from a previous auth/account epoch is meaningless; clear it
+        // alongside the autoplay state so a stale override never leaks across accounts.
+        self.manual_autoplay.clear();
         self.tgs_stickers.set_epoch(self.epoch);
         self.tgs_tiles.clear();
         self.custom_emoji.set_epoch(self.epoch);
@@ -10807,6 +10830,8 @@ impl TelegramSession {
         self.raster_status.clear();
         // Autoplay is scoped to the open chat and active auth/account.
         self.autoplay.clear();
+        // The play-once override set is session-scoped; clear it alongside autoplay state.
+        self.manual_autoplay.clear();
         self.autoplay_textures.clear();
         // Deferred covers are chat/account-scoped too.
         self.cover_from_autoplay.clear();
@@ -18425,6 +18450,111 @@ impl TelegramSession {
         resp.on_hover_text("Click to reveal");
         Some(rect)
     }
+    /// Whether an inline autoplay source on message `m` may currently play, given the
+    /// user's preferences. A row the user explicitly overrode to play once is always
+    /// allowed (the user cap is intentionally bypassed for it); otherwise the media
+    /// prefs gate on kind+size. Single source of truth for every autoplay gate so the
+    /// scheduling, rendering and retirement paths cannot drift.
+    fn autoplay_permitted(&self, m: &Message, src: &InlineSource) -> bool {
+        self.manual_autoplay.contains_key(&(m.chat_id, m.id))
+            || self.media.allows(src.kind, src.size)
+    }
+    /// Whether the still cover of message `m` should carry a centered play-once badge.
+    ///
+    /// True only for a `Gif`/`Video` inline source that is blocked by the media prefs
+    /// (disabled kind switch, or over the user size cap) and is not manually overridden.
+    /// Concealed rows (SFW / filter / secret fail-closed) never show a badge, and rows
+    /// with no source or another `AutoplayKind` (stickers, emoji, the drawer) stay static
+    /// as before.
+    fn autoplay_badge_wanted(&self, m: &Message, media: &TimelineMedia) -> bool {
+        // Concealment is checked first and unchanged: a concealed tile never shows a
+        // badge, and a badge click never reveals.
+        if self.sfw_media_concealed(media, (m.chat_id, m.id))
+            || self.sfw_msg_concealed(m)
+            || self.filter_msg_concealed(m)
+            || !self.secret_media_allowed(m.chat_id)
+        {
+            return false;
+        }
+        let Some(src) = media.autoplay_source() else {
+            return false;
+        };
+        if !matches!(src.kind, AutoplayKind::Gif | AutoplayKind::Video) {
+            return false;
+        }
+        !self.autoplay_permitted(m, &src)
+    }
+    /// Play an inline animation/video row once, even though its kind switch or size cap
+    /// blocks autoplay. Records the row in the manual override set and immediately ensures
+    /// the autoplay coordinator downloads it with `looping = false` (once) and the fixed
+    /// download gate (the user cap does not apply because the user explicitly asked).
+    fn play_once(&mut self, m: &Message) {
+        let Some(src) = m.media.as_ref().and_then(|media| media.autoplay_source()) else {
+            return;
+        };
+        if !matches!(src.kind, AutoplayKind::Gif | AutoplayKind::Video) {
+            return;
+        }
+        let key = (m.chat_id, m.id);
+        self.manual_autoplay.insert(key, ());
+        let mut src_once = src;
+        src_once.looping = false;
+        if let Some(json) = self.autoplay.ensure(
+            m.chat_id,
+            m.id,
+            src_once,
+            playback_source::AUTOPLAY_MAX_BYTES,
+        ) {
+            self.client.send(json);
+        }
+    }
+    /// The centered play-once badge circle rect for a still tile rect, scaled down to fit
+    /// a tiny tile and never larger than the tile itself.
+    #[must_use]
+    fn play_badge_rect(tile: egui::Rect) -> egui::Rect {
+        let d = PLAY_BADGE_DIAMETER.min(tile.width().min(tile.height()));
+        egui::Rect::from_center_size(tile.center(), egui::vec2(d, d))
+    }
+    /// Draw and hit-test the play-once badge for the row rendered this frame, if any.
+    ///
+    /// Must be called *after* the media region interact is registered so the badge is
+    /// front-most over the tile and wins its own click, and any click is consumed via
+    /// [`Self::media_control_clicked`] so the tile handler (AV viewer / other) does not
+    /// also fire.
+    fn render_play_badge(&mut self, ui: &mut egui::Ui, m: &Message) {
+        let Some(badge_rect) = self.play_badge_rect.take() else {
+            return;
+        };
+        let key = (m.chat_id, m.id);
+        // A stable Id salted with chat/msg so the badge never steals clicks from the tile
+        // interact (which has its own distinct Id) and never clashes across rows.
+        let id = egui::Id::new(("play-once-badge", key.0, key.1));
+        let resp = ui.interact(badge_rect, id, egui::Sense::click());
+        let center = badge_rect.center();
+        let r = badge_rect.width() * 0.5;
+        let painter = ui.painter();
+        // Filled translucent dark circle with a white play triangle.
+        painter.circle_filled(center, r, egui::Color32::from_black_alpha(155));
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                egui::pos2(center.x - r * 0.28, center.y - r * 0.40),
+                egui::pos2(center.x - r * 0.28, center.y + r * 0.40),
+                egui::pos2(center.x + r * 0.50, center.y),
+            ],
+            egui::Color32::WHITE,
+            egui::Stroke::NONE,
+        ));
+        let resp = resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Play once");
+        if resp.clicked() {
+            self.play_once(m);
+            // Consume the click: the tile's own click handler (AV viewer / static viewer)
+            // must not also open for the same click.
+            self.media_control_clicked = true;
+            ui.ctx().request_repaint();
+        }
+    }
     /// Schedule the automatic previews/scans for a **visible** message row: the
     /// inline raster (photo/cover/original static WebP) at low priority, and the group
     /// sender avatar.
@@ -18452,10 +18582,18 @@ impl TelegramSession {
         if self.sfw_msg_concealed(m) || self.filter_msg_concealed(m) {
             return;
         }
-        let source = m.media.as_ref().and_then(|media| media.autoplay_source());
+        let mut source = m.media.as_ref().and_then(|media| media.autoplay_source());
+        // A manually overridden row always plays once even if its source would otherwise
+        // loop; this must survive a re-schedule after an offscreen eviction.
+        if source.is_some_and(|_| self.manual_autoplay.contains_key(&(m.chat_id, m.id)))
+            && let Some(s) = source.as_mut()
+        {
+            s.looping = false;
+        }
         // A source the user disabled (or that exceeds the size cap) is never
-        // auto-downloaded; its static cover is ensured directly instead.
-        let source_allowed = source.is_some_and(|src| self.media.allows(src.kind, src.size));
+        // auto-downloaded; its static cover is ensured directly instead. A manually
+        // overridden row is treated as allowed.
+        let source_allowed = source.is_some_and(|src| self.autoplay_permitted(m, &src));
         let raster = m.media.as_ref().and_then(|media| media.auto_raster());
         let same_file = match (source, raster) {
             (Some(s), Some(r)) if source_allowed => s.file_id == r.file_id,
@@ -18636,6 +18774,7 @@ impl TelegramSession {
         // autoplay-control rect from a previous bubble that rendered no media.
         self.media_control_clicked = false;
         self.autoplay_control_rect = None;
+        self.play_badge_rect = None;
         // A stale SFW tile rect from a previous bubble must never satisfy a click in this
         // one. It is re-set below only when this bubble actually draws a concealed tile.
         self.sfw_tile_rect = None;
@@ -18819,6 +18958,9 @@ impl TelegramSession {
         if let Some(ctrl_rect) = self.autoplay_control_rect.take() {
             self.render_animation_controls(ui, m, ctrl_rect);
         }
+        // Draw/hit-test the play-once badge after the media interact is registered, so it
+        // is front-most over the tile and wins its own click (see render_play_badge).
+        self.render_play_badge(ui, m);
         // Record the actual response id (what the context menu is keyed on) so a test can
         // assert it never churns across playback states.
         #[cfg(test)]
@@ -19672,7 +19814,7 @@ impl TelegramSession {
     fn autoplay_will_play(&self, m: &Message, media: &TimelineMedia) -> bool {
         media
             .autoplay_source()
-            .is_some_and(|src| self.media.allows(src.kind, src.size))
+            .is_some_and(|src| self.autoplay_permitted(m, &src))
             && self.autoplay.is_progressing((m.chat_id, m.id))
     }
     fn render_media_preview(
@@ -19719,13 +19861,17 @@ impl TelegramSession {
         // source that is not progressing (unscheduled, failed, or finished once-only) is
         // not being played either, so any of those may be labelled as an unplayable still.
         let will_play = self.autoplay_will_play(m, media);
+        // A prefs-blocked GIF/video still gets a play-once badge instead of the
+        // "not playable" label: it is playable on demand, so that label would mislead.
+        let badge = self.autoplay_badge_wanted(m, media);
         if let Some(rref) = media.auto_raster() {
             return self.render_raster_widget(
                 ui,
                 m,
                 rref,
-                media.show_not_playable() && !will_play,
+                media.show_not_playable() && !will_play && !badge,
                 will_play,
+                badge,
             );
         }
         if media.preview_eligible() {
@@ -19797,8 +19943,9 @@ impl TelegramSession {
     ) -> Option<egui::Rect> {
         let source = media.autoplay_source()?;
         // A source the user disabled (or that exceeds the size cap) is never drawn
-        // here; the caller falls back to the static cover.
-        if !self.media.allows(source.kind, source.size) {
+        // here; the caller falls back to the static cover. A manually overridden row
+        // is treated as allowed.
+        if !self.autoplay_permitted(m, &source) {
             return None;
         }
         let key = (m.chat_id, m.id);
@@ -19911,6 +20058,7 @@ impl TelegramSession {
         rref: RasterPreviewRef,
         not_playable: bool,
         preparing: bool,
+        badge: bool,
     ) -> Option<egui::Rect> {
         let key = (m.chat_id, m.id);
         // Lazily upload a texture once decoded pixels are available.
@@ -19978,6 +20126,11 @@ impl TelegramSession {
                 let rect = ui.add(egui::Image::new((tex.id(), egui::vec2(w, h)))).rect;
                 if not_playable {
                     ui.weak("not playable — static preview");
+                }
+                if badge {
+                    // Paint the centered play-once badge after the still; the actual draw
+                    // and hit-test happens after the media interact (see render_play_badge).
+                    self.play_badge_rect = Some(Self::play_badge_rect(rect));
                 }
                 return Some(rect);
             }
@@ -30673,6 +30826,266 @@ mod tests {
         };
         session.set_media_prefs(std::sync::Arc::new(disabled));
         assert!(!session.autoplay_will_play(&msg, media));
+    }
+    #[test]
+    fn autoplay_badge_wanted_reflects_prefs_and_concealment() {
+        let fake = FakeClient::new();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        session.state.auth = AuthState::Ready;
+        session.apply(private_chat(5, 1));
+        session.apply(TgEvent::User {
+            user_id: 1,
+            info: UserInfo {
+                kind: UserKind::Regular,
+                name: "Alex".to_string(),
+                avatar: None,
+                username: None,
+                ..Default::default()
+            },
+        });
+        session.open_chat(5);
+        let source = InlineSource {
+            file_id: 42,
+            format: playback_source::InlineFormat::Gif,
+            width: 64,
+            height: 64,
+            looping: true,
+            kind: AutoplayKind::Gif,
+            size: Some(1000),
+        };
+        let cover = RasterPreviewRef {
+            file_id: 42,
+            width: 64,
+            height: 64,
+        };
+        let mut msg = text_message(100, 5, false, "gif");
+        msg.media = Some(TimelineMedia::Animation {
+            unique_id: Some("u-100".to_string()),
+            save_eligible: true,
+            cover: Some(cover),
+            autoplay: Some(source),
+        });
+        let media = msg.media.as_ref().unwrap();
+        // Defaults (autoplay on, size under the cap): never show the badge.
+        assert!(!session.autoplay_badge_wanted(&msg, media));
+        // GIFs disabled: the badge is wanted on the still.
+        session.set_media_prefs(std::sync::Arc::new(MediaPrefs {
+            autoplay_gifs: false,
+            ..MediaPrefs::default()
+        }));
+        assert!(session.autoplay_badge_wanted(&msg, media));
+        // An SFW-concealed message never shows a badge, even with GIFs disabled.
+        session.set_privacy(std::sync::Arc::new(PrivacyPrefs {
+            sfw_mode: true,
+            ..PrivacyPrefs::default()
+        }));
+        assert!(!session.autoplay_badge_wanted(&msg, media));
+    }
+    #[test]
+    fn play_once_with_disabled_kind_creates_a_once_only_autoplay_row() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        session.state.auth = AuthState::Ready;
+        session.apply(private_chat(5, 1));
+        session.apply(TgEvent::User {
+            user_id: 1,
+            info: UserInfo {
+                kind: UserKind::Regular,
+                name: "Alex".to_string(),
+                avatar: None,
+                username: None,
+                ..Default::default()
+            },
+        });
+        session.open_chat(5);
+        session.set_media_prefs(std::sync::Arc::new(MediaPrefs {
+            autoplay_gifs: false,
+            ..MediaPrefs::default()
+        }));
+        let source = InlineSource {
+            file_id: 42,
+            format: playback_source::InlineFormat::Gif,
+            width: 64,
+            height: 64,
+            looping: true,
+            kind: AutoplayKind::Gif,
+            size: Some(1000),
+        };
+        let cover = RasterPreviewRef {
+            file_id: 42,
+            width: 64,
+            height: 64,
+        };
+        let mut msg = text_message(100, 5, false, "gif");
+        msg.media = Some(TimelineMedia::Animation {
+            unique_id: Some("u-100".to_string()),
+            save_eligible: true,
+            cover: Some(cover),
+            autoplay: Some(source),
+        });
+        let media = msg.media.as_ref().unwrap();
+        let key = (5, 100);
+        assert!(session.autoplay_badge_wanted(&msg, media));
+        session.play_once(&msg);
+        // An autoplay row is created with a non-looping (play-once) source.
+        let entry = session
+            .autoplay
+            .entries
+            .get(&key)
+            .expect("play-once must create an autoplay entry");
+        assert!(
+            !entry.source.looping,
+            "play-once source must be non-looping"
+        );
+        assert_eq!(entry.source.kind, AutoplayKind::Gif);
+        // Exactly one downloadFile is sent, with the fixed gate (no user cap).
+        let sent = handle.sent.borrow();
+        let downloads: Vec<&String> = sent
+            .iter()
+            .filter(|raw| raw.contains("\"@type\":\"downloadFile\""))
+            .collect();
+        assert_eq!(downloads.len(), 1, "exactly one downloadFile is sent");
+        let value: serde_json::Value = serde_json::from_str(downloads[0]).unwrap();
+        assert_eq!(value["file_id"], 42);
+        assert_eq!(value["limit"], playback_source::AUTOPLAY_MAX_BYTES);
+        drop(sent);
+        // The row is now manually overridden, so no badge is wanted.
+        assert!(!session.autoplay_badge_wanted(&msg, media));
+    }
+    #[test]
+    fn set_media_prefs_keeps_overridden_but_retires_disabled() {
+        let fake = FakeClient::new();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        session.state.auth = AuthState::Ready;
+        session.apply(private_chat(5, 1));
+        session.apply(TgEvent::User {
+            user_id: 1,
+            info: UserInfo {
+                kind: UserKind::Regular,
+                name: "Alex".to_string(),
+                avatar: None,
+                username: None,
+                ..Default::default()
+            },
+        });
+        session.open_chat(5);
+        let entry = |source| AutoplayEntry {
+            source,
+            path: None,
+            state: AutoplayState::Downloading,
+            download_started: None,
+        };
+        let gif1 = InlineSource {
+            file_id: 42,
+            format: playback_source::InlineFormat::Gif,
+            width: 64,
+            height: 64,
+            looping: true,
+            kind: AutoplayKind::Gif,
+            size: Some(1000),
+        };
+        let gif2 = InlineSource {
+            file_id: 43,
+            format: playback_source::InlineFormat::Gif,
+            width: 64,
+            height: 64,
+            looping: true,
+            kind: AutoplayKind::Gif,
+            size: Some(1000),
+        };
+        let key_over = (5, 100);
+        let key_plain = (5, 101);
+        session.manual_autoplay.insert(key_over, ());
+        session.autoplay.entries.insert(key_over, entry(gif1));
+        session.autoplay.entries.insert(key_plain, entry(gif2));
+        session.set_media_prefs(std::sync::Arc::new(MediaPrefs {
+            autoplay_gifs: false,
+            ..MediaPrefs::default()
+        }));
+        assert!(
+            session.autoplay.entries.contains_key(&key_over),
+            "an overridden row survives when its kind is disabled"
+        );
+        assert!(
+            !session.autoplay.entries.contains_key(&key_plain),
+            "a non-overridden disabled row is retired"
+        );
+        assert_eq!(session.media_retirements, 1);
+    }
+    #[test]
+    fn over_cap_video_shows_a_badge_and_plays_once() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        session.state.auth = AuthState::Ready;
+        session.apply(private_chat(5, 1));
+        session.apply(TgEvent::User {
+            user_id: 1,
+            info: UserInfo {
+                kind: UserKind::Regular,
+                name: "Alex".to_string(),
+                avatar: None,
+                username: None,
+                ..Default::default()
+            },
+        });
+        session.open_chat(5);
+        session.set_media_prefs(std::sync::Arc::new(MediaPrefs {
+            autoplay_max_mb: 1,
+            ..MediaPrefs::default()
+        }));
+        let source = InlineSource {
+            file_id: 7,
+            format: playback_source::InlineFormat::Mp4,
+            width: 16,
+            height: 16,
+            looping: false,
+            kind: AutoplayKind::Video,
+            size: Some(5 * 1024 * 1024),
+        };
+        let mut msg = text_message(100, 5, false, "video");
+        msg.media = Some(TimelineMedia::Video {
+            cover: None,
+            autoplay: Some(source),
+        });
+        let media = msg.media.as_ref().unwrap();
+        assert!(
+            session.autoplay_badge_wanted(&msg, media),
+            "an over-cap video must show the play-once badge"
+        );
+        session.play_once(&msg);
+        let key = (5, 100);
+        assert!(session.autoplay.entries.contains_key(&key));
+        let sent = handle.sent.borrow();
+        let downloads: Vec<&String> = sent
+            .iter()
+            .filter(|raw| raw.contains("\"@type\":\"downloadFile\""))
+            .collect();
+        assert_eq!(downloads.len(), 1);
+        let value: serde_json::Value = serde_json::from_str(downloads[0]).unwrap();
+        assert_eq!(value["limit"], playback_source::AUTOPLAY_MAX_BYTES);
+    }
+    #[test]
+    fn manual_autoplay_override_is_cleared_on_reset_and_bounded() {
+        let fake = FakeClient::new();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        // Inserting one past the cap evicts the oldest key.
+        for i in 0..=MANUAL_AUTOPLAY_CAP {
+            session.manual_autoplay.insert((5, i as i64), ());
+        }
+        assert_eq!(session.manual_autoplay.len(), MANUAL_AUTOPLAY_CAP);
+        assert!(!session.manual_autoplay.contains_key(&(5, 0)));
+        assert!(
+            session
+                .manual_autoplay
+                .contains_key(&(5, MANUAL_AUTOPLAY_CAP as i64))
+        );
+        // The epoch/account reset path clears the override set.
+        session.manual_autoplay.insert((6, 200), ());
+        session.epoch = session.epoch.wrapping_add(1);
+        session.sync_media_epoch();
+        assert!(session.manual_autoplay.is_empty());
     }
     #[test]
     fn fill_autoplay_covers_decodes_a_still_from_the_completed_file() {
