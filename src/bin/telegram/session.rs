@@ -10006,7 +10006,7 @@ impl TelegramSession {
                     );
                     self.apply_transfer_outcome(outcome);
                 }
-                // A `fzme`-tagged downloadFile reply belongs to the shared-media export lane; feed
+                // A `fzmx`-tagged downloadFile reply belongs to the shared-media export lane; feed
                 // it to the export engine, which filters to files it tracks. Every `updateFile`
                 // (no @extra) is still forwarded via `apply_file_update`.
                 if super::media_export::is_export_extra(&extra) {
@@ -10739,7 +10739,7 @@ impl TelegramSession {
         self.route_shared_media_export_cmds(cmds);
     }
     /// Allocate the next `@extra` token for a `searchChatMessages` collection page on the export
-    /// lane. Kept on the `fzmt` prefix so neither the panel coordinator nor the `fzme` download lane
+    /// lane. Kept on the `fzmt` prefix so neither the panel coordinator nor the `fzmx` download lane
     /// ever claims the reply.
     fn next_collect_extra(&mut self) -> String {
         self.shared_media_export.collect_extra += 1;
@@ -32920,7 +32920,7 @@ mod tests {
                     "voice_note": {
                         "@type": "voiceNote",
                         "duration": 3,
-                        "voice_note": { "@type": "file", "id": 77 },
+                        "voice": { "@type": "file", "id": 77 },
                     },
                 },
             },

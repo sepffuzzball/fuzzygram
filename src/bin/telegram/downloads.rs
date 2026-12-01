@@ -1304,9 +1304,9 @@ mod tests {
     fn tag_prefixes_do_not_collide() {
         let existing: &[&str] = &[
             "fzs", "fzr", "fzi", "fzf", "fzip", "fzdp", "fzds", "fzpg", "fzsv", "fzsp", "fzgp",
-            "fzci", "fzli", "fzft", "fzfa", "fzme", "fzib", "fzkb", "fzma", "fzcl", "fzcm", "fzcf",
-            "fzsq", "fzq", "fzsm", "fzfw", "fzcp", "fzw", "fzx", "fzce", "fztg", "fzra", "fzbr",
-            "fzdt", "fzdl", /* self */
+            "fzci", "fzli", "fzft", "fzfa", "fzme", "fzmx", "fzib", "fzkb", "fzma", "fzcl", "fzcm",
+            "fzcf", "fzsq", "fzq", "fzsm", "fzfw", "fzcp", "fzw", "fzx", "fzce", "fztg", "fzra",
+            "fzbr", "fzdt", "fzdl", /* self */
             "fzbm", "fzpo", "fzcd",
         ];
         assert!(

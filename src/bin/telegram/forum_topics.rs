@@ -224,12 +224,12 @@ pub struct TopicInfo {
 }
 
 /// How to display a history message's content.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HistoryKind {
     /// Plain text (safe, capped).
     Text,
     /// Non-text content; display the embedded stub label.
-    Other(&'static str),
+    Other(String),
     /// Content was unrecognized/absent.
     Unknown,
 }
@@ -674,20 +674,31 @@ fn parse_history_entry(v: &Value, max_text_len: usize) -> Option<HistoryEntry> {
     if !(1..=(1_i64 << 53) - 1).contains(&message_id) {
         return None;
     }
-    let (text, kind) = parse_content_text(v.get("content"), max_text_len);
+    let is_outgoing = v.get("is_outgoing").and_then(Value::as_bool)?;
+    let (text, kind) = parse_content_text(v.get("content"), is_outgoing, max_text_len);
     Some(HistoryEntry {
         message_id,
         date: v.get("date").and_then(Value::as_i64).unwrap_or(0),
-        is_outgoing: v.get("is_outgoing").and_then(Value::as_bool)?,
+        is_outgoing,
         text,
         kind,
     })
 }
 
-fn parse_content_text(content: Option<&Value>, max_text_len: usize) -> (String, HistoryKind) {
+fn parse_content_text(
+    content: Option<&Value>,
+    is_outgoing: bool,
+    max_text_len: usize,
+) -> (String, HistoryKind) {
     let Some(content) = content else {
         return (String::new(), HistoryKind::Unknown);
     };
+    // Calls and stories can only be described with message-level state (`is_outgoing`,
+    // `via_mention`); route them through the shared readable label so a topic-history
+    // row never shows a raw `@type`.
+    if let Some(label) = crate::telegram::parse::content_friendly_label(content, is_outgoing) {
+        return (label.clone(), HistoryKind::Other(label));
+    }
     let ct = content.get("@type").and_then(Value::as_str).unwrap_or("");
     if ct == "messageText" {
         let text = content
@@ -698,7 +709,7 @@ fn parse_content_text(content: Option<&Value>, max_text_len: usize) -> (String, 
         (truncate_chars(text, max_text_len), HistoryKind::Text)
     } else {
         let stub = stub_label(ct);
-        (stub.to_string(), HistoryKind::Other(stub))
+        (stub.to_string(), HistoryKind::Other(stub.to_string()))
     }
 }
 

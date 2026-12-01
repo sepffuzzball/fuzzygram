@@ -674,6 +674,7 @@ mod tests {
             "fzft",
             "fzfa",
             "fzme",
+            "fzmx",
             "fzmo",
             "fzns",
             "fzjr",

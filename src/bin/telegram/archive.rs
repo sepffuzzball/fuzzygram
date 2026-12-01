@@ -272,7 +272,13 @@ fn bool_at(v: &Value, key: &str) -> bool {
 }
 
 /// A bounded human label for a message content object (never the raw URL/JSON).
-fn content_label(content: &Value) -> String {
+fn content_label(content: &Value, is_outgoing: bool) -> String {
+    // Calls and stories can only be described with message-level state (`is_outgoing`,
+    // `via_mention`); route them through the shared label helper so no raw `@type`
+    // escape is ever shown.
+    if let Some(label) = crate::telegram::parse::content_friendly_label(content, is_outgoing) {
+        return label;
+    }
     match type_str(content) {
         Some("messageText") => content
             .get("text")
@@ -333,8 +339,10 @@ pub fn parse_archived_chat(v: &Value) -> Option<ArchivedChat> {
     let unread_count = v.get("unread_count").and_then(Value::as_i64).unwrap_or(0);
     let last_message = v
         .get("last_message")
-        .and_then(|m| m.get("content"))
-        .map(content_label)
+        .and_then(|m| {
+            let is_outgoing = bool_at(m, "is_outgoing");
+            m.get("content").map(|c| content_label(c, is_outgoing))
+        })
         .filter(|s| !s.is_empty());
     Some(ArchivedChat {
         id,
@@ -919,8 +927,10 @@ impl ArchiveCoordinator {
                 if let Some(chat_id) = chat_id {
                     let last = v
                         .get("last_message")
-                        .and_then(|m| m.get("content"))
-                        .map(content_label)
+                        .and_then(|m| {
+                            let is_outgoing = bool_at(m, "is_outgoing");
+                            m.get("content").map(|c| content_label(c, is_outgoing))
+                        })
                         .filter(|s| !s.is_empty());
                     self.set_last_message(chat_id, last);
                     if let Some((order, pinned)) = v.get("positions").and_then(archive_position) {

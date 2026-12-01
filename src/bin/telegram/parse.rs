@@ -662,6 +662,10 @@ pub fn parse_update(raw: &str) -> Option<TgEvent> {
             let message_id = i64_at(&v, "message_id")?;
             let new_content = v.get("new_content")?;
             let (text, content_kind) = content_text(new_content);
+            // Calls and stories need message-level state to be shaped into a readable
+            // label; `updateMessageContent` does not carry `is_outgoing`, so fall back to
+            // `false` (the store defaults to the same for inserted rows).
+            let text = content_friendly_label(new_content, false).unwrap_or(text);
             // Re-validate the new content against a synthetic message: attach media only
             // if it parses cleanly, otherwise clear it (fail closed on edit).
             let media = {
@@ -820,8 +824,10 @@ pub fn parse_update(raw: &str) -> Option<TgEvent> {
             let chat_id = i64_at(&v, "chat_id")?;
             let last_message = v
                 .get("last_message")
-                .and_then(|m| m.get("content"))
-                .map(content_label)
+                .and_then(|m| {
+                    let is_outgoing = bool_at(m, "is_outgoing").unwrap_or(false);
+                    m.get("content").map(|c| content_label(c, is_outgoing))
+                })
                 .filter(|s| !s.is_empty());
             Some(TgEvent::Chat(ChatUpdate::LastMessage {
                 chat_id,
@@ -1014,8 +1020,10 @@ fn chat_from(v: &Value) -> Option<ChatInfo> {
     let unread_count = i64_at(v, "unread_count").unwrap_or(0);
     let last_message = v
         .get("last_message")
-        .and_then(|m| m.get("content"))
-        .map(content_label)
+        .and_then(|m| {
+            let is_outgoing = bool_at(m, "is_outgoing").unwrap_or(false);
+            m.get("content").map(|c| content_label(c, is_outgoing))
+        })
         .filter(|s| !s.is_empty());
     let kind = v.get("type").map(chat_kind).unwrap_or(ChatKind::Unknown);
     let user_id = match kind {
@@ -1131,10 +1139,20 @@ fn chat_kind(t: &Value) -> ChatKind {
 pub(crate) fn message_from(v: &Value) -> Option<Message> {
     let id = i64_at(v, "id")?;
     let chat_id = i64_at(v, "chat_id")?;
-    let (text, content_kind) = v
+    let (mut text, content_kind) = v
         .get("content")
         .map(content_text)
         .unwrap_or(("".to_string(), ContentKind::NonText));
+    // A call's label needs the message-level `is_outgoing` flag (it is not part of the
+    // content object); a story's label depends on `via_mention`. Replace the generic
+    // `content_text` label with the readable one, so every consumer (bubble fallback,
+    // reply preview, chat list, notifications) shows it rather than a raw `@type`.
+    let is_outgoing = bool_at(v, "is_outgoing").unwrap_or(false);
+    if let Some(content) = v.get("content")
+        && let Some(special) = content_friendly_label(content, is_outgoing)
+    {
+        text = special;
+    }
     let plain_text = v.get("content").is_some_and(is_plain_text);
     let reply_to = v.get("reply_to").and_then(reply_ref_from);
     // A plain `messageSenderUser` sender is a user id; a `messageSenderChat`
@@ -1183,7 +1201,7 @@ pub(crate) fn message_from(v: &Value) -> Option<Message> {
     Some(Message {
         id,
         chat_id,
-        is_outgoing: bool_at(v, "is_outgoing").unwrap_or(false),
+        is_outgoing,
         date: i64_at(v, "date").unwrap_or(0),
         text,
         plain_text,
@@ -1274,12 +1292,8 @@ fn primary_content_file_id(v: &Value) -> Option<i64> {
         "messagePhoto" => largest_photo_size_file(content),
         "messageVideo" => content.pointer("/video/video/id").and_then(val_i64),
         "messageAudio" => content.pointer("/audio/audio/id").and_then(val_i64),
-        "messageVoiceNote" => content
-            .pointer("/voice_note/voice_note/id")
-            .and_then(val_i64),
-        "messageVideoNote" => content
-            .pointer("/video_note/video_note/id")
-            .and_then(val_i64),
+        "messageVoiceNote" => content.pointer("/voice_note/voice/id").and_then(val_i64),
+        "messageVideoNote" => content.pointer("/video_note/video/id").and_then(val_i64),
         "messageDocument" => content.pointer("/document/document/id").and_then(val_i64),
         "messageAnimation" => content.pointer("/animation/animation/id").and_then(val_i64),
         "messageSticker" => content.pointer("/sticker/sticker/id").and_then(val_i64),
@@ -1790,7 +1804,7 @@ fn media_caption(content: &Value) -> Option<(String, &Value)> {
     }
     Some((text.to_string(), caption))
 }
-fn content_label(content: &Value) -> String {
+fn content_label(content: &Value, is_outgoing: bool) -> String {
     // Rich messages have no flat text; extract a bounded, single-line preview for the
     // chat list / sidebar so the raw `@type` tag is never shown. Timeline rows use the
     // full newline-preserving plaintext (via `content_text`).
@@ -1802,7 +1816,82 @@ fn content_label(content: &Value) -> String {
             .filter(|text| !text.trim().is_empty())
             .unwrap_or_else(|| "Rich message".to_owned());
     }
-    content_text(content).0
+    content_friendly_label(content, is_outgoing).unwrap_or_else(|| content_text(content).0)
+}
+/// Format a call duration in seconds as `m:ss`, or `h:mm:ss` when at least an hour.
+fn format_duration(secs: i64) -> String {
+    let secs = secs.max(0);
+    if secs >= 3600 {
+        format!("{}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
+    } else {
+        format!("{}:{:02}", secs / 60, secs % 60)
+    }
+}
+/// A readable label for a `messageCall` content object; never includes ids, names or
+/// user data. `discard_reason_type` is the `@type` of the `callDiscardReason` (e.g.
+/// `callDiscardReasonMissed`); unknown/empty types fall through to the base label.
+pub(crate) fn call_label(
+    is_video: bool,
+    is_outgoing: bool,
+    discard_reason_type: &str,
+    duration: i64,
+) -> String {
+    if discard_reason_type == "callDiscardReasonMissed" {
+        let label = match (is_video, is_outgoing) {
+            (false, true) => "Cancelled call",
+            (false, false) => "Missed call",
+            (true, true) => "Cancelled video call",
+            (true, false) => "Missed video call",
+        };
+        return label.to_string();
+    }
+    if discard_reason_type == "callDiscardReasonDeclined" {
+        return if is_video {
+            "Declined video call".to_string()
+        } else {
+            "Declined call".to_string()
+        };
+    }
+    let base = match (is_outgoing, is_video) {
+        (true, false) => "Outgoing call",
+        (false, false) => "Incoming call",
+        (true, true) => "Outgoing video call",
+        (false, true) => "Incoming video call",
+    };
+    if duration > 0 {
+        format!("{base} ({})", format_duration(duration))
+    } else {
+        base.to_string()
+    }
+}
+/// A readable label for a `messageStory` content object; never includes ids/names.
+pub(crate) fn story_label(via_mention: bool) -> String {
+    if via_mention {
+        "Story mention".to_string()
+    } else {
+        "Story".to_string()
+    }
+}
+/// The content label for content whose display depends on message-level state (calls
+/// need `is_outgoing`, stories need `via_mention`). Returns `None` for content that
+/// keeps the generic [`content_text`] label, so a caller can fall back to it.
+pub(crate) fn content_friendly_label(content: &Value, is_outgoing: bool) -> Option<String> {
+    match type_str(content)? {
+        "messageCall" => Some(call_label(
+            bool_at(content, "is_video").unwrap_or(false),
+            is_outgoing,
+            content
+                .get("discard_reason")
+                .and_then(|r| r.get("@type"))
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            i64_at(content, "duration").unwrap_or(0),
+        )),
+        "messageStory" => Some(story_label(
+            bool_at(content, "via_mention").unwrap_or(false),
+        )),
+        _ => None,
+    }
 }
 fn extract_messages(value: &Value) -> Option<Vec<Message>> {
     value.as_array()?.iter().map(message_from).collect()
@@ -1815,7 +1904,7 @@ fn unavailable_rich_content_is_not_a_blank_message() {
         "message": {"@type": "richMessage", "blocks": []}
     });
     assert_eq!(content_text(&content).0, "Rich message preview unavailable");
-    assert_eq!(content_label(&content), "Rich message");
+    assert_eq!(content_label(&content, false), "Rich message");
 }
 #[cfg(test)]
 #[test]
@@ -1918,6 +2007,83 @@ fn bool_at(v: &Value, key: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn call_label_covers_every_branch() {
+        // Base labels (no discard reason, no duration).
+        assert_eq!(super::call_label(false, true, "", 0), "Outgoing call");
+        assert_eq!(super::call_label(false, false, "", 0), "Incoming call");
+        assert_eq!(super::call_label(true, true, "", 0), "Outgoing video call");
+        assert_eq!(super::call_label(true, false, "", 0), "Incoming video call");
+        // Missed: incoming -> Missed, outgoing -> Cancelled.
+        assert_eq!(
+            super::call_label(false, true, "callDiscardReasonMissed", 0),
+            "Cancelled call"
+        );
+        assert_eq!(
+            super::call_label(false, false, "callDiscardReasonMissed", 0),
+            "Missed call"
+        );
+        assert_eq!(
+            super::call_label(true, true, "callDiscardReasonMissed", 0),
+            "Cancelled video call"
+        );
+        assert_eq!(
+            super::call_label(true, false, "callDiscardReasonMissed", 0),
+            "Missed video call"
+        );
+        // Declined: same string both directions.
+        assert_eq!(
+            super::call_label(false, true, "callDiscardReasonDeclined", 30),
+            "Declined call"
+        );
+        assert_eq!(
+            super::call_label(false, false, "callDiscardReasonDeclined", 30),
+            "Declined call"
+        );
+        assert_eq!(
+            super::call_label(true, true, "callDiscardReasonDeclined", 30),
+            "Declined video call"
+        );
+        // Duration formatting: 0, 59, 61, 3600, 3725.
+        assert_eq!(
+            super::call_label(false, true, "callDiscardReasonHungUp", 0),
+            "Outgoing call"
+        );
+        assert_eq!(
+            super::call_label(false, true, "callDiscardReasonHungUp", 59),
+            "Outgoing call (0:59)"
+        );
+        assert_eq!(
+            super::call_label(false, true, "callDiscardReasonHungUp", 61),
+            "Outgoing call (1:01)"
+        );
+        assert_eq!(
+            super::call_label(false, true, "callDiscardReasonHungUp", 3600),
+            "Outgoing call (1:00:00)"
+        );
+        assert_eq!(
+            super::call_label(false, true, "callDiscardReasonHungUp", 3725),
+            "Outgoing call (1:02:05)"
+        );
+        // Unknown / other discard reasons with duration fall through to the base label.
+        assert_eq!(
+            super::call_label(true, false, "callDiscardReasonDisconnected", 95),
+            "Incoming video call (1:35)"
+        );
+        assert_eq!(
+            super::call_label(false, false, "callDiscardReasonUpgradeToGroupCall", 10),
+            "Incoming call (0:10)"
+        );
+        assert_eq!(
+            super::call_label(false, true, "someUnknownReason", 5),
+            "Outgoing call (0:05)"
+        );
+    }
+    #[test]
+    fn story_label_marks_mentions() {
+        assert_eq!(super::story_label(false), "Story");
+        assert_eq!(super::story_label(true), "Story mention");
+    }
+    #[test]
     fn forum_topic_replies_are_not_claimed_by_favorites_or_filing() {
         for kind in ["forumTopics", "ok", "error"] {
             let raw = serde_json::json!({"@type":kind, "@extra":"fzft1a"}).to_string();
@@ -2013,9 +2179,9 @@ mod tests {
     fn fzbm_and_fzbr_do_not_collide_with_existing_prefixes() {
         let lane_tags: &[&str] = &[
             "fzs", "fzr", "fzi", "fzf", "fzip", "fzdp", "fzds", "fzpg", "fzsv", "fzsp", "fzgp",
-            "fzci", "fzli", "fzft", "fzfa", "fzme", "fzib", "fzkb", "fzma", "fzcl", "fzcm", "fzcf",
-            "fzsq", "fzq", "fzsm", "fzfw", "fzcp", "fzw", "fzx", "fzce", "fztg", "fzra", "fzbm",
-            "fzbr", "fzbot", "fzpe", "fzfs",
+            "fzci", "fzli", "fzft", "fzfa", "fzme", "fzmx", "fzib", "fzkb", "fzma", "fzcl", "fzcm",
+            "fzcf", "fzsq", "fzq", "fzsm", "fzfw", "fzcp", "fzw", "fzx", "fzce", "fztg", "fzra",
+            "fzbm", "fzbr", "fzbot", "fzpe", "fzfs",
         ];
         // The generic `fz:` prefix must never be prefixed by, nor prefix, any lane tag.
         for &tag in lane_tags {
@@ -2628,6 +2794,81 @@ mod tests {
             Some(33),
             "the largest photo size must be used"
         );
+    }
+    /// Voice and video notes expose the media file under `voice_note.voice` and
+    /// `video_note.video` (never `voice_note.voice_note` / `video_note.video_note`),
+    /// matching downloads.rs and media_export.rs.
+    #[test]
+    fn primary_content_file_id_uses_tdlib_voice_and_video_note_paths() {
+        let voice = serde_json::json!({
+            "@type": "message",
+            "id": 3,
+            "chat_id": -12,
+            "date": 1_752_000_000,
+            "is_outgoing": false,
+            "content": {
+                "@type": "messageVoiceNote",
+                "voice_note": {
+                    "@type": "voiceNote",
+                    "voice": {"@type": "file", "id": 501, "size": 4000},
+                },
+            },
+        });
+        let m = super::message_from(&voice).expect("voice note must parse");
+        assert_eq!(m.content_file_id, Some(501));
+
+        let video = serde_json::json!({
+            "@type": "message",
+            "id": 4,
+            "chat_id": -12,
+            "date": 1_752_000_000,
+            "is_outgoing": false,
+            "content": {
+                "@type": "messageVideoNote",
+                "video_note": {
+                    "@type": "videoNote",
+                    "video": {"@type": "file", "id": 502, "size": 20_000},
+                },
+            },
+        });
+        let m = super::message_from(&video).expect("video note must parse");
+        assert_eq!(m.content_file_id, Some(502));
+    }
+    /// `message_from` overrides the generic content label for calls and stories with the
+    /// readable label (using the message-level `is_outgoing` for calls), so the bubble
+    /// fallback / reply preview / chat list / notifications never show a raw `@type`.
+    #[test]
+    fn message_from_uses_readable_call_and_story_labels() {
+        let call = serde_json::json!({
+            "@type": "message",
+            "id": 5,
+            "chat_id": -12,
+            "date": 1_752_000_000,
+            "is_outgoing": true,
+            "content": {
+                "@type": "messageCall",
+                "is_video": true,
+                "discard_reason": {"@type": "callDiscardReasonHungUp"},
+                "duration": 61,
+            },
+        });
+        let m = super::message_from(&call).expect("call must parse");
+        assert_eq!(m.text, "Outgoing video call (1:01)");
+
+        let story = serde_json::json!({
+            "@type": "message",
+            "id": 6,
+            "chat_id": -12,
+            "date": 1_752_000_000,
+            "is_outgoing": false,
+            "content": {
+                "@type": "messageStory",
+                "story_id": 7,
+                "via_mention": true,
+            },
+        });
+        let m = super::message_from(&story).expect("story must parse");
+        assert_eq!(m.text, "Story mention");
     }
     #[test]
     fn drawer_source_replies_route_raw_to_the_local_coordinator() {
@@ -3799,6 +4040,7 @@ mod tests {
         "fzft",
         "fzfa",
         "fzme",
+        "fzmx",
         "fzmo",
         "fzns",
         "fzjr",
@@ -3848,9 +4090,9 @@ mod tests {
     }
     #[test]
     fn new_settings_and_moderation_prefixes_never_steal_each_other() {
-        // fzns / fzmo / fzjr / fzmb / fzme must be mutually prefix-disjoint so none of
+        // fzns / fzmo / fzjr / fzmb / fzme / fzmx must be mutually prefix-disjoint so none of
         // them mis-claims another lane's reply. Any pair must not share a prefix.
-        let lanes = ["fzns", "fzmo", "fzjr", "fzmb", "fzme"];
+        let lanes = ["fzns", "fzmo", "fzjr", "fzmb", "fzme", "fzmx"];
         for a in lanes {
             for b in lanes {
                 if a != b {
@@ -3865,6 +4107,38 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn media_export_file_replies_are_not_claimed_by_members_lane() {
+        // A `downloadFile` reply (a `file` object) carrying a `fzmx`-prefixed `@extra` must
+        // route to the media-export file path (TgEvent::FileReply), never to the `fzme`
+        // members lane. Conversely a members reply still routes to Members.
+        let export_reply = r#"{"@type":"file","@extra":"fzmx1","id":42,"size":10,"local":{"@type":"localFile","path":"/tmp/a"}}"#;
+        assert!(matches!(
+            super::parse_update(export_reply),
+            Some(super::TgEvent::FileReply { extra, file }) if extra == "fzmx1" && file.id == 42
+        ));
+        // The export lane claims any `fzmx`-prefixed extra (even a bare `fzmx`) and never a
+        // members token.
+        assert!(crate::telegram::media_export::is_export_extra("fzmx1"));
+        assert!(crate::telegram::media_export::is_export_extra("fzmx"));
+        assert!(!crate::telegram::media_export::is_export_extra("fzme1"));
+        // The members lane still claims its digit-suffixed `fzme<n>` and never `fzmx<n>`.
+        assert!(crate::telegram::chat_members::is_chat_members_extra(
+            "fzme1"
+        ));
+        assert!(!crate::telegram::chat_members::is_chat_members_extra(
+            "fzme"
+        ));
+        assert!(!crate::telegram::chat_members::is_chat_members_extra(
+            "fzmx1"
+        ));
+        // A members-shaped `file` reply (`fzme<n>`) still routes to the members lane.
+        let members_reply = r#"{"@type":"file","@extra":"fzme1","id":43,"size":10,"local":{"@type":"localFile","path":"/tmp/b"}}"#;
+        assert!(matches!(
+            super::parse_update(members_reply),
+            Some(super::TgEvent::Members(_))
+        ));
     }
     #[test]
     fn saved_chat_lane_is_fzfs_prefixed_and_not_stolen() {

@@ -1524,9 +1524,9 @@ mod tests {
         // that list; this module's tag must be NEITHER a prefix of, NOR prefixed by, any other.
         let existing: &[&str] = &[
             "fzs", "fzr", "fzi", "fzf", "fzip", "fzdp", "fzds", "fzpg", "fzsv", "fzsp", "fzgp",
-            "fzci", "fzli", "fzft", "fzfa", "fzme", "fzib", "fzkb", "fzma", "fzcl", "fzcm", "fzcf",
-            "fzsq", "fzq", "fzsm", "fzfw", "fzcp", "fzw", "fzx", "fzce", "fztg", "fzra", "fzbr",
-            "fzup",
+            "fzci", "fzli", "fzft", "fzfa", "fzme", "fzmx", "fzib", "fzkb", "fzma", "fzcl", "fzcm",
+            "fzcf", "fzsq", "fzq", "fzsm", "fzfw", "fzcp", "fzw", "fzx", "fzce", "fztg", "fzra",
+            "fzbr", "fzup",
         ];
         for tag in existing {
             if *tag == TOKEN_PREFIX {

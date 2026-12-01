@@ -862,8 +862,8 @@ mod tests {
         // A sibling prefix steals only if it is a prefix of ours; ensure none are.
         for sibling in [
             "fza", "fzg", "fzr", "fzs", "fzq", "fzf", "fzdt", "fzpin", "fzds", "fzip:", "fzra",
-            "fzpo", "fzfw", "fzsp", "fzcl", "fzcf", "fzci", "fzcd", "fzme", "fzcm", "fzkb", "fzft",
-            "fzib", "fzma", "fzsq",
+            "fzpo", "fzfw", "fzsp", "fzcl", "fzcf", "fzci", "fzcd", "fzme", "fzmx", "fzcm", "fzkb",
+            "fzft", "fzib", "fzma", "fzsq",
         ] {
             assert!(
                 !EXTRA_PREFIX.starts_with(sibling),

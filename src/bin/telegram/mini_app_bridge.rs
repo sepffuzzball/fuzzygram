@@ -1128,8 +1128,9 @@ mod tests {
         // module's tag must be collision-free against every existing lane.
         let existing: &[&str] = &[
             "fzs", "fzr", "fzi", "fzf", "fzip", "fzdp", "fzds", "fzpg", "fzsv", "fzsp", "fzgp",
-            "fzci", "fzli", "fzft", "fzfa", "fzme", "fzib", "fzkb", "fzma", "fzcl", "fzcm", "fzcf",
-            "fzsq", "fzq", "fzsm", "fzfw", "fzcp", "fzw", "fzx", "fzce", "fztg", "fzra", "fzbm",
+            "fzci", "fzli", "fzft", "fzfa", "fzme", "fzmx", "fzib", "fzkb", "fzma", "fzcl", "fzcm",
+            "fzcf", "fzsq", "fzq", "fzsm", "fzfw", "fzcp", "fzw", "fzx", "fzce", "fztg", "fzra",
+            "fzbm",
         ];
         for &k in existing {
             assert!(

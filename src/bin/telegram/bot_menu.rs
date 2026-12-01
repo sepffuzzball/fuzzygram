@@ -597,8 +597,9 @@ mod tests {
         // lane's replies (or get their own replies stolen).
         let existing: &[&str] = &[
             "fzs", "fzr", "fzi", "fzf", "fzip", "fzdp", "fzds", "fzpg", "fzsv", "fzsp", "fzgp",
-            "fzci", "fzli", "fzft", "fzfa", "fzme", "fzib", "fzkb", "fzma", "fzcl", "fzcm", "fzcf",
-            "fzsq", "fzq", "fzsm", "fzfw", "fzcp", "fzw", "fzx", "fzce", "fztg", "fzra", "fzbr",
+            "fzci", "fzli", "fzft", "fzfa", "fzme", "fzmx", "fzib", "fzkb", "fzma", "fzcl", "fzcm",
+            "fzcf", "fzsq", "fzq", "fzsm", "fzfw", "fzcp", "fzw", "fzx", "fzce", "fztg", "fzra",
+            "fzbr",
         ];
         // Note: `fzi`/`fzip` and `fzr`/`fzra` already overlap among themselves; only
         // THIS module's tag must be collision-free against every existing lane.

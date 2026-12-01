@@ -834,9 +834,9 @@ mod tests {
     /// collide with any of them (and no existing prefix may claim a `fzce` token).
     const EXISTING_PREFIXES: &[&str] = &[
         "fzs", "fzr", "fzi", "fzf", "fzip", "fzdp", "fzds", "fzpg", "fzsv", "fzsp", "fzgp", "fzci",
-        "fzli", "fzft", "fzfa", "fzme", "fzmo", "fzns", "fzjr", "fzmb", "fzib", "fzkb", "fzma",
-        "fzcl", "fzcm", "fzcf", "fzldr", "fzsq", "fzq", "fzsm", "fzfw", "fzcp", "fzw", "fzx",
-        "fzra", "fzpo", "fzdt", "fztg", "fzbot", "fzhs", "fzhm", "fzfe",
+        "fzli", "fzft", "fzfa", "fzme", "fzmx", "fzmo", "fzns", "fzjr", "fzmb", "fzib", "fzkb",
+        "fzma", "fzcl", "fzcm", "fzcf", "fzldr", "fzsq", "fzq", "fzsm", "fzfw", "fzcp", "fzw",
+        "fzx", "fzra", "fzpo", "fzdt", "fztg", "fzbot", "fzhs", "fzhm", "fzfe",
     ];
 
     #[test]

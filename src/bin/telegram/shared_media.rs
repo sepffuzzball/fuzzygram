@@ -54,7 +54,7 @@ pub const TOKEN_PREFIX: &str = "fzhm";
 
 /// `@extra` prefix dedicated to the shared-media **export** collection lane (the "Export this tab"
 /// flow). It is deliberately distinct from [`TOKEN_PREFIX`] so the panel's own paging handler never
-/// claims these replies and the media-export `fzme` download lane never confuses them.
+/// claims these replies and the media-export `fzmx` download lane never confuses them.
 pub const EXPORT_COLLECT_PREFIX: &str = "fzmt";
 
 /// Whether an `@extra` was allocated by the shared-media export collection lane. Replies carrying

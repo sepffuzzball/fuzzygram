@@ -118,17 +118,26 @@ fn content_text(content: &Value) -> (String, ContentKind) {
 fn search_message(v: &Value) -> Option<Message> {
     let chat_id = int53_at(v, "chat_id")?;
     let id = int53_at(v, "id").filter(|id| *id > 0)?;
-    let (text, content_kind) = v
+    let is_outgoing = v
+        .get("is_outgoing")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let (mut text, content_kind) = v
         .get("content")
         .map(content_text)
         .unwrap_or_else(|| (String::new(), ContentKind::NonText));
+    // Calls and stories cannot be described by `content_text` alone (they need the
+    // message-level `is_outgoing` / `via_mention`); use the shared readable label so
+    // search results never show a raw `@type`.
+    if let Some(content) = v.get("content")
+        && let Some(special) = crate::telegram::parse::content_friendly_label(content, is_outgoing)
+    {
+        text = special;
+    }
     Some(Message {
         id,
         chat_id,
-        is_outgoing: v
-            .get("is_outgoing")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        is_outgoing,
         date: v.get("date").and_then(Value::as_i64).unwrap_or(0),
         text,
         plain_text: false,

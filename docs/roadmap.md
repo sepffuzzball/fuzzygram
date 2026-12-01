@@ -159,8 +159,8 @@ The following media tools are implemented on `main` and are user-facing:
 
 - **Calls and noise reduction:** deferred by decision.
 - **Profile music, storage statistics, cache clearing (`optimizeStorage`):**
-  blocked until the TDLib schema `td/generate/scheme/td_api.tl` from pinned
-  commit `1b9efe84` is available in the repo (for example, `docs/td_api.tl`).
+  the TDLib schema for pinned commit `1b9efe84` is now vendored in
+  `docs/td_api.tl`, but these features remain deferred.
 - **Rename-before-send:** not planned.
 
 ### Known gaps
@@ -170,9 +170,6 @@ The following media tools are implemented on `main` and are user-facing:
 - A pack link clicked while signed out or during another pack transfer only
   shows its notice in the Installed packs section, which does not open in that
   case.
-- `parse.rs` `primary_content_file_id` reads `/voice_note/voice_note/id` and
-  `/video_note/video_note/id`, inconsistent with TDLib (`voice`, `video`) and
-  with downloads.rs/media_export.rs.
 
 ## Shipped: composer and message tools
 

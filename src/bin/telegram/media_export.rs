@@ -52,8 +52,8 @@ const MAX_CONCURRENT_DOWNLOADS: usize = 3;
 const STALL_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// `@extra` prefix dedicated to this export lane. Kept distinct from the `fzhm` shared-media
-/// coordinator, `fzdt` document transfer and every other consumer.
-pub const EXTRA_PREFIX: &str = "fzme";
+/// coordinator, `fzdt` document transfer, the `fzme` members roster lane and every other consumer.
+pub const EXTRA_PREFIX: &str = "fzmx";
 
 /// Whether an `@extra` was allocated by this media-export lane.
 #[must_use]
