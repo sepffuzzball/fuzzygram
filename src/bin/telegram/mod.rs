@@ -165,6 +165,8 @@ pub mod mini_apps;
 pub mod model;
 /// Moderation: multi-select bulk actions, sender cleanup, restrict presets, slow mode.
 pub mod moderation;
+/// Screenshot of selected messages: pure crop/file-name/availability helpers.
+pub mod msg_screenshot;
 /// Pure formatting of message send/edit times (UTC offset injected).
 pub mod msg_time;
 /// Network statistics (getNetworkStatistics / resetNetworkStatistics).

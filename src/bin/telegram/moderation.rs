@@ -724,6 +724,10 @@ pub struct Moderation {
     /// clipboard action; no TDLib request). Cleared by
     /// [`take_copy_markdown_requested`](Self::take_copy_markdown_requested).
     markdown_copy_requested: bool,
+    /// Whether the user clicked "Screenshot" on the selection bar (a host-side capture
+    /// action; no TDLib request). Cleared by
+    /// [`take_screenshot_requested`](Self::take_screenshot_requested).
+    screenshot_requested: bool,
     sender_steps: Vec<(SenderStep, StepStatus)>,
     slow_mode_error: Option<String>,
     /// Rects of the buttons the last selection-bar render produced (tests/positioning).
@@ -759,6 +763,7 @@ impl Moderation {
             forward_requested: false,
             copy_requested: false,
             markdown_copy_requested: false,
+            screenshot_requested: false,
             sender_steps: Vec::new(),
             slow_mode_error: None,
             bar_rects: Vec::new(),
@@ -1335,6 +1340,19 @@ impl Moderation {
         std::mem::take(&mut self.markdown_copy_requested)
     }
 
+    /// Record that the user clicked "Screenshot" on the selection bar.
+    pub fn request_screenshot(&mut self) {
+        self.screenshot_requested = true;
+    }
+
+    /// Whether a "Screenshot" request was made since the last call, clearing the
+    /// flag. The host should read this after rendering the selection bar and issue
+    /// a window screenshot cropped to the selected messages (no TDLib request).
+    #[must_use]
+    pub fn take_screenshot_requested(&mut self) -> bool {
+        std::mem::take(&mut self.screenshot_requested)
+    }
+
     // --------------------------------------------------------- correlation
 
     /// Process a raw reply tagged `fzmo`. Foreign tokens and stale epochs are
@@ -1579,7 +1597,8 @@ fn error_failure(v: &Value) -> ModFailure {
 
 /// Render the message-selection bar. Returns the commands the host must send.
 ///
-/// * No selection / no armed action → count label plus Delete, Copy, Forward…, Clear.
+/// * No selection / no armed action → count label plus Delete, Copy, Forward…,
+///   Screenshot, Clear.
 /// * Delete is gated on `caps.can_delete_messages` (fail closed).
 /// * Forward… arming is surfaced via [`Moderation::forward_requested`]; the host
 ///   then picks a target and calls [`Moderation::forward_selection`].
@@ -1595,6 +1614,7 @@ fn bulk_delete_scope(revoke: bool) -> &'static str {
     if revoke { "for everyone" } else { "for me" }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show_selection_bar(
     ui: &mut egui::Ui,
     moderation: &mut Moderation,
@@ -1602,6 +1622,8 @@ pub fn show_selection_bar(
     forwardable: bool,
     copyable: bool,
     markdown_copyable: bool,
+    screenshot_available: bool,
+    screenshot_note: Option<&'static str>,
 ) -> Vec<Cmd> {
     let mut rects = Vec::new();
     let cmds = selection_bar(
@@ -1611,12 +1633,15 @@ pub fn show_selection_bar(
         forwardable,
         copyable,
         markdown_copyable,
+        screenshot_available,
+        screenshot_note,
         &mut rects,
     );
     moderation.bar_rects = rects;
     cmds
 }
 
+#[allow(clippy::too_many_arguments)]
 fn selection_bar(
     ui: &mut egui::Ui,
     moderation: &mut Moderation,
@@ -1624,6 +1649,8 @@ fn selection_bar(
     forwardable: bool,
     copyable: bool,
     markdown_copyable: bool,
+    screenshot_available: bool,
+    screenshot_note: Option<&'static str>,
     rects: &mut Vec<egui::Rect>,
 ) -> Vec<Cmd> {
     rects.clear();
@@ -1702,6 +1729,23 @@ fn selection_bar(
                 rects.push(fwd.rect);
                 if fwd.clicked() {
                     moderation.request_forward();
+                }
+                // Screenshot captures the selected messages as they appear on screen. It is
+                // disabled (never hidden) when blocked: protected/secret content, a filtered
+                // message, or a selected message that is not fully visible in the timeline.
+                let shot = ui.add_enabled(
+                    !empty && screenshot_available,
+                    egui::Button::new("Screenshot"),
+                );
+                rects.push(shot.rect);
+                if !empty
+                    && !screenshot_available
+                    && let Some(note) = screenshot_note
+                {
+                    shot.clone().on_hover_text(note);
+                }
+                if shot.clicked() {
+                    moderation.request_screenshot();
                 }
                 let clear = ui.add_enabled(!empty, egui::Button::new("Clear"));
                 rects.push(clear.rect);
@@ -2764,7 +2808,7 @@ mod tests {
         let mut out = (Vec::new(), Vec::new());
         let _ = ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                out.0 = show_selection_bar(ui, moderation, &caps, true, true, true);
+                out.0 = show_selection_bar(ui, moderation, &caps, true, true, true, true, None);
             });
         });
         out.1 = moderation.bar_rects().to_vec();
@@ -2800,8 +2844,8 @@ mod tests {
         assert!(cmds.is_empty());
         assert_eq!(
             m.bar_rects().len(),
-            5,
-            "Delete, Copy, Copy as Markdown, Forward…, Clear buttons"
+            6,
+            "Delete, Copy, Copy as Markdown, Forward…, Screenshot, Clear buttons"
         );
     }
 
@@ -2818,7 +2862,7 @@ mod tests {
         // First pass: click the "Delete" button (index 0) — this issues `getMessageProperties`
         // probes, not a deletion.
         let (_cmds, rects) = render_bar(&ctx, screen, vec![], &mut m, SelectionCaps::all());
-        assert_eq!(rects.len(), 5);
+        assert_eq!(rects.len(), 6);
         let (cmds, _) = render_bar(
             &ctx,
             screen,

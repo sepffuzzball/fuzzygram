@@ -2181,6 +2181,11 @@ struct ScrollRestore {
 /// How long a transient direct-forward/reminder notice stays visible. The companion
 /// `forward_note` (picker) is a different, modal-scoped note; this notice is a transient toast.
 const FORWARD_NOTICE_TTL: Duration = Duration::from_secs(4);
+/// How long an in-flight screenshot request is allowed to wait for its
+/// `Event::Screenshot` reply before it is reaped (dropped, capture abandoned). A
+/// screen capture is normally answered within a frame or two, so 5 s is generous;
+/// the timeout never logs a path or a message id.
+const SCREENSHOT_PENDING_TTL: Duration = Duration::from_secs(5);
 /// Whether a direct-forward/reminder notice with expiry `till` is still visible at `now`.
 /// Pure so it can be tested deterministically with injected time.
 fn notice_visible(till: Instant, now: Instant) -> bool {
@@ -2228,6 +2233,47 @@ struct ReminderState {
 struct ReplacementUndo {
     range: std::ops::Range<usize>,
     original: String,
+}
+
+/// A screenshot request that is correlated with an in-flight
+/// [`ViewportCommand::Screenshot`]. The request captures the *next* painted
+/// frame, so the crop rect and pixels-per-point are snapshotted at request time;
+/// if the epoch, chat or selection changes before the image arrives the request
+/// is dropped (never applied to the wrong chat).
+#[derive(Debug, Clone)]
+struct ScreenshotPending {
+    /// Correlated token stored in the screenshot `UserData`.
+    token: u64,
+    /// The account epoch at request time; a mismatch drops the reply.
+    epoch: u64,
+    /// The chat whose selection is being captured; a switch drops the reply.
+    chat_id: i64,
+    /// The selected message ids in display (timeline) order, snapshotted at request
+    /// time. A change to the live selection (clear/Esc/toggle) drops the reply.
+    ids: Vec<i64>,
+    /// Union of the selected bubble rects, padded and clamped to the visible
+    /// timeline area (screen points). Snapshot at request time.
+    crop_rect: egui::Rect,
+    /// The viewport pixels-per-point at request time (used to crop the image).
+    pixels_per_point: f32,
+    /// Wall-clock time the request was issued; reaped after [`SCREENSHOT_PENDING_TTL`].
+    requested_at: Instant,
+}
+
+/// A completed screenshot offered in the result modal: the cropped image, a
+/// default file name, and any background "Save as PNG..." dialog in flight.
+struct ScreenshotResult {
+    /// The cropped image (screen points were turned into pixels by the crop).
+    image: egui::ColorImage,
+    /// Default file name for the "Save as PNG..." action, e.g.
+    /// `fuzzygram-screenshot-YYYYMMDD-HHMMSS.png`.
+    file_name: String,
+    /// The GPU texture handle for the preview (created once when the result is
+    /// produced; freed when the modal closes).
+    texture: Option<egui::TextureHandle>,
+    /// A background save dialog in flight (polled each frame), if the user
+    /// clicked "Save as PNG...".
+    save_rx: Option<mpsc::Receiver<super::save_dialog::DialogResult>>,
 }
 
 /// A full connected session: the client plus UI-managed state.
@@ -2822,6 +2868,24 @@ pub struct TelegramSession {
     /// The `(chat_id, message_id)` whose "Message details" modal is open; `None` when closed.
     /// Cleared on chat switch and on auth/epoch reset like the other per-chat modals.
     message_details: Option<(i64, i64)>,
+    /// Per-frame `(chat_id, message_id) -> on-screen bubble rect` map recorded while
+    /// rendering the timeline, used by the selection-bar "Screenshot" action to crop
+    /// the window capture to the selected messages. Cleared at the start of every
+    /// `render_chat_timeline` call (never grows across frames).
+    screenshot_bubble_rects: HashMap<(i64, i64), egui::Rect>,
+    /// The visible timeline area (screen points) recorded this frame, used to clamp the
+    /// screenshot crop and to fail closed when a selected message is not fully visible.
+    screenshot_clip: Option<egui::Rect>,
+    /// An in-flight screenshot request correlated by token, if any.
+    screenshot_pending: Option<ScreenshotPending>,
+    /// A completed screenshot offered in the result modal, if any.
+    screenshot_result: Option<ScreenshotResult>,
+    /// Monotonic token for screenshot request/reply correlation.
+    screenshot_token: u64,
+    /// Set by a "Screenshot" click and consumed after the timeline has rendered this
+    /// frame, so the capture request (and its crop rect) uses the current frame's
+    /// recorded bubble rects rather than a stale frame's.
+    screenshot_armed: bool,
     /// Correlated add/remove reaction requests awaiting a server reply.
     reaction_requests: HashMap<String, ReactionReq>,
     /// Correlated poll-vote requests awaiting a server reply.
@@ -3312,6 +3376,12 @@ impl TelegramSession {
             scroll_to_message: None,
             pin_confirm: None,
             message_details: None,
+            screenshot_bubble_rects: HashMap::new(),
+            screenshot_clip: None,
+            screenshot_pending: None,
+            screenshot_result: None,
+            screenshot_token: 0,
+            screenshot_armed: false,
             reaction_requests: HashMap::new(),
             poll_vote_requests: HashMap::new(),
             poll_draft: None,
@@ -4860,6 +4930,7 @@ impl TelegramSession {
             self.folder_delete_confirm = None;
             self.message_details = None;
             self.reminder = None;
+            self.clear_screenshot_state();
             self.forward_recent.clear();
             self.saved_chat_pending = None;
             self.forward_direct = None;
@@ -9258,6 +9329,7 @@ impl TelegramSession {
                     self.close_scheduled_queue();
                     self.message_details = None;
                     self.reminder = None;
+                    self.clear_screenshot_state();
                     self.forward_recent.clear();
                     self.saved_chat_pending = None;
                     self.forward_direct = None;
@@ -14441,6 +14513,7 @@ impl TelegramSession {
             self.chat_filters_seeded = None;
             self.message_details = None;
             self.reminder = None;
+            self.clear_screenshot_state();
             self.forward_notice = None;
             // Remember the previous chat's scroll position before leaving it (a
             // run-scoped, non-persistent recall for reopening), and arm a one-time
@@ -14811,6 +14884,7 @@ impl TelegramSession {
         self.chat_filters_seeded = None;
         self.message_details = None;
         self.reminder = None;
+        self.clear_screenshot_state();
         self.forward_notice = None;
         self.replacement_undo = None;
         if let Some(chat_id) = self.selected_chat.take() {
@@ -15645,6 +15719,278 @@ impl TelegramSession {
             self.moderation.selection_mut().toggle(chat_id, message_id);
         }
     }
+    // ----------------------------------------------------- selection-bar screenshot
+    /// Drop all screenshot state (pending capture, result modal, recorded rects and
+    /// clip). Called on chat switch and auth/epoch reset alongside `message_details`
+    /// and `reminder` so a stale capture/reply can never leak across a chat or epoch.
+    fn clear_screenshot_state(&mut self) {
+        self.screenshot_pending = None;
+        self.screenshot_result = None;
+        self.screenshot_bubble_rects.clear();
+        self.screenshot_clip = None;
+        self.screenshot_armed = false;
+    }
+    /// Build the fail-closed availability inputs for each currently selected message,
+    /// from the live store and the frame's recorded bubble rects. `protected` and
+    /// `copy_allowed` are separate so the pure gate can fail closed on either; a
+    /// message missing from the store yields `copy_allowed = false` and `rect = None`.
+    fn screenshot_items(&self) -> Vec<super::msg_screenshot::ScreenshotItem> {
+        use super::msg_screenshot::ScreenshotItem;
+        let sel_chat = self.moderation.selection().chat();
+        let mut items = Vec::new();
+        for id in self.moderation.selection().ids() {
+            let m = sel_chat
+                .and_then(|c| self.state.messages.get(&c))
+                .and_then(|b| b.get(&id));
+            let rect = sel_chat.and_then(|c| self.screenshot_bubble_rects.get(&(c, id)).copied());
+            items.push(ScreenshotItem {
+                protected: m.is_some_and(|m| m.media_gate.protected_content),
+                copy_allowed: m.is_some_and(|m| self.message_copy_allowed(m)),
+                rect,
+            });
+        }
+        items
+    }
+    /// Whether the selection-bar "Screenshot" affordance is enabled and, when disabled,
+    /// the ASCII hover note explaining why (fail closed). Never logs the message text.
+    fn screenshot_bar_state(&self, chat_id: i64) -> (bool, Option<&'static str>) {
+        use super::msg_screenshot::screenshot_available;
+        let sel_chat = self.moderation.selection().chat().unwrap_or(chat_id);
+        let items = self.screenshot_items();
+        let secret = self.chat_is_secret(sel_chat);
+        if screenshot_available(secret, self.screenshot_clip, &items) {
+            return (true, None);
+        }
+        // Note strings are ASCII, never end with a period, and never log a path/id.
+        let note = if secret || items.iter().any(|it| it.protected) {
+            "Screenshots are blocked in this chat"
+        } else if items.is_empty() {
+            "Select messages to screenshot"
+        } else if items.iter().any(|it| !it.copy_allowed) {
+            "Some selected messages are hidden"
+        } else {
+            // The only remaining fail-closed reasons are a missing rect (not rendered
+            // this frame) or a rect not fully inside the visible timeline area.
+            "Scroll so all selected messages are visible"
+        };
+        (false, Some(note))
+    }
+    /// Issue the actual `ViewportCommand::Screenshot` for the armed selection, if it is
+    /// still available. Called *after* the timeline has rendered this frame so the crop
+    /// rect is computed from this frame's recorded bubble rects, never a stale frame.
+    fn capture_screenshot_if_armed(&mut self, ctx: &egui::Context) {
+        if !self.screenshot_armed {
+            return;
+        }
+        self.screenshot_armed = false;
+        // Only one capture may be in flight: a fresh "Screenshot" click while a request
+        // is pending is consumed but ignored (never queues a second, unconsumed buffer).
+        if self.screenshot_pending.is_some() {
+            return;
+        }
+        use super::msg_screenshot::{SCREENSHOT_PAD, crop_rect, screenshot_available};
+        let Some(sel_chat) = self.moderation.selection().chat() else {
+            return;
+        };
+        let items = self.screenshot_items();
+        let secret = self.chat_is_secret(sel_chat);
+        let Some(clip) = self.screenshot_clip else {
+            return;
+        };
+        // Re-validate after the timeline render: a click that became unavailable (the
+        // selection changed or a message scrolled out) captures nothing.
+        if !screenshot_available(secret, Some(clip), &items) {
+            return;
+        }
+        let rects: Vec<egui::Rect> = items.iter().filter_map(|it| it.rect).collect();
+        let Some(crop) = crop_rect(&rects, clip, SCREENSHOT_PAD) else {
+            return;
+        };
+        self.screenshot_token += 1;
+        let token = self.screenshot_token;
+        self.screenshot_pending = Some(ScreenshotPending {
+            token,
+            epoch: self.epoch,
+            chat_id: sel_chat,
+            ids: self.moderation.selection().ids(),
+            crop_rect: crop,
+            pixels_per_point: ctx.pixels_per_point(),
+            requested_at: Instant::now(),
+        });
+        ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(
+            token,
+        )));
+    }
+    /// Drain any `Event::Screenshot` reply, correlate it with the in-flight request, and
+    /// apply the crop. A pending request whose epoch, chat, selection or age no longer
+    /// matches is reaped (cleared, no result); a reply for a stale token or an
+    /// unavailable selection is dropped too (fail closed). Never logs text.
+    fn process_screenshot_events(&mut self, ctx: &egui::Context) {
+        // Reap a pending request that is stale before reading any events, so it never
+        // lingers across a chat switch / epoch reset / long silence.
+        let stale = self
+            .screenshot_pending
+            .as_ref()
+            .map(|p| {
+                p.epoch != self.epoch
+                    || Some(p.chat_id) != self.selected_chat
+                    || p.requested_at.elapsed() > SCREENSHOT_PENDING_TTL
+            })
+            .unwrap_or(false);
+        if stale {
+            self.screenshot_pending = None;
+        }
+        let mut applied: Option<ScreenshotResult> = None;
+        let mut matched = false;
+        ctx.input(|i| {
+            for ev in &i.events {
+                let egui::Event::Screenshot {
+                    user_data, image, ..
+                } = ev
+                else {
+                    continue;
+                };
+                let Some(token) = user_data
+                    .data
+                    .as_ref()
+                    .and_then(|a| a.as_ref().downcast_ref::<u64>().copied())
+                else {
+                    continue;
+                };
+                let Some(pending) = &self.screenshot_pending else {
+                    continue;
+                };
+                // A foreign token (a screenshot this session did not request) is skipped.
+                if pending.token != token || pending.epoch != self.epoch {
+                    continue;
+                }
+                matched = true;
+                // Drop the reply if the current selection's chat or ids differ from the
+                // snapshotted ones (clear/Esc/toggle), or if the request already timed out,
+                // or if the chat is no longer the selected one.
+                let sel_chat = self.moderation.selection().chat();
+                if sel_chat != Some(pending.chat_id)
+                    || self.moderation.selection().ids() != pending.ids
+                    || pending.requested_at.elapsed() > SCREENSHOT_PENDING_TTL
+                {
+                    break;
+                }
+                // Re-check availability using this frame's recorded rects; if the
+                // selection/scroll changed in the meantime, drop the capture.
+                let items = self.screenshot_items();
+                if !super::msg_screenshot::screenshot_available(
+                    self.chat_is_secret(pending.chat_id),
+                    self.screenshot_clip,
+                    &items,
+                ) {
+                    break;
+                }
+                let Some(cropped) = super::msg_screenshot::crop_image(
+                    image,
+                    pending.crop_rect,
+                    pending.pixels_per_point,
+                ) else {
+                    break;
+                };
+                let file_name = super::msg_screenshot::default_file_name(
+                    super::send_modes::now_unix(),
+                    self.utc_offset_secs.unwrap_or(0),
+                );
+                // Texture creation is deferred until after `ctx.input` releases its lock,
+                // because `ctx.load_texture` itself re-enters `ctx.input` (a write lock).
+                applied = Some(ScreenshotResult {
+                    image: cropped,
+                    file_name,
+                    texture: None,
+                    save_rx: None,
+                });
+                break;
+            }
+        });
+        if matched {
+            self.screenshot_pending = None;
+        }
+        if let Some(mut result) = applied {
+            // Create the preview texture outside the input lock.
+            result.texture = Some(ctx.load_texture(
+                "screenshot-result",
+                result.image.clone(),
+                egui::TextureOptions::LINEAR,
+            ));
+            self.screenshot_result = Some(result);
+        }
+    }
+    /// Render the screenshot result modal: a preview plus "Save as PNG...", "Copy
+    /// image" and "Close". Save opens the native dialog on a worker thread (polled each
+    /// frame); Copy puts the image on the system clipboard. Cleared by
+    /// [`clear_screenshot_state`] on chat switch / auth reset.
+    fn screenshot_result_ui(&mut self, ctx: &egui::Context) {
+        let Some(mut result) = self.screenshot_result.take() else {
+            return;
+        };
+        // Poll any in-flight native save dialog (nothing blocks; a stale/closed dialog
+        // is dropped). A write failure is surfaced as a transient toast, never as raw io
+        // text (which may contain the path).
+        if let Some(rx) = &mut result.save_rx {
+            use super::save_dialog::DialogResult;
+            match rx.try_recv() {
+                Ok(DialogResult::Picked(path)) => {
+                    if super::msg_screenshot::write_png(&path, &result.image).is_ok() {
+                        self.set_forward_notice("Screenshot saved");
+                    } else {
+                        self.set_forward_notice("Couldn't save the screenshot");
+                    }
+                    result.save_rx = None;
+                }
+                Ok(DialogResult::Cancelled) | Ok(DialogResult::Unavailable) => {
+                    result.save_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    result.save_rx = None;
+                }
+            }
+        }
+        let mut close = false;
+        let mut save = false;
+        let mut copy = false;
+        egui::Modal::new(egui::Id::new("screenshot-result")).show(ctx, |ui| {
+            ui.set_min_width(280.0);
+            ui.heading("Screenshot");
+            let [w, h] = result.image.size;
+            ui.weak(format!("{w} x {h} px"));
+            if let Some(tex) = &result.texture {
+                let max = egui::vec2((ui.available_width() - 24.0).max(120.0), 320.0);
+                ui.add(egui::Image::from_texture(tex).max_size(max));
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button("Save as PNG...").clicked() {
+                    save = true;
+                }
+                if ui.button("Copy image").clicked() {
+                    copy = true;
+                }
+                if ui.button("Close").clicked() {
+                    close = true;
+                }
+            });
+        });
+        if save && result.save_rx.is_none() {
+            let name = result.file_name.clone();
+            let start_dir = self.downloads_dir();
+            result.save_rx = Some(super::save_dialog::save_file(name, start_dir));
+        }
+        if copy {
+            ctx.copy_image(result.image.clone());
+            self.set_forward_notice("Screenshot copied");
+        }
+        if close {
+            self.screenshot_result = None;
+        } else {
+            self.screenshot_result = Some(result);
+        }
+    }
     fn moderation_bar_ui(&mut self, ui: &mut egui::Ui, chat_id: i64) {
         if !self.moderation_selecting {
             return;
@@ -15675,6 +16021,10 @@ impl TelegramSession {
         // additionally requires real, non-empty text content.
         let copyable = self.selection_copyable(chat_id);
         let markdown_copyable = self.selection_markdown_copyable(chat_id);
+        // Screenshot is a host-side capture of the selected messages as they appear on
+        // screen; it is fail-closed on secret/protected content, hidden filters, and any
+        // selected message not fully visible in the timeline.
+        let (screenshot_available, screenshot_note) = self.screenshot_bar_state(chat_id);
         let cmds = super::moderation::show_selection_bar(
             ui,
             &mut self.moderation,
@@ -15682,6 +16032,8 @@ impl TelegramSession {
             forwardable,
             copyable,
             markdown_copyable,
+            screenshot_available,
+            screenshot_note,
         );
         self.dispatch_moderation_commands(cmds);
         // A "Copy" click is a host-side clipboard action (no TDLib request): copy the
@@ -15699,6 +16051,13 @@ impl TelegramSession {
             if !text.is_empty() {
                 ui.ctx().copy_text(text);
             }
+        }
+        // A "Screenshot" click is a host-side capture; arm it so the actual
+        // `ViewportCommand::Screenshot` is issued only after this frame's timeline has
+        // rendered (so the crop rect uses this frame's recorded bubble rects, never a
+        // stale frame's).
+        if self.moderation.take_screenshot_requested() {
+            self.screenshot_armed = true;
         }
         // Make the moderation bar's action buttons feel clickable.
         self.pointing_hand(ui, self.moderation.bar_rects());
@@ -19456,6 +19815,10 @@ impl TelegramSession {
         // Resolve any static cover that was deferred to an autoplay full-file
         // download (same file id as the animation source).
         self.fill_autoplay_covers();
+        // Fresh screenshot bubble-rect map for this frame; populated by
+        // `render_message_row` below and used by the selection-bar "Screenshot"
+        // action (and the availability gate) this frame.
+        self.screenshot_bubble_rects.clear();
         let messages = self.timeline_messages(chat_id, topic_id);
         // Interleave sponsored slots according to the placement policy. Built
         // here (not inside the scroll closure) so it only borrows `&self`.
@@ -19522,6 +19885,10 @@ impl TelegramSession {
             scroll = scroll.vertical_scroll_offset(r.pos.offset_y.max(0.0));
         }
         let out = scroll.show(ui, |ui| {
+            // The visible timeline area (screen points) this frame; used to clamp the
+            // screenshot crop and to fail closed when a selected message is not fully
+            // visible. Recorded before any row is rendered.
+            self.screenshot_clip = Some(ui.clip_rect());
             // Auto-pagination status lives at the very top of the scroll content (no
             // default button): loading / terminal / error-retry only.
             let manual_dispatch = self.timeline_pagination_status_ui(ui, chat_id, topic_id);
@@ -19952,6 +20319,11 @@ impl TelegramSession {
         // `is_forum` supergroup flag we fall back to the ordinary timeline.
         if forum {
             self.forum_topic_panel_ui(ui, chat_id);
+            // The forum panel renders its own timeline, so screenshot capture and the
+            // result modal must run here too (never reach the non-forum block below).
+            self.capture_screenshot_if_armed(ui.ctx());
+            self.process_screenshot_events(ui.ctx());
+            self.screenshot_result_ui(ui.ctx());
             return;
         }
         // The pinned banner for the selected chat (latest pinned snippet + navigation).
@@ -19984,6 +20356,12 @@ impl TelegramSession {
         } else {
             self.render_chat_timeline(ui, chat_id, None);
         }
+        // A screen capture request is issued only after the timeline has rendered (so the
+        // crop uses this frame's recorded bubble rects), and any `Event::Screenshot` reply
+        // is correlated and applied here. The result modal renders on top.
+        self.capture_screenshot_if_armed(ui.ctx());
+        self.process_screenshot_events(ui.ctx());
+        self.screenshot_result_ui(ui.ctx());
         self.send_typing_if_needed();
         // Reply/edit/delete intents live directly above the composer so the user can act
         // on the message they targeted while sending or typing a new message.
@@ -22049,6 +22427,16 @@ impl TelegramSession {
             self.open_message_action(m, picked);
         }
         let visible = response.rect.intersects(ui.clip_rect());
+        // Record the bubble's on-screen rect for the selection-bar "Screenshot" action.
+        // Only real remote messages (id > 0) are ever selected, so pending/service
+        // rows are skipped. The raw rect is stored; the availability gate checks that
+        // it lies fully inside the recorded timeline clip.
+        if let DisplayMsg::Remote(m) = msg
+            && m.id > 0
+        {
+            self.screenshot_bubble_rects
+                .insert((m.chat_id, m.id), response.rect);
+        }
         if visible && let DisplayMsg::Remote(m) = msg {
             // Schedule automatic downloads only for rows actually in the visible clip:
             // never eager-fetch the whole history, and never auto-play.
@@ -43315,6 +43703,377 @@ mod tests {
         // per-chat details modal.
         session.apply(TgEvent::auth(AuthState::LoggingOut));
         assert_eq!(session.message_details, None);
+    }
+    /// Seed a live screenshot result + pending capture so the reset paths can be tested.
+    impl TelegramSession {
+        fn seed_screenshot(&mut self) {
+            self.screenshot_result = Some(ScreenshotResult {
+                image: egui::ColorImage::filled([1, 1], egui::Color32::WHITE),
+                file_name: "fuzzygram-screenshot-test.png".to_string(),
+                texture: None,
+                save_rx: None,
+            });
+            self.screenshot_pending = Some(ScreenshotPending {
+                token: 1,
+                epoch: self.epoch,
+                chat_id: 5,
+                ids: vec![10, 11],
+                crop_rect: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(10.0, 10.0)),
+                pixels_per_point: 1.0,
+                requested_at: Instant::now(),
+            });
+            self.screenshot_armed = true;
+        }
+    }
+    #[test]
+    fn screenshot_state_cleared_on_chat_switch() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        // Prime a completed result and an in-flight capture; both are per-chat and must
+        // be dropped when the chat changes, so a stale reply can never leak.
+        session.seed_screenshot();
+        assert!(session.screenshot_result.is_some());
+        assert!(session.screenshot_pending.is_some());
+        assert!(session.screenshot_armed);
+        session.open_chat(6);
+        assert!(session.screenshot_result.is_none());
+        assert!(session.screenshot_pending.is_none());
+        assert!(!session.screenshot_armed);
+    }
+    #[test]
+    fn screenshot_state_cleared_on_auth_reset() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        session.seed_screenshot();
+        // A transition out of Ready invalidates the account identity and must drop any
+        // in-flight capture and completed result.
+        session.apply(TgEvent::auth(AuthState::LoggingOut));
+        assert!(session.screenshot_result.is_none());
+        assert!(session.screenshot_pending.is_none());
+        assert!(!session.screenshot_armed);
+    }
+
+    // --------------------------------------------------------------- screenshot
+
+    fn shot_rect(x0: f32, y0: f32, x1: f32, y1: f32) -> egui::Rect {
+        egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1))
+    }
+    /// A session with chat 5 open, messages 10/11 selected, and frame-recorded bubble
+    /// rects plus a visible timeline clip, so a screenshot availability/crop can pass.
+    fn base_screenshot_session() -> TelegramSession {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        session.moderation.selection_mut().toggle(5, 10);
+        session.moderation.selection_mut().toggle(5, 11);
+        session
+            .screenshot_bubble_rects
+            .insert((5, 10), shot_rect(10.0, 10.0, 30.0, 30.0));
+        session
+            .screenshot_bubble_rects
+            .insert((5, 11), shot_rect(40.0, 40.0, 90.0, 90.0));
+        session.screenshot_clip = Some(shot_rect(0.0, 0.0, 100.0, 100.0));
+        session
+    }
+    /// Run one frame that delivers a fake screenshot reply carrying `token`, then drain it.
+    fn feed_screenshot_event(session: &mut TelegramSession, token: u64) {
+        let img = egui::ColorImage::filled([120, 80], egui::Color32::BLUE);
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                events: vec![egui::Event::Screenshot {
+                    viewport_id: egui::ViewportId::ROOT,
+                    user_data: egui::UserData::new(token),
+                    image: std::sync::Arc::new(img),
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                session.process_screenshot_events(ctx);
+            },
+        );
+    }
+    fn set_pending(session: &mut TelegramSession) {
+        session.screenshot_pending = Some(ScreenshotPending {
+            token: 7,
+            epoch: session.epoch,
+            chat_id: 5,
+            ids: vec![10, 11],
+            crop_rect: shot_rect(0.0, 0.0, 50.0, 30.0),
+            pixels_per_point: 1.0,
+            requested_at: Instant::now(),
+        });
+    }
+
+    #[test]
+    fn screenshot_capture_arms_pending_and_issues_viewport_command() {
+        let mut session = base_screenshot_session();
+        session.screenshot_armed = true;
+        let ctx = egui::Context::default();
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                session.capture_screenshot_if_armed(ctx);
+            },
+        );
+        let pending = session
+            .screenshot_pending
+            .as_ref()
+            .expect("pending capture");
+        assert_eq!(pending.token, 1);
+        assert_eq!(pending.chat_id, 5);
+        assert_eq!(pending.epoch, session.epoch);
+        assert_eq!(pending.ids, vec![10, 11]);
+        // Union (10,10)-(90,90) padded by 8 -> (2,2)-(98,98), fully inside the clip.
+        assert!((pending.crop_rect.min.x - 2.0).abs() < 1e-3);
+        assert!((pending.crop_rect.min.y - 2.0).abs() < 1e-3);
+        assert!((pending.crop_rect.max.x - 98.0).abs() < 1e-3);
+        assert!((pending.crop_rect.max.y - 98.0).abs() < 1e-3);
+        let has_shot = output.viewport_output.values().any(|vo| {
+            vo.commands
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::Screenshot(_)))
+        });
+        assert!(
+            has_shot,
+            "armed capture must issue a ViewportCommand::Screenshot"
+        );
+    }
+
+    #[test]
+    fn screenshot_event_applies_cropped_result_then_clears_pending() {
+        let mut session = base_screenshot_session();
+        session.screenshot_pending = Some(ScreenshotPending {
+            token: 7,
+            epoch: session.epoch,
+            chat_id: 5,
+            ids: vec![10, 11],
+            crop_rect: shot_rect(0.0, 0.0, 50.0, 30.0),
+            pixels_per_point: 2.0,
+            requested_at: Instant::now(),
+        });
+        feed_screenshot_event(&mut session, 7);
+        let result = session.screenshot_result.as_ref().expect("cropped result");
+        // ppp 2.0 of (0,0)-(50,30) -> pixel rect (0,0)-(100,60) -> [100,60].
+        assert_eq!(result.image.size, [100, 60]);
+        assert!(session.screenshot_pending.is_none());
+    }
+
+    #[test]
+    fn screenshot_stale_pending_is_reaped_without_result() {
+        // Changed epoch: the pending was issued under an old account epoch.
+        let mut session = base_screenshot_session();
+        session.screenshot_pending = Some(ScreenshotPending {
+            token: 7,
+            epoch: session.epoch + 1,
+            chat_id: 5,
+            ids: vec![10, 11],
+            crop_rect: shot_rect(0.0, 0.0, 50.0, 30.0),
+            pixels_per_point: 1.0,
+            requested_at: Instant::now(),
+        });
+        feed_screenshot_event(&mut session, 7);
+        assert!(session.screenshot_pending.is_none());
+        assert!(session.screenshot_result.is_none());
+
+        // Chat switch: the capture is for chat 5 but the window now shows chat 6.
+        let mut session = base_screenshot_session();
+        session.selected_chat = Some(6);
+        set_pending(&mut session);
+        feed_screenshot_event(&mut session, 7);
+        assert!(session.screenshot_pending.is_none());
+        assert!(session.screenshot_result.is_none());
+
+        // Selection changed: the request snapshotted ids [10,11], the live selection is [10].
+        let mut session = base_screenshot_session();
+        set_pending(&mut session);
+        session.moderation.selection_mut().toggle(5, 11);
+        feed_screenshot_event(&mut session, 7);
+        assert!(session.screenshot_pending.is_none());
+        assert!(session.screenshot_result.is_none());
+    }
+
+    #[test]
+    fn screenshot_pending_older_than_ttl_is_reaped() {
+        let mut session = base_screenshot_session();
+        set_pending(&mut session);
+        if let Some(p) = &mut session.screenshot_pending {
+            p.requested_at = Instant::now() - SCREENSHOT_PENDING_TTL - Duration::from_secs(1);
+        }
+        feed_screenshot_event(&mut session, 7);
+        assert!(session.screenshot_pending.is_none());
+        assert!(session.screenshot_result.is_none());
+    }
+
+    #[test]
+    fn screenshot_bar_state_maps_notes_exactly() {
+        // Secret chat: the note is the blocked message, never a mention of text/ids.
+        let mut session = base_screenshot_session();
+        session.apply(secret_chat(5, 1, 5));
+        assert_eq!(
+            session.screenshot_bar_state(5),
+            (false, Some("Screenshots are blocked in this chat"))
+        );
+        // Protected content on a selected message: same blocked note.
+        let mut session = base_screenshot_session();
+        if let Some(m) = session
+            .state
+            .messages
+            .get_mut(&5)
+            .and_then(|b| b.get_mut(&10))
+        {
+            m.media_gate.protected_content = true;
+        }
+        assert_eq!(
+            session.screenshot_bar_state(5),
+            (false, Some("Screenshots are blocked in this chat"))
+        );
+        // A filter-hidden message fails the copy gate: hidden note.
+        let mut session = base_screenshot_session();
+        let mut prefs = crate::telegram::privacy_prefs::PrivacyPrefs::default();
+        prefs
+            .filters
+            .push(crate::telegram::privacy_prefs::FilterRule {
+                id: 1,
+                scope: crate::telegram::privacy_prefs::FilterScope::Global,
+                pattern: "world".to_string(),
+                is_regex: false,
+                case_sensitive: false,
+                action: crate::telegram::privacy_prefs::FilterAction::Hide,
+                enabled: true,
+            });
+        session.set_privacy(std::sync::Arc::new(prefs));
+        assert_eq!(
+            session.screenshot_bar_state(5),
+            (false, Some("Some selected messages are hidden"))
+        );
+        // Empty selection: the note asks the user to select messages.
+        let mut session = base_screenshot_session();
+        session.moderation.selection_mut().clear();
+        assert_eq!(
+            session.screenshot_bar_state(5),
+            (false, Some("Select messages to screenshot"))
+        );
+        // A missing recorded rect (or one not fully visible) becomes the scroll note.
+        let mut session = base_screenshot_session();
+        session.screenshot_bubble_rects.remove(&(5, 10));
+        assert_eq!(
+            session.screenshot_bar_state(5),
+            (false, Some("Scroll so all selected messages are visible"))
+        );
+    }
+
+    fn find_text_rect(shape: &egui::epaint::Shape, text: &str) -> Option<egui::Rect> {
+        match shape {
+            egui::epaint::Shape::Text(ts) if ts.galley.job.text == text => {
+                Some(egui::Rect::from_min_size(ts.pos, ts.galley.size()))
+            }
+            egui::epaint::Shape::Vec(shapes) => shapes.iter().find_map(|s| find_text_rect(s, text)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn screenshot_copy_sets_copied_notice() {
+        let mut session = base_screenshot_session();
+        session.screenshot_result = Some(ScreenshotResult {
+            image: egui::ColorImage::filled([4, 4], egui::Color32::WHITE),
+            file_name: "fz.png".to_string(),
+            texture: None,
+            save_rx: None,
+        });
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        // Frames 1-2: the modal only materializes its button text once its layout has
+        // settled, so run two settle passes, then locate the "Copy image" button.
+        let mut copy_rect = None;
+        for _ in 0..2 {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |_ui| {
+                        session.screenshot_result_ui(ctx);
+                    });
+                },
+            );
+            copy_rect = output
+                .shapes
+                .iter()
+                .find_map(|c| find_text_rect(&c.shape, "Copy image"));
+        }
+        let copy_rect = copy_rect.expect("copy button");
+        // Frame 3: click it, which copies and sets the notice.
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: click_at(copy_rect.center()),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |_ui| {
+                    session.screenshot_result_ui(ctx);
+                });
+            },
+        );
+        assert_eq!(
+            session.forward_notice.as_ref().map(|(s, _)| s.as_str()),
+            Some("Screenshot copied")
+        );
+    }
+
+    #[test]
+    fn screenshot_failed_save_sets_error_notice() {
+        let mut session = base_screenshot_session();
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(crate::telegram::save_dialog::DialogResult::Picked(
+            std::path::PathBuf::from("/fz-nonexistent-dir-xyz/shot.png"),
+        ))
+        .unwrap();
+        session.screenshot_result = Some(ScreenshotResult {
+            image: egui::ColorImage::filled([4, 4], egui::Color32::WHITE),
+            file_name: "fz.png".to_string(),
+            texture: None,
+            save_rx: Some(rx),
+        });
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |_ui| {
+                    session.screenshot_result_ui(ctx);
+                });
+            },
+        );
+        assert_eq!(
+            session.forward_notice.as_ref().map(|(s, _)| s.as_str()),
+            Some("Couldn't save the screenshot")
+        );
+        // The dialog is consumed but the result modal stays open (not closed).
+        assert!(session.screenshot_result.is_some());
     }
     #[test]
     fn message_details_from_row_uses_alias() {
