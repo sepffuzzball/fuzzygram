@@ -133,6 +133,47 @@ If upstream code is ported, review SereinGram's GPLv3-or-later terms,
 applicable exceptions, and third-party notices before distributing it. Using
 upstream as a behavior reference does not require copying its code or branding.
 
+## Shipped: media power tools
+
+The following media tools are implemented on `main` and are user-facing:
+
+- **Media preferences:** per-format autoplay switches, an autoplay size limit,
+  and media size controls. Video notes never autoplay; media that is not
+  allowed to autoplay shows a play-once badge.
+- **Saving:** a native "Save as..." dialog and a quick "Save to Downloads".
+  Files keep their original names; an existing name auto-renames to
+  `name (1).ext` (bound 999); files up to 4 GiB.
+- **Downloads window (account level):** speed and ETA; "Open file"
+  (Linux desktop builds only, allowlisted file types); and "Save loaded
+  completed items to folder...".
+- **Shared media:** Select mode (not shown on Links); "Save selected to
+  folder..."; and "Export this tab to folder..." (up to 2,000 items; original
+  attachments only; cancel stops only the downloads the export started).
+- **Packs:** export sticker and custom emoji packs to JSON or t.me links;
+  import from JSON or pasted links with a preview (never reorders, archives,
+  or removes existing packs); in-app preview for `t.me/addstickers/<name>` and
+  `t.me/addemoji/<name>` links; and "Copy packs to another account..." (the
+  target account re-resolves and previews).
+
+### Deferred
+
+- **Calls and noise reduction:** deferred by decision.
+- **Profile music, storage statistics, cache clearing (`optimizeStorage`):**
+  blocked until the TDLib schema `td/generate/scheme/td_api.tl` from pinned
+  commit `1b9efe84` is available in the repo (for example, `docs/td_api.tl`).
+- **Rename-before-send:** not planned.
+
+### Known gaps
+
+- **"Export this tab":** if loading the tab fails partway, the uncollected
+  items are reported as "over the 2,000 limit".
+- A pack link clicked while signed out or during another pack transfer only
+  shows its notice in the Installed packs section, which does not open in that
+  case.
+- `parse.rs` `primary_content_file_id` reads `/voice_note/voice_note/id` and
+  `/video_note/video_note/id`, inconsistent with TDLib (`voice`, `video`) and
+  with downloads.rs/media_export.rs.
+
 [desktop]: https://github.com/telegramdesktop/tdesktop/releases/tag/v7.4.6
 [desktop-deps]: https://github.com/telegramdesktop/tdesktop/blob/v7.4.6/.gitmodules
 [serein]: https://github.com/eltavine/SereinGram/blob/f4c2cfe2af865c08f8f4e6e82d282ca0b65a3c12/docs/serein/features.md
