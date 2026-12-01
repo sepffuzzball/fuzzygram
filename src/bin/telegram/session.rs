@@ -1890,6 +1890,9 @@ struct PackTransferState {
     paste_input: String,
     /// A generic status note. Never a pack name, title, link, path, or file content.
     notice: Option<String>,
+    /// Optional modal-title override for a single-link import ("Add pack"), else `None`
+    /// (the default "Import packs" title).
+    modal_title: Option<String>,
     /// Monotonic id per dialog request (stale-result rejection).
     request_seq: u64,
     /// The active export run, if any.
@@ -7776,6 +7779,9 @@ impl TelegramSession {
                 // confirmation) is visible to the user.
                 self.open_proxy_settings = true;
             }
+            super::tg_links::TgLink::Pack(r) => {
+                self.open_pack_link(r, Instant::now());
+            }
             super::tg_links::TgLink::Other => {
                 let open = if new_tab {
                     egui::OpenUrl::new_tab(url)
@@ -7785,6 +7791,46 @@ impl TelegramSession {
                 ctx.open_url(open);
             }
         }
+    }
+    /// Open an in-app preview to add a single pack referenced by `r`, instead of the
+    /// browser. Nothing is installed until the user confirms the preview; the link text,
+    /// pack name and title never enter a log or the generic notice.
+    ///
+    /// If the cloud favorites are not ready, sets the generic "Sign in to add packs"
+    /// notice. If another pack transfer is already running, sets the generic "Finish the
+    /// current pack transfer first" notice and leaves the running transfer untouched.
+    /// Otherwise it opens the cloud drawer on [`CloudSection::InstalledPacks`] (the same
+    /// state change the UI performs when the user opens it) so the preview modal and any
+    /// notice are visible, then starts an import for this one entry and sends the first
+    /// request.
+    fn open_pack_link(&mut self, r: super::tg_links::PackLinkRef, now: Instant) {
+        if !self.favorites_ready() {
+            self.pack_transfer.notice = Some("Sign in to add packs".to_string());
+            return;
+        }
+        if self.pack_transfer_active() {
+            self.pack_transfer.notice = Some("Finish the current pack transfer first".to_string());
+            return;
+        }
+        self.cloud_section = CloudSection::InstalledPacks;
+        self.drawer.open = true;
+        self.drawer.show_cloud = true;
+        let kind = match r.kind {
+            super::tg_links::PackLinkKind::Stickers => pack_transfer::PackKind::Stickers,
+            super::tg_links::PackLinkKind::Emoji => pack_transfer::PackKind::Emoji,
+        };
+        self.pack_transfer.notice = None;
+        self.pack_transfer.modal_title = Some("Add pack".to_string());
+        let outgoing = self.pack_transfer.coord.start_import(
+            vec![pack_transfer::ImportEntry {
+                kind,
+                name: r.name,
+                archived: false,
+            }],
+            0,
+            now,
+        );
+        self.send_pack_transfer_requests(outgoing.into_iter().collect());
     }
     fn bot_reply_keyboard_ui(&mut self, ui: &mut egui::Ui) {
         let Some(chat) = self.selected_chat else {
@@ -10750,6 +10796,7 @@ impl TelegramSession {
             return;
         }
         self.pack_transfer.notice = None;
+        self.pack_transfer.modal_title = None;
         self.open_pack_transfer_dialog(PackTransferDialogKind::ImportFromFile, now);
     }
     /// Begin an import from pasted t.me links: parses the paste text and resolves each pack
@@ -10761,6 +10808,7 @@ impl TelegramSession {
         let text = self.pack_transfer.paste_input.clone();
         let (entries, invalid) = pack_transfer::parse_link_import(&text);
         self.pack_transfer.notice = None;
+        self.pack_transfer.modal_title = None;
         if entries.is_empty() {
             self.pack_transfer.notice = Some("Nothing to import".to_string());
             return;
@@ -10876,6 +10924,7 @@ impl TelegramSession {
         self.pack_transfer.worker = None;
         self.pack_transfer.export = None;
         self.pack_transfer.notice = None;
+        self.pack_transfer.modal_title = None;
         self.pack_transfer.pending_copy = None;
         self.pack_transfer.paste_input.clear();
     }
@@ -11180,7 +11229,12 @@ impl TelegramSession {
         }
         let mut action = PackTransferModalAction::None;
         let mut open = true;
-        egui::Window::new("Import packs")
+        let title = self
+            .pack_transfer
+            .modal_title
+            .clone()
+            .unwrap_or_else(|| "Import packs".to_string());
+        egui::Window::new(title)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -31620,6 +31674,209 @@ mod tests {
         assert_eq!(summary.installed, 2);
         assert_eq!(summary.already_installed, 0);
         assert_eq!(summary.skipped, 0);
+    }
+
+    /// A t.me pack link never opens the browser and routes into the in-app preview; the
+    /// drawer opens on `InstalledPacks` and one install is staged, confirmed, and applied.
+    #[test]
+    fn pack_link_opens_drawer_and_installs_one_pack() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        let ctx = egui::Context::default();
+        session.open_url_or_proxy(&ctx, "https://t.me/addstickers/alpha".into(), true);
+
+        // Exactly one searchStickerSet, with the exact pack name.
+        let search = fake.sent_bodies_of_type("searchStickerSet");
+        assert_eq!(search.len(), 1);
+        assert_eq!(search[0]["name"], "alpha");
+        // The drawer opens on InstalledPacks, and the browser is never opened.
+        assert_eq!(session.cloud_section, CloudSection::InstalledPacks);
+        assert!(session.drawer.open);
+        assert!(session.drawer.show_cloud);
+        let opened = ctx.output(|o| {
+            o.commands
+                .iter()
+                .any(|c| matches!(c, egui::OutputCommand::OpenUrl(_)))
+        });
+        assert!(!opened, "a pack link must not open the browser");
+
+        // A not-installed regular set reaches Preview with exactly 1 to install.
+        let extra = fake
+            .last_extra_of_type("searchStickerSet")
+            .expect("search extra");
+        pt_feed(
+            &mut session,
+            pt_set_reply(
+                &extra,
+                5,
+                "Alpha",
+                "alpha",
+                false,
+                false,
+                "stickerTypeRegular",
+            ),
+        );
+        assert_eq!(
+            session.pack_transfer.coord.phase(),
+            pack_transfer::TransferPhase::Preview
+        );
+        assert_eq!(
+            session.pack_transfer.coord.plan().unwrap().to_install.len(),
+            1
+        );
+
+        // Confirming sends a changeStickerSet with is_installed true / is_archived false.
+        session.begin_pack_transfer_apply(Instant::now());
+        let change = fake.sent_bodies_of_type("changeStickerSet");
+        assert_eq!(change.len(), 1);
+        assert_eq!(change[0]["is_installed"], true);
+        assert_eq!(change[0]["is_archived"], false);
+        assert_eq!(change[0]["set_id"], "5");
+        let change_extra = change[0]["@extra"].as_str().unwrap().to_string();
+        pt_feed(
+            &mut session,
+            serde_json::json!({ "@type": "ok", "@extra": change_extra }),
+        );
+        assert_eq!(
+            session.pack_transfer.coord.phase(),
+            pack_transfer::TransferPhase::Finished
+        );
+        let summary = session.pack_transfer.coord.summary().unwrap();
+        assert_eq!(summary.installed, 1);
+        assert_eq!(summary.skipped, 0);
+    }
+
+    /// An addemoji link resolving to a regular set is a wrong-type skip: no change is sent.
+    #[test]
+    fn pack_link_emoji_resolving_to_regular_is_wrong_type() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        let ctx = egui::Context::default();
+        session.open_url_or_proxy(&ctx, "https://t.me/addemoji/emoj".into(), true);
+
+        let search = fake.sent_bodies_of_type("searchStickerSet");
+        assert_eq!(search.len(), 1);
+        assert_eq!(search[0]["name"], "emoj");
+        let extra = fake
+            .last_extra_of_type("searchStickerSet")
+            .expect("search extra");
+        pt_feed(
+            &mut session,
+            pt_set_reply(
+                &extra,
+                7,
+                "Emoj",
+                "emoj",
+                false,
+                false,
+                "stickerTypeRegular",
+            ),
+        );
+        assert_eq!(
+            session.pack_transfer.coord.phase(),
+            pack_transfer::TransferPhase::Preview
+        );
+        let plan = session.pack_transfer.coord.plan().unwrap();
+        assert_eq!(plan.to_install.len(), 0);
+        assert_eq!(plan.wrong_type, 1);
+        // Confirming sends nothing to change.
+        session.begin_pack_transfer_apply(Instant::now());
+        assert!(fake.sent_bodies_of_type("changeStickerSet").is_empty());
+        assert_eq!(
+            session.pack_transfer.coord.phase(),
+            pack_transfer::TransferPhase::Finished
+        );
+    }
+
+    /// An already-installed pack leaves everything untouched: no changeStickerSet is sent.
+    #[test]
+    fn pack_link_already_installed_sends_no_change() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        let ctx = egui::Context::default();
+        session.open_url_or_proxy(&ctx, "https://t.me/addstickers/already".into(), true);
+
+        let extra = fake
+            .last_extra_of_type("searchStickerSet")
+            .expect("search extra");
+        pt_feed(
+            &mut session,
+            pt_set_reply(
+                &extra,
+                9,
+                "Already",
+                "already",
+                true,
+                false,
+                "stickerTypeRegular",
+            ),
+        );
+        assert_eq!(
+            session.pack_transfer.coord.phase(),
+            pack_transfer::TransferPhase::Preview
+        );
+        let plan = session.pack_transfer.coord.plan().unwrap();
+        assert_eq!(plan.already_installed, 1);
+        assert_eq!(plan.to_install.len(), 0);
+        session.begin_pack_transfer_apply(Instant::now());
+        assert!(fake.sent_bodies_of_type("changeStickerSet").is_empty());
+    }
+
+    /// A pack link tapped while another transfer is busy sends nothing, sets the generic
+    /// notice, and leaves the running transfer's phase untouched.
+    #[test]
+    fn pack_link_during_active_transfer_sets_notice_only() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        // Start a running import-from-links so the lane is busy in the Resolving phase.
+        session.pack_transfer.paste_input = "https://t.me/addstickers/busy".to_string();
+        session.start_pack_transfer_import_links(Instant::now());
+        assert_eq!(
+            session.pack_transfer.coord.phase(),
+            pack_transfer::TransferPhase::Resolving
+        );
+        let sent_before = fake.sent.borrow().len();
+        let ctx = egui::Context::default();
+        session.open_url_or_proxy(&ctx, "https://t.me/addstickers/other".into(), true);
+        assert_eq!(
+            fake.sent.borrow().len(),
+            sent_before,
+            "a pack link during a busy lane must send nothing"
+        );
+        assert_eq!(
+            session.pack_transfer.coord.phase(),
+            pack_transfer::TransferPhase::Resolving,
+            "the running transfer is left untouched"
+        );
+        assert_eq!(
+            session.pack_transfer.notice.as_deref(),
+            Some("Finish the current pack transfer first")
+        );
+    }
+
+    /// When the cloud favorites are not ready, a pack link sends nothing and sets the
+    /// generic "Sign in to add packs" notice.
+    #[test]
+    fn pack_link_not_ready_sets_notice_and_sends_nothing() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        assert!(!session.favorites_ready());
+        let ctx = egui::Context::default();
+        session.open_url_or_proxy(&ctx, "https://t.me/addstickers/alpha".into(), true);
+        assert!(fake.sent_bodies_of_type("searchStickerSet").is_empty());
+        assert_eq!(
+            session.pack_transfer.notice.as_deref(),
+            Some("Sign in to add packs")
+        );
     }
     #[test]
     fn pack_transfer_import_file_reads_and_previews() {

@@ -890,7 +890,8 @@ impl ProxySettings {
         }
         match tg_links::classify(text) {
             tg_links::TgLink::Proxy(link) => self.import_link(&link),
-            tg_links::TgLink::Other => {
+            // A pack link pasted into the proxy box is "not a proxy" (unchanged).
+            tg_links::TgLink::Pack(_) | tg_links::TgLink::Other => {
                 self.error = Some("not a proxy or socks link (expected tg://proxy, tg://socks, t.me/proxy, t.me/socks)".to_string());
                 Vec::new()
             }

@@ -4,8 +4,9 @@
 //! It does not issue TDLib requests, does not hold state, and never draws UI. The
 //! host (or the proxy controller) calls [`classify`] to decide whether a pasted or
 //! tapped link is a `tg://proxy` / `tg://socks` / `t.me/proxy` / `t.me/socks` link
-//! (which is staged for proxy confirmation) or anything else (which keeps the host's
-//! existing behavior — nothing here changes it).
+//! (which is staged for proxy confirmation), an exact `t.me` sticker/emoji pack link
+//! (which the host opens as an in-app pack preview), or anything else (which keeps the
+//! host's existing behavior — nothing here changes it).
 //!
 //! # Strictness contract
 //!
@@ -52,21 +53,30 @@ pub enum TgLink {
     /// A `tg://proxy` / `tg://socks` / `t.me/proxy` / `t.me/socks` link, carrying
     /// the **canonical** link string to forward to `getInternalLinkType`.
     Proxy(String),
+    /// An exact `t.me/addstickers/<name>` / `t.me/addemoji/<name>` pack link.
+    /// Never logged with its `name`; the host opens an in-app pack preview.
+    Pack(PackLinkRef),
     /// Anything else: the host keeps its current behavior.
     Other,
 }
 
 impl fmt::Debug for TgLink {
-    // Never reveal the query string (which may carry a proxy `secret`).
+    // Never reveal the query string (which may carry a proxy `secret`), and never
+    // reveal a pack `name`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             TgLink::Proxy(link) => write!(f, "Proxy({})", mask_link(link)),
+            TgLink::Pack(r) => write!(f, "Pack({:?})", r.kind),
             TgLink::Other => f.write_str("Other"),
         }
     }
 }
 
 /// Classify `url`. Trims surrounding whitespace; an empty string is [`TgLink::Other`].
+///
+/// A `t.me` / `telegram.me` / `telegram.dog` `addstickers`/`addemoji` pack link is
+/// [`TgLink::Pack`]; proxy classification stays first and unchanged; everything else is
+/// [`TgLink::Other`].
 ///
 /// Recognised proxy forms (each case-insensitive on scheme/host, query preserved):
 /// `tg://proxy?…`, `tg://socks?…`, `https://t.me/proxy?…`,
@@ -120,6 +130,9 @@ pub fn classify(url: &str) -> TgLink {
             seg.to_ascii_lowercase(),
             query
         ));
+    }
+    if let Some(pack) = parse_pack_link(s) {
+        return TgLink::Pack(pack);
     }
     TgLink::Other
 }
@@ -270,6 +283,7 @@ mod tests {
     fn proxy_url(link: &str) -> String {
         match classify(link) {
             TgLink::Proxy(l) => l,
+            TgLink::Pack(_) => panic!("expected a proxy link for {link:?}"),
             TgLink::Other => panic!("expected a proxy link for {link:?}"),
         }
     }
@@ -512,5 +526,54 @@ mod tests {
         let ok = "a".repeat(64);
         let url = format!("https://t.me/addstickers/{ok}");
         assert!(parse_pack_link(&url).is_some());
+    }
+
+    #[test]
+    fn classify_returns_pack_for_valid_sticker_and_emoji_links() {
+        for host in ["t.me", "telegram.me", "telegram.dog"] {
+            for scheme in ["https://", "http://", ""] {
+                for slash in ["", "/"] {
+                    let url = format!("{scheme}{host}/addstickers/my_pack{slash}");
+                    match classify(&url) {
+                        TgLink::Pack(r) => {
+                            assert_eq!(r.kind, PackLinkKind::Stickers);
+                            assert_eq!(r.name, "my_pack");
+                        }
+                        other => panic!("expected a pack link for {url:?}, got {other:?}"),
+                    }
+                    let url = format!("{scheme}{host}/addemoji/emoji_set{slash}");
+                    match classify(&url) {
+                        TgLink::Pack(r) => {
+                            assert_eq!(r.kind, PackLinkKind::Emoji);
+                            assert_eq!(r.name, "emoji_set");
+                        }
+                        other => panic!("expected a pack link for {url:?}, got {other:?}"),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn classify_keeps_proxy_and_rejects_non_pack_shapes() {
+        // Proxy links still classify as Proxy, never as Pack.
+        assert!(matches!(classify("t.me/proxy?server=x"), TgLink::Proxy(_)));
+        assert!(matches!(classify("tg://proxy?server=x"), TgLink::Proxy(_)));
+        // Rejected pack shapes fall back to Other (never open the browser for a pack).
+        let long = "a".repeat(65);
+        let long_url = format!("https://t.me/addstickers/{long}");
+        for url in [
+            "https://t.me/addstickers/name?x=1",
+            "https://t.me/addstickers/name/extra",
+            long_url.as_str(),
+            "https://t.me.evil.com/addstickers/name",
+            "https://t.me/addtheme/name",
+            "t.me/addstickers",
+            "https://t.me:443/addstickers/name",
+            "https://user@t.me/addstickers/name",
+            "tg://addstickers/name",
+        ] {
+            assert_eq!(classify(url), TgLink::Other, "expected Other for {url:?}");
+        }
     }
 }
