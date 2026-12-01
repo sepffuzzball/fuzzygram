@@ -1832,10 +1832,14 @@ fn parse_ffprobe_rate(s: &str) -> Option<f64> {
 mod tests {
     use super::*;
 
+    // Honor the `FUZZYGRAM_FFMPEG` override the same way production code does: the
+    // tests must not hardcode `/usr/bin/ffmpeg`, or they panic when it is absent even
+    // though an override is configured. The bare `FFMPEG` const is still used below by
+    // the command-building tests, which never spawn ffmpeg.
     const FFMPEG: &str = "/usr/bin/ffmpeg";
 
     fn have_ffmpeg() -> bool {
-        Player::available(Path::new(FFMPEG))
+        Player::available(&default_ffmpeg())
     }
 
     /// Generate a small synthetic fixture with the system FFmpeg (not available on
@@ -1847,7 +1851,7 @@ mod tests {
             AnimationFormat::Webm => ("s.webm", "testsrc2=size=32x32:rate=5"),
         };
         let out = dir.join(file);
-        let mut cmd = Command::new(FFMPEG);
+        let mut cmd = Command::new(default_ffmpeg());
         cmd.arg("-nostdin")
             .arg("-loglevel")
             .arg("error")
@@ -2245,7 +2249,7 @@ mod tests {
         }
         let td = TempDir::new("webm");
         let out = td.path().join("alpha.webm");
-        let status = Command::new(FFMPEG)
+        let status = Command::new(default_ffmpeg())
             .args([
                 "-nostdin",
                 "-loglevel",
