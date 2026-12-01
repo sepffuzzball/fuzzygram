@@ -25,8 +25,8 @@ use crate::telegram::link_media;
 use crate::telegram::media;
 use crate::telegram::model::{
     AuthState, ChatInfo, ChatKind, ChatPermissions, ChatUpdate, ConnectionState, ContentKind,
-    EmojiSpan, Message, RasterPreviewRef, ReplyRef, ReplyResult, TgEvent, TimelineMedia, UserInfo,
-    UserKind,
+    EmojiSpan, ForwardOrigin, ForwardOriginKind, Message, RasterPreviewRef, ReplyRef, ReplyResult,
+    TgEvent, TimelineMedia, UserInfo, UserKind,
 };
 use crate::telegram::moderation::is_moderation_extra;
 use crate::telegram::network_stats::is_network_stats_extra;
@@ -680,13 +680,22 @@ pub fn parse_update(raw: &str) -> Option<TgEvent> {
             chat_id: i64_at(&v, "chat_id")?,
             message_ids: extract_ids(&v["message_ids"]),
         }),
-        "updateMessageInteractionInfo" => Some(TgEvent::ReactionsUpdated {
-            chat_id: i64_at(&v, "chat_id")?,
-            message_id: i64_at(&v, "message_id")?,
-            reactions: v
+        "updateMessageInteractionInfo" => {
+            let chat_id = i64_at(&v, "chat_id")?;
+            let message_id = i64_at(&v, "message_id")?;
+            let reactions = v
                 .pointer("/interaction_info/reactions")
-                .and_then(reactions::parse_message_reactions),
-        }),
+                .and_then(reactions::parse_message_reactions);
+            let (views, forwards, reply_count) = interaction_counts(&v);
+            Some(TgEvent::ReactionsUpdated {
+                chat_id,
+                message_id,
+                reactions,
+                views,
+                forwards,
+                reply_count,
+            })
+        }
         // User sessions primarily get polls through `updateMessageContent`.
         "updatePoll" => Some(TgEvent::PollUpdated(polls::Poll::parse(v.get("poll")?)?)),
         "updateChatReadInbox" => Some(TgEvent::ChatReadInbox {
@@ -718,6 +727,7 @@ pub fn parse_update(raw: &str) -> Option<TgEvent> {
                 .filter(|m| m["@type"] == "replyMarkupInlineKeyboard")
                 .cloned()
                 .map(Box::new),
+            edit_date: i64_at(&v, "edit_date").unwrap_or(0),
         }),
         "updateChatTitle" => {
             let chat_id = i64_at(&v, "chat_id")?;
@@ -1148,6 +1158,11 @@ pub(crate) fn message_from(v: &Value) -> Option<Message> {
     });
     // Rich-text entities, only when they describe exactly this message's text.
     let entities = formatted_entities(v.get("content"), &text);
+    // Forward origin (`forward_info.origin` + `forward_info.date`); unknown origin
+    // types yield `None` (the message is then treated as not forwarded).
+    let forward_origin = forward_origin_of(v);
+    // Interaction counts (`interaction_info`); all `None` when the info is absent.
+    let (views, forwards, reply_count) = interaction_counts(v);
     Some(Message {
         id,
         chat_id,
@@ -1170,8 +1185,58 @@ pub(crate) fn message_from(v: &Value) -> Option<Message> {
         service_notice: service_notice_of(v.get("content")),
         topic_id,
         entities,
+        edit_date: i64_at(v, "edit_date").unwrap_or(0).max(0),
+        forward_origin,
+        views,
+        forwards,
+        reply_count,
+        author_signature: str_at(v, "author_signature").unwrap_or("").to_string(),
+        via_bot_user_id: i64_at(v, "via_bot_user_id").unwrap_or(0),
     })
 }
+/// Parse `forward_info` into a typed [`ForwardOrigin`]. An absent `forward_info`, an
+/// absent origin, or an unknown origin `@type` all yield `None` (the message is treated
+/// as not forwarded). The `date` is the original send time of the forwarded message.
+fn forward_origin_of(v: &Value) -> Option<ForwardOrigin> {
+    let info = v.get("forward_info")?;
+    let date = i64_at(info, "date").unwrap_or(0);
+    let origin = info.get("origin")?;
+    let kind = match str_at(origin, "@type") {
+        Some("messageOriginUser") => ForwardOriginKind::User {
+            user_id: i64_at(origin, "sender_user_id").unwrap_or(0),
+        },
+        Some("messageOriginHiddenUser") => ForwardOriginKind::HiddenUser {
+            name: str_at(origin, "sender_name").unwrap_or("").to_string(),
+        },
+        Some("messageOriginChat") => ForwardOriginKind::Chat {
+            chat_id: i64_at(origin, "sender_chat_id").unwrap_or(0),
+            author_signature: str_at(origin, "author_signature").unwrap_or("").to_string(),
+        },
+        Some("messageOriginChannel") => ForwardOriginKind::Channel {
+            chat_id: i64_at(origin, "chat_id").unwrap_or(0),
+            message_id: i64_at(origin, "message_id").unwrap_or(0),
+            author_signature: str_at(origin, "author_signature").unwrap_or("").to_string(),
+        },
+        _ => return None,
+    };
+    Some(ForwardOrigin { kind, date })
+}
+
+/// Extract the view / forward / reply counts from `interaction_info`. All three are
+/// `None` when `interaction_info` is absent; each count is `None` when its own field
+/// is absent/unreadable (fail-closed).
+fn interaction_counts(v: &Value) -> (Option<i32>, Option<i32>, Option<i32>) {
+    let Some(info) = v.get("interaction_info") else {
+        return (None, None, None);
+    };
+    let views = i32_at(info, "view_count");
+    let forwards = i32_at(info, "forward_count");
+    let reply_count = info
+        .get("reply_info")
+        .and_then(|r| i32_at(r, "reply_count"));
+    (views, forwards, reply_count)
+}
+
 /// Resolve a centered service notice for a secret-chat content object (a screenshot taken
 /// or a self-destruct timer change). Returns `None` for ordinary message content. See
 /// [`crate::telegram::secret_chats::screenshot_notice`] / `timer_notice`.
@@ -2129,6 +2194,204 @@ mod tests {
         assert_eq!(msg.media_album_id, 0);
     }
     #[test]
+    fn message_from_parses_edit_date_and_defaults_zero() {
+        let with = serde_json::json!({
+            "@type":"message","id":1,"chat_id":5,"date":100,"edit_date":200,
+            "content":{"@type":"messageText","text":{"@type":"formattedText","text":"hi"}},
+        });
+        let m = super::message_from(&with).unwrap();
+        assert_eq!(m.edit_date, 200);
+        let without = serde_json::json!({
+            "@type":"message","id":2,"chat_id":5,"date":100,
+            "content":{"@type":"messageText","text":{"@type":"formattedText","text":"hi"}},
+        });
+        let m = super::message_from(&without).unwrap();
+        assert_eq!(m.edit_date, 0);
+    }
+    /// A minimal message object carrying `forward_info` with the given origin and date.
+    fn forwarded(origin: serde_json::Value, date: i64) -> serde_json::Value {
+        serde_json::json!({
+            "@type":"message","id":1,"chat_id":5,"date":100,
+            "forward_info":{"@type":"messageForwardInfo","origin":origin,"date":date},
+            "content":{"@type":"messageText","text":{"@type":"formattedText","text":"hi"}},
+        })
+    }
+    #[test]
+    fn message_from_parses_user_forward_origin() {
+        let raw = forwarded(
+            serde_json::json!({"@type":"messageOriginUser","sender_user_id":42}),
+            300,
+        );
+        let m = super::message_from(&raw).unwrap();
+        let origin = m.forward_origin.expect("forward origin present");
+        assert_eq!(origin.date, 300);
+        assert!(matches!(
+            origin.kind,
+            super::ForwardOriginKind::User { user_id: 42 }
+        ));
+    }
+    #[test]
+    fn message_from_parses_hidden_user_forward_origin() {
+        let raw = forwarded(
+            serde_json::json!({"@type":"messageOriginHiddenUser","sender_name":"Private"}),
+            301,
+        );
+        let m = super::message_from(&raw).unwrap();
+        let origin = m.forward_origin.unwrap();
+        assert_eq!(origin.date, 301);
+        match origin.kind {
+            super::ForwardOriginKind::HiddenUser { name } => assert_eq!(name, "Private"),
+            _ => panic!("wrong origin kind"),
+        }
+    }
+    #[test]
+    fn message_from_parses_chat_forward_origin() {
+        let raw = forwarded(
+            serde_json::json!({
+                "@type":"messageOriginChat","sender_chat_id":-100,"author_signature":"Moderator"
+            }),
+            302,
+        );
+        let m = super::message_from(&raw).unwrap();
+        let origin = m.forward_origin.unwrap();
+        assert_eq!(origin.date, 302);
+        match origin.kind {
+            super::ForwardOriginKind::Chat {
+                chat_id,
+                author_signature,
+            } => {
+                assert_eq!(chat_id, -100);
+                assert_eq!(author_signature, "Moderator");
+            }
+            _ => panic!("wrong origin kind"),
+        }
+    }
+    #[test]
+    fn message_from_parses_channel_forward_origin() {
+        let raw = forwarded(
+            serde_json::json!({
+                "@type":"messageOriginChannel","chat_id":-200,"message_id":300,
+                "author_signature":"Admin"
+            }),
+            303,
+        );
+        let m = super::message_from(&raw).unwrap();
+        let origin = m.forward_origin.unwrap();
+        assert_eq!(origin.date, 303);
+        match origin.kind {
+            super::ForwardOriginKind::Channel {
+                chat_id,
+                message_id,
+                author_signature,
+            } => {
+                assert_eq!(chat_id, -200);
+                assert_eq!(message_id, 300);
+                assert_eq!(author_signature, "Admin");
+            }
+            _ => panic!("wrong origin kind"),
+        }
+    }
+    #[test]
+    fn message_from_unknown_forward_origin_is_none() {
+        let raw = forwarded(
+            serde_json::json!({"@type":"messageOriginSomething","x":1}),
+            304,
+        );
+        let m = super::message_from(&raw).unwrap();
+        assert!(m.forward_origin.is_none());
+    }
+    #[test]
+    fn message_from_parses_interaction_counts_with_and_without_reply_info() {
+        let with_reply = serde_json::json!({
+            "@type":"message","id":1,"chat_id":5,"date":100,
+            "interaction_info":{"@type":"messageInteractionInfo","view_count":10,"forward_count":2,
+                "reply_info":{"@type":"messageReplyInfo","reply_count":3}},
+            "content":{"@type":"messageText","text":{"@type":"formattedText","text":"hi"}},
+        });
+        let m = super::message_from(&with_reply).unwrap();
+        assert_eq!(m.views, Some(10));
+        assert_eq!(m.forwards, Some(2));
+        assert_eq!(m.reply_count, Some(3));
+        let no_reply = serde_json::json!({
+            "@type":"message","id":2,"chat_id":5,"date":100,
+            "interaction_info":{"@type":"messageInteractionInfo","view_count":5,"forward_count":1},
+            "content":{"@type":"messageText","text":{"@type":"formattedText","text":"hi"}},
+        });
+        let m = super::message_from(&no_reply).unwrap();
+        assert_eq!(m.views, Some(5));
+        assert_eq!(m.forwards, Some(1));
+        assert_eq!(m.reply_count, None);
+    }
+    #[test]
+    fn message_from_without_metadata_uses_defaults() {
+        let raw = serde_json::json!({
+            "@type":"message","id":1,"chat_id":5,"date":100,
+            "content":{"@type":"messageText","text":{"@type":"formattedText","text":"hi"}},
+        });
+        let m = super::message_from(&raw).unwrap();
+        assert_eq!(m.edit_date, 0);
+        assert!(m.forward_origin.is_none());
+        assert_eq!(m.views, None);
+        assert_eq!(m.forwards, None);
+        assert_eq!(m.reply_count, None);
+        assert_eq!(m.author_signature, "");
+        assert_eq!(m.via_bot_user_id, 0);
+    }
+    #[test]
+    fn update_message_edited_routes_edit_date() {
+        let update = serde_json::json!({
+            "@type":"updateMessageEdited","chat_id":5,"message_id":10,
+            "edit_date":987,"reply_markup":{"@type":"replyMarkupInlineKeyboard","rows":[]},
+        });
+        let Some(super::TgEvent::EditedMessageMarkup {
+            chat_id,
+            message_id,
+            edit_date,
+            ..
+        }) = super::parse_update(&update.to_string())
+        else {
+            panic!("not an edited-markup event")
+        };
+        assert_eq!(chat_id, 5);
+        assert_eq!(message_id, 10);
+        assert_eq!(edit_date, 987);
+        // Absent edit_date defaults to 0.
+        let no_date = serde_json::json!({
+            "@type":"updateMessageEdited","chat_id":5,"message_id":11,
+        });
+        let Some(super::TgEvent::EditedMessageMarkup { edit_date, .. }) =
+            super::parse_update(&no_date.to_string())
+        else {
+            panic!("not an edited-markup event")
+        };
+        assert_eq!(edit_date, 0);
+    }
+    #[test]
+    fn update_message_interaction_info_routes_counts_and_reactions() {
+        let update = serde_json::json!({
+            "@type":"updateMessageInteractionInfo","chat_id":5,"message_id":10,
+            "interaction_info":{"@type":"messageInteractionInfo","view_count":7,"forward_count":1,
+                "reply_info":{"@type":"messageReplyInfo","reply_count":2},
+                "reactions":{"@type":"messageReactions","reactions":[]}},
+        });
+        let Some(super::TgEvent::ReactionsUpdated {
+            chat_id,
+            message_id,
+            views,
+            forwards,
+            reply_count,
+            ..
+        }) = super::parse_update(&update.to_string())
+        else {
+            panic!("not a reactions event")
+        };
+        assert_eq!(chat_id, 5);
+        assert_eq!(message_id, 10);
+        assert_eq!(views, Some(7));
+        assert_eq!(forwards, Some(1));
+        assert_eq!(reply_count, Some(2));
+    }
+    #[test]
     fn fzbm_replies_and_user_full_info_route_to_bot_menu() {
         // A correlated reply (any kind) carrying an fzbm token routes raw to BotMenu.
         for kind in ["userFullInfo", "webAppUrl", "error"] {
@@ -2388,6 +2651,7 @@ mod tests {
             chat_id: 1,
             message_id: 2,
             reactions: Some(snapshot),
+            ..
         }) = parse_update(&update.to_string())
         else {
             panic!("reaction snapshot missing")

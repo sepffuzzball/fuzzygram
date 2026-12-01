@@ -29,6 +29,7 @@ use telegram::desktop_notify::{DbusToasts, ToastInput, ToastSink, compose_toast}
 use telegram::filters::{FilterVerdict, Matcher};
 use telegram::local_chats::{LocalChats, LocalChatsStore};
 use telegram::media_prefs::MediaPrefs;
+use telegram::message_prefs::{MessagePrefs, TimeFormat};
 use telegram::model::AuthState;
 use telegram::notifications::{AudioSoundPlayer, NotificationPolicy, Notifier, SoundPlayer};
 use telegram::privacy_prefs::{
@@ -1627,6 +1628,9 @@ struct TelegramApp {
     /// size). Kept in an `Arc` so the active session can be handed a cheap clone every
     /// frame.
     media: Arc<MediaPrefs>,
+    /// Message display preferences (12/24-hour clock for bubble send/edit times).
+    /// Kept in an `Arc` so the active session can be handed a cheap clone every frame.
+    message_prefs: Arc<MessagePrefs>,
     /// Transient UI state for the Settings > Privacy "Message filters" editor: per-rule
     /// pattern buffers, live compile errors, and the "Add filter for all chats" draft.
     filter_editor: FilterEditorUi,
@@ -1689,6 +1693,7 @@ impl TelegramApp {
     const APPEARANCE_KEY: &str = "telegram_appearance";
     const PRIVACY_KEY: &str = "telegram_privacy";
     const MEDIA_KEY: &str = "telegram_media";
+    const MESSAGES_KEY: &str = "telegram_messages";
     const TRAY_KEY: &str = "telegram_tray";
     const STARTUP_KEY: &str = "telegram_startup";
     const LAST_OPENED_KEY: &str = "telegram_last_opened";
@@ -1785,6 +1790,7 @@ impl TelegramApp {
                 appearance_ui: AppearanceUiState::default(),
                 privacy: Arc::new(PrivacyPrefs::default()),
                 media: Arc::new(MediaPrefs::default()),
+                message_prefs: Arc::new(MessagePrefs::default()),
                 filter_editor: FilterEditorUi::default(),
                 alert_editor: AlertEditorUi::default(),
                 tray_prefs: TrayPrefs::default(),
@@ -1882,6 +1888,7 @@ impl TelegramApp {
             appearance_ui: AppearanceUiState::default(),
             privacy: Arc::new(PrivacyPrefs::default()),
             media: Arc::new(MediaPrefs::default()),
+            message_prefs: Arc::new(MessagePrefs::default()),
             filter_editor: FilterEditorUi::default(),
             alert_editor: AlertEditorUi::default(),
             tray_prefs: TrayPrefs::default(),
@@ -2381,6 +2388,13 @@ impl TelegramApp {
             }
             self.media = Arc::new(prefs);
         }
+        if let Some(json) = storage.and_then(|s| s.get_string(Self::MESSAGES_KEY)) {
+            let (prefs, err) = MessagePrefs::from_json(&json);
+            if let Some(err) = err {
+                self.prefs_notice = Some(err);
+            }
+            self.message_prefs = Arc::new(prefs);
+        }
         // Never echo a stored wallpaper path into the text field (host paths must not
         // appear in the UI); the "Choose image…" field always starts empty. A set
         // custom-image state is indicated by the "Custom image set" label instead.
@@ -2411,6 +2425,7 @@ impl TelegramApp {
         storage.set_string(Self::APPEARANCE_KEY, self.appearance.to_json());
         storage.set_string(Self::PRIVACY_KEY, self.privacy.to_json());
         storage.set_string(Self::MEDIA_KEY, self.media.to_json());
+        storage.set_string(Self::MESSAGES_KEY, self.message_prefs.to_json());
         storage.set_string(Self::TRAY_KEY, self.tray_prefs.to_json());
         storage.set_string(
             Self::STARTUP_KEY,
@@ -2631,6 +2646,7 @@ impl TelegramApp {
             appearance_ui: AppearanceUiState::default(),
             privacy: Arc::new(PrivacyPrefs::default()),
             media: Arc::new(MediaPrefs::default()),
+            message_prefs: Arc::new(MessagePrefs::default()),
             filter_editor: FilterEditorUi::default(),
             alert_editor: AlertEditorUi::default(),
             tray_prefs: TrayPrefs::default(),
@@ -3757,6 +3773,26 @@ impl TelegramApp {
                 .changed()
             {
                 Arc::make_mut(&mut self.media).sticker_size = size;
+            }
+            ui.add_space(6.0);
+        }
+        if self.settings_nav.entry_visible("message_time_format") {
+            ui.label(egui::RichText::new("Time format").strong());
+            ui.weak("How message send and edit times are shown in chat bubbles.");
+            let mut fmt = self.message_prefs.time_format;
+            let mut changed = false;
+            ui.horizontal(|ui| {
+                if ui.radio(fmt == TimeFormat::H24, "24-hour").clicked() {
+                    fmt = TimeFormat::H24;
+                    changed = true;
+                }
+                if ui.radio(fmt == TimeFormat::H12, "12-hour").clicked() {
+                    fmt = TimeFormat::H12;
+                    changed = true;
+                }
+            });
+            if changed {
+                Arc::make_mut(&mut self.message_prefs).time_format = fmt;
             }
             ui.add_space(6.0);
         }
@@ -5044,6 +5080,7 @@ impl eframe::App for TelegramApp {
                                 session.set_appearance(self.appearance.clone(), &now.to_string());
                                 session.set_privacy(self.privacy.clone());
                                 session.set_media_prefs(self.media.clone());
+                                session.set_message_prefs(self.message_prefs.clone());
                                 session.folder_rail_ui(ui);
                             }
                         });
@@ -5064,6 +5101,7 @@ impl eframe::App for TelegramApp {
             session.set_appearance(self.appearance.clone(), &active.to_string());
             session.set_privacy(self.privacy.clone());
             session.set_media_prefs(self.media.clone());
+            session.set_message_prefs(self.message_prefs.clone());
             if session.state.auth.is_ready() && !narrow {
                 egui::SidePanel::left("tg_chats")
                     .frame(egui::Frame::side_top_panel(&ctx.style()).fill(palette.panel))
@@ -5681,6 +5719,13 @@ mod tests {
             service_notice: None,
             topic_id: None,
             entities: Vec::new(),
+            edit_date: 0,
+            forward_origin: None,
+            views: None,
+            forwards: None,
+            reply_count: None,
+            author_signature: String::new(),
+            via_bot_user_id: 0,
         }
     }
 
@@ -5801,6 +5846,7 @@ mod tests {
         let session = app.sessions.get_mut(&0).unwrap();
         session.set_privacy(app.privacy.clone());
         session.set_media_prefs(app.media.clone());
+        session.set_message_prefs(app.message_prefs.clone());
         let ctx = egui::Context::default();
         deliver_notice(&mut app, &handles, 0, 10, false, &ctx);
         let rec = app
@@ -5841,6 +5887,7 @@ mod tests {
         let session = app.sessions.get_mut(&0).unwrap();
         session.set_privacy(app.privacy.clone());
         session.set_media_prefs(app.media.clone());
+        session.set_message_prefs(app.message_prefs.clone());
         let ctx = egui::Context::default();
         deliver_notice(&mut app, &handles, 0, 10, false, &ctx);
         let rec = app
@@ -5931,6 +5978,7 @@ mod tests {
         let session = app.sessions.get_mut(&0).unwrap();
         session.set_privacy(app.privacy.clone());
         session.set_media_prefs(app.media.clone());
+        session.set_message_prefs(app.message_prefs.clone());
         let ctx = egui::Context::default();
         // The chat is TDLib-muted, so an ordinary message would not notify. A matching
         // keyword alert must bypass the chat mute (but not account mute or Hide).
@@ -5990,6 +6038,7 @@ mod tests {
         let session = app.sessions.get_mut(&0).unwrap();
         session.set_privacy(app.privacy.clone());
         session.set_media_prefs(app.media.clone());
+        session.set_message_prefs(app.message_prefs.clone());
         let ctx = egui::Context::default();
         push_muted_chat(&handles, 0, 10);
         deliver_notice(&mut app, &handles, 0, 10, false, &ctx);
@@ -6046,6 +6095,7 @@ mod tests {
         let session = app.sessions.get_mut(&0).unwrap();
         session.set_privacy(app.privacy.clone());
         session.set_media_prefs(app.media.clone());
+        session.set_message_prefs(app.message_prefs.clone());
         let ctx = egui::Context::default();
         push_muted_chat(&handles, 0, 10);
         deliver_notice(&mut app, &handles, 0, 10, false, &ctx);
@@ -6095,6 +6145,7 @@ mod tests {
         let session = app.sessions.get_mut(&0).unwrap();
         session.set_privacy(app.privacy.clone());
         session.set_media_prefs(app.media.clone());
+        session.set_message_prefs(app.message_prefs.clone());
         let ctx = egui::Context::default();
         deliver_notice(&mut app, &handles, 0, 10, false, &ctx);
         let rec = app
@@ -7017,6 +7068,31 @@ mod tests {
         let (mut app2, _) = test_app_with_slots(&temp, 0);
         app2.load_persisted_prefs(Some(&storage));
         assert_eq!(*app2.media, *app.media);
+    }
+
+    #[test]
+    fn message_prefs_persist_and_load_round_trip_through_storage() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 0);
+        Arc::make_mut(&mut app.message_prefs).time_format = TimeFormat::H12;
+        let mut storage = MemStorage::default();
+        app.persist_prefs_into(&mut storage);
+        // A fresh app must load exactly the same message prefs back.
+        let (mut app2, _) = test_app_with_slots(&temp, 0);
+        app2.load_persisted_prefs(Some(&storage));
+        assert_eq!(*app2.message_prefs, *app.message_prefs);
+    }
+
+    #[test]
+    fn message_prefs_garbage_stored_value_falls_back_to_default() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 0);
+        assert_eq!(*app.message_prefs, MessagePrefs::default());
+        // A garbage value under the messages key fails closed to the default document.
+        let mut storage = MemStorage::default();
+        storage.set_string("telegram_messages", "not json".to_string());
+        app.load_persisted_prefs(Some(&storage));
+        assert_eq!(*app.message_prefs, MessagePrefs::default());
     }
 
     #[test]

@@ -182,12 +182,23 @@ const KW_MEDIA_AUTOPLAY_LIMIT: &[&str] =
     &["autoplay", "limit", "size", "download", "data", "mb", "cap"];
 const KW_MEDIA_MAX_HEIGHT: &[&str] = &["height", "size", "media", "max height", "px"];
 const KW_MEDIA_STICKER_SIZE: &[&str] = &["sticker", "size", "height", "px", "emoji"];
+const KW_MESSAGE_TIME_FORMAT: &[&str] = &[
+    "time",
+    "clock",
+    "24",
+    "12",
+    "hour",
+    "format",
+    "bubble",
+    "send time",
+    "edit time",
+];
 
 /// The static catalog of every known setting, in canonical section order.
 ///
 /// The host renders each row by `id`; nothing here depends on how the row is
 /// actually implemented.
-pub static ENTRIES: [SettingEntry; 46] = [
+pub static ENTRIES: [SettingEntry; 47] = [
     // ------------------------------------------------------------- Appearance
     SettingEntry {
         id: "theme",
@@ -273,6 +284,12 @@ pub static ENTRIES: [SettingEntry; 46] = [
         section: SettingsSection::Media,
         title: "Sticker size",
         keywords: KW_MEDIA_STICKER_SIZE,
+    },
+    SettingEntry {
+        id: "message_time_format",
+        section: SettingsSection::Media,
+        title: "Time format",
+        keywords: KW_MESSAGE_TIME_FORMAT,
     },
     // --------------------------------------------------------------- Accounts
     SettingEntry {
@@ -802,6 +819,7 @@ mod tests {
             "media_autoplay_limit",
             "media_max_height",
             "media_sticker_size",
+            "message_time_format",
         ];
         for id in media_ids {
             let entry = ENTRIES
@@ -810,10 +828,10 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing media entry {id}"));
             assert_eq!(entry.section, SettingsSection::Media);
         }
-        // The Media section is part of the canonical set and the catalog grew by 4.
+        // The Media section is part of the canonical set and the catalog grew by 5.
         assert!(SettingsSection::ALL.contains(&SettingsSection::Media));
         assert_eq!(SettingsSection::ALL.len(), 9);
-        assert_eq!(ENTRIES.len(), 46);
+        assert_eq!(ENTRIES.len(), 47);
     }
 
     #[test]

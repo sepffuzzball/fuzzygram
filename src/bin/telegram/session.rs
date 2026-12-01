@@ -49,6 +49,8 @@ use crate::telegram::local_chats::LocalChats;
 use crate::telegram::lru_map::LruMap;
 use crate::telegram::media::MediaKind;
 use crate::telegram::media_prefs::{AutoplayKind, MediaPrefs};
+use crate::telegram::message_details::DetailsNames;
+use crate::telegram::message_prefs::MessagePrefs;
 use crate::telegram::mini_app_bridge::{self, HostCommand, MiniAppBridge, RenderSnapshot};
 use crate::telegram::mini_app_runtime::{self, MiniAppRuntime, RuntimeEvent, RuntimeState};
 use crate::telegram::mini_apps::{self, MiniApps};
@@ -57,6 +59,7 @@ use crate::telegram::model::{
     ContentKind, DeleteState, EditState, Message, MessageAction, RasterPreviewRef, ReplyResult,
     ReplyTarget, SearchReply, TgEvent, TimelineMedia, UserInfo, UserKind,
 };
+use crate::telegram::msg_time;
 use crate::telegram::pack_transfer::{self, PackTransferCoordinator};
 use crate::telegram::packs_write::{self, PacksWriteCoordinator};
 use crate::telegram::photo_pick::{PhotoPick, PhotoPickResult, PhotoStatus};
@@ -2388,6 +2391,9 @@ pub struct TelegramSession {
     /// media/sticker size). `Arc` shared with the host; replaced via
     /// `set_media_prefs` (cheap ptr-eq skip).
     media: std::sync::Arc<MediaPrefs>,
+    /// The message display preferences (12/24-hour clock). `Arc` shared with the host;
+    /// replaced via `set_message_prefs` (cheap ptr-eq skip).
+    message_prefs: std::sync::Arc<MessagePrefs>,
     /// Local alias edits staged by the contact-profile window during rendering
     /// (`(user_id, Some(alias))` to set, `(user_id, None)` to clear). The host drains
     /// this after each frame and applies it to the shared [`PrivacyPrefs`] so the alias
@@ -2728,6 +2734,9 @@ pub struct TelegramSession {
     scroll_to_message: Option<(i64, i64, bool)>,
     /// An open pin/unpin confirmation for `(chat_id, message_id)`, with the target action.
     pin_confirm: Option<PinConfirm>,
+    /// The `(chat_id, message_id)` whose "Message details" modal is open; `None` when closed.
+    /// Cleared on chat switch and on auth/epoch reset like the other per-chat modals.
+    message_details: Option<(i64, i64)>,
     /// Correlated add/remove reaction requests awaiting a server reply.
     reaction_requests: HashMap<String, ReactionReq>,
     /// Correlated poll-vote requests awaiting a server reply.
@@ -3123,6 +3132,7 @@ impl TelegramSession {
             slot: String::new(),
             privacy: std::sync::Arc::new(PrivacyPrefs::default()),
             media: std::sync::Arc::new(MediaPrefs::default()),
+            message_prefs: std::sync::Arc::new(MessagePrefs::default()),
             pending_alias_edits: Vec::new(),
             compiled_filters: CompiledFilters::from_prefs(&PrivacyPrefs::default()),
             last_filters: Vec::new(),
@@ -3206,6 +3216,7 @@ impl TelegramSession {
             delete: None,
             scroll_to_message: None,
             pin_confirm: None,
+            message_details: None,
             reaction_requests: HashMap::new(),
             poll_vote_requests: HashMap::new(),
             poll_draft: None,
@@ -3458,6 +3469,15 @@ impl TelegramSession {
     #[must_use]
     pub fn media_prefs(&self) -> &MediaPrefs {
         &self.media
+    }
+    /// Replace the shared message display preferences (cheap: pointer-equality skip
+    /// so it is safe to call every frame). The session reads these while rendering
+    /// message send/edit times.
+    pub fn set_message_prefs(&mut self, prefs: Arc<MessagePrefs>) {
+        if Arc::ptr_eq(&self.message_prefs, &prefs) {
+            return;
+        }
+        self.message_prefs = prefs;
     }
     /// The byte cap for an autoplay `downloadFile`, bounded by the fixed 30 MiB
     /// gate: `min(user cap, AUTOPLAY_MAX_BYTES)`.
@@ -4724,6 +4744,7 @@ impl TelegramSession {
             self.folder_editor_notice = None;
             self.folder_editor_open = false;
             self.folder_delete_confirm = None;
+            self.message_details = None;
             // Global search and shared-media browsing are account/session scoped: drop any
             // in-flight correlated request and the debounce/epoch so a stale reply (from the
             // previous account) can never apply, and close their open UI state.
@@ -6754,6 +6775,9 @@ impl TelegramSession {
         chat_id: i64,
         message_id: i64,
         reactions: Option<reactions::MessageReactions>,
+        views: Option<i32>,
+        forwards: Option<i32>,
+        reply_count: Option<i32>,
     ) {
         if let Some(row) = self
             .state
@@ -6762,6 +6786,9 @@ impl TelegramSession {
             .and_then(|bucket| bucket.get_mut(&message_id))
         {
             row.reactions = reactions;
+            row.views = views;
+            row.forwards = forwards;
+            row.reply_count = reply_count;
         }
     }
     /// Apply the lead's authoritative poll update to every loaded message with a matching poll id.
@@ -9109,6 +9136,7 @@ impl TelegramSession {
                     self.chat_flags.clear();
                     self.clear_participation();
                     self.close_scheduled_queue();
+                    self.message_details = None;
                     self.scheduled_queue.set_auth_not_ready();
                     self.current_list = ChatListId::Main;
                     // Folders and every per-list position are account/session scoped:
@@ -9537,7 +9565,19 @@ impl TelegramSession {
                 chat_id,
                 message_id,
                 reply_markup,
+                edit_date,
             } => {
+                // Record the edit time on the stored message when it is already loaded.
+                // `updateMessageEdited` carries the authoritative edit timestamp; the stored
+                // message is ignored when the id is not present (nothing to update).
+                if let Some(row) = self
+                    .state
+                    .messages
+                    .get_mut(&chat_id)
+                    .and_then(|bucket| bucket.get_mut(&message_id))
+                {
+                    row.edit_date = edit_date;
+                }
                 if self.selected_chat == Some(chat_id)
                     && self
                         .bot_keyboard
@@ -9569,7 +9609,17 @@ impl TelegramSession {
                 chat_id,
                 message_id,
                 reactions,
-            } => self.apply_reactions_updated(chat_id, message_id, reactions),
+                views,
+                forwards,
+                reply_count,
+            } => self.apply_reactions_updated(
+                chat_id,
+                message_id,
+                reactions,
+                views,
+                forwards,
+                reply_count,
+            ),
             TgEvent::PollUpdated(poll) => self.apply_poll_updated(poll),
             TgEvent::Transfer(raw) => self.apply_transfer(raw),
             TgEvent::NewMessage(message) => {
@@ -13312,6 +13362,13 @@ impl TelegramSession {
                         service_notice: None,
                         topic_id: None,
                         entities,
+                        edit_date: 0,
+                        forward_origin: None,
+                        views: None,
+                        forwards: None,
+                        reply_count: None,
+                        author_signature: String::new(),
+                        via_bot_user_id: 0,
                     },
                 );
             }
@@ -14255,6 +14312,7 @@ impl TelegramSession {
             self.chat_search_open = false;
             self.chat_settings = None;
             self.chat_filters_seeded = None;
+            self.message_details = None;
             // Remember the previous chat's scroll position before leaving it (a
             // run-scoped, non-persistent recall for reopening), and arm a one-time
             // restore for the chat we are about to open.
@@ -14622,6 +14680,7 @@ impl TelegramSession {
         self.chat_search_open = false;
         self.chat_settings = None;
         self.chat_filters_seeded = None;
+        self.message_details = None;
         if let Some(chat_id) = self.selected_chat.take() {
             // Remember the chat's scroll position before leaving it, and clear any
             // pending one-time restore so it never leaks into the next chat.
@@ -15552,6 +15611,57 @@ impl TelegramSession {
             }
         }
     }
+    /// The read-only "Message details" modal. Built from the pure
+    /// [`message_details_rows`] helper; shows metadata only (never the message text)
+    /// and closes on chat switch / auth reset (see `message_details`).
+    fn message_details_ui(&mut self, ctx: &egui::Context) {
+        let Some((chat_id, message_id)) = self.message_details else {
+            return;
+        };
+        let Some(m) = self
+            .state
+            .messages
+            .get(&chat_id)
+            .and_then(|bucket| bucket.get(&message_id))
+            .cloned()
+        else {
+            self.message_details = None;
+            return;
+        };
+        let utc_offset = self.utc_offset_secs.unwrap_or(0);
+        let fmt = self.message_prefs.time_format;
+        let rows =
+            crate::telegram::message_details::message_details_rows(&m, self, utc_offset, fmt);
+        let mut close = false;
+        let mut copy = false;
+        egui::Modal::new(egui::Id::new("message-details")).show(ctx, |ui| {
+            ui.set_min_width(260.0);
+            ui.heading("Message details");
+            for (label, value) in &rows {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(label).weak());
+                    ui.label(value);
+                });
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button("Copy ID").clicked() {
+                    copy = true;
+                }
+                if ui.button("Close").clicked() {
+                    close = true;
+                }
+            });
+        });
+        if copy {
+            ctx.copy_text(m.id.to_string());
+        }
+        if close {
+            self.message_details = None;
+        }
+    }
+
+    /// The scheduled-queue coordinator's per-session lane (see [`scheduled_queue_ui`]).
     fn scheduled_queue_ui(&mut self, ctx: &egui::Context) {
         use super::scheduled_queue::{ListStatus, RescheduleAction, SchedTime, format_utc};
         let Some(chat) = self.scheduled_chat else {
@@ -18952,6 +19062,7 @@ impl TelegramSession {
         }
         self.contact_profile_ui(ui.ctx(), chat_id, title);
         self.scheduled_queue_ui(ui.ctx());
+        self.message_details_ui(ui.ctx());
         // Auto-fetch this chat's small photo for the header (scoped to Ready/account).
         // SFW mode shows initials only, so skip the download.
         if !self.privacy().sfw_mode
@@ -21296,6 +21407,8 @@ impl TelegramSession {
         let is_out = m.is_outgoing;
         let max_w = self.appearance.bubble_max_width(ui.available_width());
         let shape = self.appearance.bubble_shape;
+        let utc_offset = self.utc_offset_secs.unwrap_or(0);
+        let fmt = self.message_prefs.time_format;
         // A tail is drawn only on the *last* bubble of a same-sender group (and only
         // when the user enabled tails); never on a bubble that continues a group.
         let tail = self.appearance.bubble_tail && !grouped_with_next;
@@ -21466,6 +21579,23 @@ impl TelegramSession {
                     self.render_poll_ui(ui, m, poll);
                 }
                 ui.add_space(2.0);
+                // The send-time label sits at the bottom-right of every bubble, in weak
+                // small text. It is not message content, so it renders even when the
+                // message is hidden by a privacy gate (the gate never hides the whole
+                // bubble). No time is shown for a pending local send (`date <= 0`).
+                let time_label = msg_time::bubble_time_label(m, utc_offset, fmt);
+                if !time_label.is_empty() {
+                    let tooltip = msg_time::time_tooltip(m, utc_offset, fmt);
+                    let resp = ui
+                        .with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(time_label).weak().size(10.0))
+                                    .sense(egui::Sense::hover()),
+                            )
+                        })
+                        .inner;
+                    resp.on_hover_text(tooltip);
+                }
             })
         });
         // Draw the speech tail on the bubble's tail-side corner. Painted after the
@@ -21629,6 +21759,12 @@ impl TelegramSession {
                     self.moderation.selection_mut().toggle(m.chat_id, m.id);
                     ui.close();
                 }
+            }
+            // Message details: a read-only panel for any real message. Placed after
+            // Forward/Select and before the admin actions.
+            if m.id > 0 && ui.button("Message details").clicked() {
+                self.message_details = Some((m.chat_id, m.id));
+                ui.close();
             }
             // Admin-only moderation actions. These are offered only when the parsed
             // membership status is known and the current user is an admin with the
@@ -24885,6 +25021,43 @@ fn evict_raster_capacity<K>(
         map.remove(&v);
     }
 }
+/// Name-resolution facade for the "Message details" modal. Aliases and privacy rules
+/// are applied exactly as the bubble does: `user_name` resolves the alias for a user,
+/// `sender_name` mirrors `TelegramSession::sender_name`. The builder is pure and the
+/// resolution is injected here so it never depends on message text.
+impl DetailsNames for TelegramSession {
+    fn user_name(&self, user_id: i64) -> String {
+        self.user_display_name(user_id)
+    }
+    fn chat_name(&self, chat_id: i64) -> String {
+        let Some(chat) = self.state.chats.get(&chat_id) else {
+            return "Unknown chat".to_string();
+        };
+        self.chat_header_title(chat_id, &chat.title)
+    }
+    fn user_username(&self, user_id: i64) -> Option<String> {
+        self.state
+            .users
+            .get(&user_id)
+            .and_then(|u| u.username.clone())
+            .filter(|u| !u.is_empty())
+    }
+    fn bot_display(&self, user_id: i64) -> Option<String> {
+        let name = self
+            .state
+            .users
+            .get(&user_id)
+            .map(|u| u.name.clone())
+            .filter(|n| !n.is_empty());
+        if let Some(name) = name {
+            return Some(name);
+        }
+        self.user_username(user_id).map(|u| format!("@{u}"))
+    }
+    fn sender_name(&self, m: &Message) -> Option<String> {
+        TelegramSession::sender_name(self, m)
+    }
+}
 /// Find the first map key matching `pred` that is not the entry being inserted and is
 /// not protected from eviction.
 fn find_raster_victim<K>(
@@ -24905,6 +25078,7 @@ mod tests {
     use super::*;
     use crate::telegram::account_catalog::catalog_path;
     use crate::telegram::client::TgClient;
+    use crate::telegram::message_prefs::TimeFormat;
     use crate::telegram::model::EmojiSpan;
     use crate::telegram::model::SearchPage;
     use std::cell::{Cell, RefCell};
@@ -25140,6 +25314,13 @@ mod tests {
             service_notice: None,
             topic_id: None,
             entities: Vec::new(),
+            edit_date: 0,
+            forward_origin: None,
+            views: None,
+            forwards: None,
+            reply_count: None,
+            author_signature: String::new(),
+            via_bot_user_id: 0,
         }
     }
     /// A minimal verified folder set for tests: one folder with id 5.
@@ -27502,6 +27683,13 @@ mod tests {
                 service_notice: None,
                 topic_id: None,
                 entities: Vec::new(),
+                edit_date: 0,
+                forward_origin: None,
+                views: None,
+                forwards: None,
+                reply_count: None,
+                author_signature: String::new(),
+                via_bot_user_id: 0,
             })
             .collect();
         SearchReply {
@@ -29642,6 +29830,7 @@ mod tests {
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |_ui| {
                     session.scheduled_queue_ui(ctx);
+                    session.message_details_ui(ctx);
                 });
             },
         );
@@ -35157,6 +35346,13 @@ mod tests {
             service_notice: None,
             topic_id: None,
             entities: Vec::new(),
+            edit_date: 0,
+            forward_origin: None,
+            views: None,
+            forwards: None,
+            reply_count: None,
+            author_signature: String::new(),
+            via_bot_user_id: 0,
         };
         handle.push(TgEvent::Reply {
             extra: extra.clone(),
@@ -41011,6 +41207,131 @@ mod tests {
             Some("Bobby"),
             "a known group sender must be shown by its local alias"
         );
+    }
+    #[test]
+    fn message_details_closes_on_chat_switch() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        // The context-menu entry sets exactly this pair; simulate the menu click.
+        session.message_details = Some((5, 11));
+        assert_eq!(session.message_details, Some((5, 11)));
+        session.open_chat(6);
+        assert_eq!(session.message_details, None);
+    }
+    #[test]
+    fn message_details_closes_on_auth_reset() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        session.message_details = Some((5, 11));
+        // A transition out of Ready invalidates the account identity and must drop the
+        // per-chat details modal.
+        session.apply(TgEvent::auth(AuthState::LoggingOut));
+        assert_eq!(session.message_details, None);
+    }
+    #[test]
+    fn message_details_from_row_uses_alias() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        let slot = "slot1";
+        session.set_appearance(
+            std::sync::Arc::new(crate::ui::appearance::AppearancePrefs::default()),
+            slot,
+        );
+        let mut prefs = crate::telegram::privacy_prefs::PrivacyPrefs::default();
+        prefs.set_alias(slot, 5, Some("Bobby"));
+        session.set_privacy(std::sync::Arc::new(prefs));
+        session.apply(TgEvent::Chat(ChatUpdate::Full(ChatInfo {
+            id: 30,
+            title: "Group".to_string(),
+            unread_count: 0,
+            last_message: None,
+            order: Some(200),
+            kind: ChatKind::BasicGroup,
+            user_id: None,
+            avatar: None,
+            permissions: ChatPermissions::default(),
+            message_auto_delete_time: None,
+            notification_settings: None,
+            positions: Vec::new(),
+        })));
+        session.apply(TgEvent::User {
+            user_id: 5,
+            info: UserInfo {
+                kind: UserKind::Regular,
+                name: "Alex".to_string(),
+                avatar: None,
+                username: None,
+                ..Default::default()
+            },
+        });
+        let mut m = text_message(40, 30, false, "hi");
+        m.sender = Some(5);
+        let rows = crate::telegram::message_details::message_details_rows(
+            &m,
+            &session,
+            0,
+            TimeFormat::H24,
+        );
+        let idx = rows
+            .iter()
+            .position(|(l, _)| l == "From")
+            .expect("a From row must be present");
+        assert_eq!(rows[idx].1, "Bobby");
+    }
+    #[test]
+    fn edited_update_updates_stored_message_and_ignores_unknown() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        session.apply(TgEvent::EditedMessageMarkup {
+            chat_id: 5,
+            message_id: 11,
+            reply_markup: None,
+            edit_date: 999,
+        });
+        assert_eq!(session.state.messages[&5][&11].edit_date, 999);
+        // An unknown message id is ignored (no insert, no panic).
+        session.apply(TgEvent::EditedMessageMarkup {
+            chat_id: 5,
+            message_id: 999,
+            reply_markup: None,
+            edit_date: 555,
+        });
+        assert!(!session.state.messages[&5].contains_key(&999));
+    }
+    #[test]
+    fn interaction_update_updates_stored_message_and_ignores_unknown() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        session.apply(TgEvent::ReactionsUpdated {
+            chat_id: 5,
+            message_id: 11,
+            reactions: None,
+            views: Some(4),
+            forwards: Some(1),
+            reply_count: Some(2),
+        });
+        assert_eq!(session.state.messages[&5][&11].views, Some(4));
+        assert_eq!(session.state.messages[&5][&11].forwards, Some(1));
+        assert_eq!(session.state.messages[&5][&11].reply_count, Some(2));
+        // An unknown message id is ignored.
+        session.apply(TgEvent::ReactionsUpdated {
+            chat_id: 5,
+            message_id: 999,
+            reactions: None,
+            views: Some(9),
+            forwards: Some(3),
+            reply_count: Some(8),
+        });
+        assert!(!session.state.messages[&5].contains_key(&999));
     }
     /// In streamer mode, enabling it closes an open Hidden surface, locally hidden chats
     /// disappear from the rendered chat list, and a phone number in a message renders

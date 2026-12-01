@@ -445,6 +445,23 @@ pub struct Message {
     /// text and non-text content. The renderer uses these for bold/italic/links/spoilers;
     /// when it is empty the plain wrapped-label path is used unchanged.
     pub entities: Vec<TextEntity>,
+    /// Unix time (seconds) the message was last edited; `0` means never edited.
+    pub edit_date: i64,
+    /// The origin of a forwarded message (`forward_info.origin` + `forward_info.date`),
+    /// if the message was forwarded. `None` for a non-forwarded message. The origin's
+    /// `date` is the original send time of the forwarded message.
+    pub forward_origin: Option<ForwardOrigin>,
+    /// Server-reported view count (`interaction_info.view_count`), if present.
+    pub views: Option<i32>,
+    /// Server-reported forward count (`interaction_info.forward_count`), if present.
+    pub forwards: Option<i32>,
+    /// Server-reported reply count (`interaction_info.reply_info.reply_count`), if present.
+    pub reply_count: Option<i32>,
+    /// The optional channel/anonymous author signature (`author_signature`); empty when
+    /// none or unknown.
+    pub author_signature: String,
+    /// The inline-bot user id that sent this message (`via_bot_user_id`); `0` when none.
+    pub via_bot_user_id: i64,
 }
 /// Fail-closed media playback/export gates, parsed from the raw message. An absent or
 /// unreadable field counts against us, so an unknown message is never treated as
@@ -466,6 +483,35 @@ impl MediaGate {
     pub fn plain_playable(&self) -> bool {
         self.can_be_saved && !self.protected_content && !self.expiring && !self.ephemeral
     }
+}
+/// The origin of a forwarded message, as reported by TDLib `forward_info`. The
+/// `date` is the point in time (Unix ts) when the originally sent message was
+/// sent. Unknown origin types (never `None`) are simply not parsed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardOrigin {
+    /// The kind of forward origin.
+    pub kind: ForwardOriginKind,
+    /// The point in time (Unix ts) the originally sent message was sent.
+    pub date: i64,
+}
+/// The specific kind of a forward origin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForwardOriginKind {
+    /// The message was originally sent by a known user.
+    User { user_id: i64 },
+    /// The message was originally sent by a user hidden by privacy settings.
+    HiddenUser { name: String },
+    /// The message was originally sent on behalf of a chat.
+    Chat {
+        chat_id: i64,
+        author_signature: String,
+    },
+    /// The message was originally a post in a channel.
+    Channel {
+        chat_id: i64,
+        message_id: i64,
+        author_signature: String,
+    },
 }
 impl Message {
     /// Whether the message is eligible to be rendered. We model every content kind
@@ -871,11 +917,16 @@ pub enum TgEvent {
     /// the [`crate::telegram::invite_link_admin`] coordinator can exact-correlate and
     /// revalidate it.
     InviteLinkAdmin(String),
-    /// Authoritative reaction counts and chosen state for a user client.
+    /// Authoritative reaction counts and chosen state for a user client, plus the
+    /// server-reported interaction counts for the same message. All counts are
+    /// `None` when the source `interaction_info` omitted them.
     ReactionsUpdated {
         chat_id: i64,
         message_id: i64,
         reactions: Option<reactions::MessageReactions>,
+        views: Option<i32>,
+        forwards: Option<i32>,
+        reply_count: Option<i32>,
     },
     PollUpdated(polls::Poll),
     /// The chat's default reply markup changed (`updateChatReplyMarkup`). This is
@@ -893,10 +944,14 @@ pub enum TgEvent {
         message: Box<Message>,
         reply_markup: Box<Value>,
     },
+    /// A message that was edited. Carries the raw inline `reply_markup` object (so the
+    /// keyboard lane can record the exact per-message buttons) plus the `edit_date`
+    /// (Unix ts) of the edit, `0` when the source omitted it.
     EditedMessageMarkup {
         chat_id: i64,
         message_id: i64,
         reply_markup: Option<Box<Value>>,
+        edit_date: i64,
     },
     /// A `callbackQueryAnswer`/`error` reply correlated to a bot-keyboard request
     /// (a `fzkb`-prefixed `@extra`). Raw JSON is retained so the keyboard lane can
@@ -1186,11 +1241,17 @@ impl fmt::Debug for TgEvent {
                 chat_id,
                 message_id,
                 reactions,
+                views,
+                forwards,
+                reply_count,
             } => f
                 .debug_struct("ReactionsUpdated")
                 .field("chat_id", chat_id)
                 .field("message_id", message_id)
                 .field("reactions", reactions)
+                .field("views", views)
+                .field("forwards", forwards)
+                .field("reply_count", reply_count)
                 .finish(),
             TgEvent::PollUpdated(p) => f.debug_tuple("PollUpdated").field(p).finish(),
             TgEvent::ChatReplyMarkup {
@@ -1213,11 +1274,13 @@ impl fmt::Debug for TgEvent {
                 chat_id,
                 message_id,
                 reply_markup,
+                edit_date,
             } => f
                 .debug_struct("EditedMessageMarkup")
                 .field("chat_id", chat_id)
                 .field("message_id", message_id)
                 .field("reply_markup", reply_markup)
+                .field("edit_date", edit_date)
                 .finish(),
             TgEvent::BotKeyboardReply(s) => f.debug_tuple("BotKeyboardReply").field(s).finish(),
             TgEvent::Members(s) => f.debug_tuple("Members").field(s).finish(),

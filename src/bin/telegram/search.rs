@@ -147,6 +147,13 @@ fn search_message(v: &Value) -> Option<Message> {
         service_notice: None,
         topic_id: None,
         entities: Vec::new(),
+        edit_date: 0,
+        forward_origin: None,
+        views: None,
+        forwards: None,
+        reply_count: None,
+        author_signature: String::new(),
+        via_bot_user_id: 0,
     })
 }
 
@@ -767,6 +774,13 @@ mod tests {
                 service_notice: None,
                 topic_id: None,
                 entities: Vec::new(),
+                edit_date: 0,
+                forward_origin: None,
+                views: None,
+                forwards: None,
+                reply_count: None,
+                author_signature: String::new(),
+                via_bot_user_id: 0,
             })
             .collect();
         SearchReply {
@@ -913,6 +927,13 @@ mod tests {
                     service_notice: None,
                     topic_id: None,
                     entities: Vec::new(),
+                    edit_date: 0,
+                    forward_origin: None,
+                    views: None,
+                    forwards: None,
+                    reply_count: None,
+                    author_signature: String::new(),
+                    via_bot_user_id: 0,
                 }],
                 next_from: 0,
                 total: Some(1),
@@ -952,6 +973,13 @@ mod tests {
             service_notice: None,
             topic_id: None,
             entities: Vec::new(),
+            edit_date: 0,
+            forward_origin: None,
+            views: None,
+            forwards: None,
+            reply_count: None,
+            author_signature: String::new(),
+            via_bot_user_id: 0,
         };
         let page = SearchReply {
             extra,

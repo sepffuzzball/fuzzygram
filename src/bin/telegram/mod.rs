@@ -52,6 +52,9 @@ pub mod chat_members_ui;
 /// Bounded, correlated per-chat mute coordinator + egui controls (read/snapshot ->
 /// setChatNotificationSettings, preserving unrelated notification settings).
 pub mod chat_mute;
+/// Shared, pure proleptic-Gregorian calendar arithmetic reused by the scheduled-queue
+/// and message-time formatting helpers.
+pub mod civil_date;
 pub mod client;
 /// Composer media draft: drag-and-drop, clipboard image paste, albums (up to 10 items).
 pub mod compose_media;
@@ -132,6 +135,10 @@ pub mod media_export;
 /// Persisted user-controlled media preferences (per-format autoplay switches,
 /// autoplay size cap, media/sticker size) and the pure autoplay gate.
 pub mod media_prefs;
+/// Pure builder for the "Message details" modal rows (name resolution injected).
+pub mod message_details;
+/// Persisted user-controlled message display preferences (12/24-hour clock).
+pub mod message_prefs;
 /// Two-way Telegram Mini App bridge: a pure state machine that validates every
 /// page->native event (payload types, lengths, `#RRGGBB` colors, popup button caps,
 /// https-only open_link / t.me-only open_tg_link), keeps main/back/settings button and
@@ -149,6 +156,8 @@ pub mod mini_apps;
 pub mod model;
 /// Moderation: multi-select bulk actions, sender cleanup, restrict presets, slow mode.
 pub mod moderation;
+/// Pure formatting of message send/edit times (UTC offset injected).
+pub mod msg_time;
 /// Network statistics (getNetworkStatistics / resetNetworkStatistics).
 pub mod network_stats;
 /// Per-account desktop notifications: mute and sound.
