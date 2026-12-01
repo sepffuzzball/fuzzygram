@@ -139,17 +139,22 @@ pub fn ffprobe_path() -> Option<PathBuf> {
 
 // ---------------------------------------------------------------- temp dir
 
-/// An RAII guard over a private temp directory holding one voice recording.
+/// The temp-directory name prefix used by voice-note recordings (the directory is
+/// `<prefix>-<hex>`). Distinct from the video-note prefix so the two never collide.
+pub const VOICE_PREFIX: &str = "fuzzygram-voice";
+
+/// An RAII guard over a private temp directory holding one recording.
 ///
 /// The directory is created mode `0700` (on Unix) under `temp_dir()` with the name
-/// `fuzzygram-voice-<hex>`, and is removed on drop when not disarmed. Cloning shares the
-/// same path; removal is idempotent, so any clone (including a second drop) is safe.
+/// `<prefix>-<hex>`, and is removed on drop when not disarmed. Cloning shares the same
+/// path; removal is idempotent, so any clone (including a second drop) is safe.
 #[derive(Clone)]
-pub struct TempVoiceDir(Option<PathBuf>);
+pub struct TempDir(Option<PathBuf>);
 
-impl TempVoiceDir {
-    /// Create a fresh, private temp directory for one voice recording.
-    pub fn create() -> std::io::Result<TempVoiceDir> {
+impl TempDir {
+    /// Create a fresh, private temp directory for one recording, named with `prefix`
+    /// (e.g. [`VOICE_PREFIX`] or a video-note prefix).
+    pub fn create(prefix: &str) -> std::io::Result<TempDir> {
         let base = std::env::temp_dir();
         let hex = {
             use std::time::{SystemTime, UNIX_EPOCH};
@@ -158,17 +163,17 @@ impl TempVoiceDir {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
             let pid = std::process::id() as u128;
-            let counter = NEXT_VOICE_DIR.fetch_add(1, Ordering::Relaxed) as u128;
+            let counter = NEXT_TEMP_DIR.fetch_add(1, Ordering::Relaxed) as u128;
             format!("{nanos:x}{pid:x}{counter:x}")
         };
-        let dir = base.join(format!("fuzzygram-voice-{hex}"));
+        let dir = base.join(format!("{prefix}-{hex}"));
         create_dir_private(&dir)?;
-        Ok(TempVoiceDir(Some(dir)))
+        Ok(TempDir(Some(dir)))
     }
 
     /// The directory path. Panics only if the guard has been disarmed.
     pub fn path(&self) -> &Path {
-        self.0.as_deref().expect("voice temp dir disarmed")
+        self.0.as_deref().expect("temp dir disarmed")
     }
 
     /// Stop deleting the directory on drop (ownership moved elsewhere).
@@ -177,8 +182,8 @@ impl TempVoiceDir {
     }
 
     /// A disarmed guard that deletes nothing on drop (ownership has moved elsewhere).
-    pub fn disarmed() -> TempVoiceDir {
-        TempVoiceDir(None)
+    pub fn disarmed() -> TempDir {
+        TempDir(None)
     }
 
     /// Delete the directory now (idempotent; a later drop is a no-op).
@@ -190,18 +195,18 @@ impl TempVoiceDir {
 
     /// Restore a disarmed directory from a raw path (used to hand ownership to an outbox
     /// entry, then reclaim it more than once).
-    pub fn from_path(path: PathBuf) -> TempVoiceDir {
-        TempVoiceDir(Some(path))
+    pub fn from_path(path: PathBuf) -> TempDir {
+        TempDir(Some(path))
     }
 }
 
-impl fmt::Debug for TempVoiceDir {
+impl fmt::Debug for TempDir {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "TempVoiceDir({:?})", self.0)
+        write!(f, "TempDir({:?})", self.0)
     }
 }
 
-impl Drop for TempVoiceDir {
+impl Drop for TempDir {
     fn drop(&mut self) {
         if let Some(p) = &self.0 {
             let _ = std::fs::remove_dir_all(p);
@@ -209,7 +214,7 @@ impl Drop for TempVoiceDir {
     }
 }
 
-static NEXT_VOICE_DIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static NEXT_TEMP_DIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Create `dir` with mode `0700` (Unix) or the default (Windows).
 fn create_dir_private(dir: &Path) -> std::io::Result<()> {
@@ -517,7 +522,7 @@ pub struct VoiceRecorder {
     writer: Option<JoinHandle<()>>,
     child: Option<Child>,
     shared: Arc<RecorderShared>,
-    tmp: TempVoiceDir,
+    tmp: TempDir,
     rate: u32,
 }
 
@@ -528,7 +533,7 @@ impl VoiceRecorder {
     pub fn start(
         source: Box<dyn PcmSource>,
         ffmpeg: &Path,
-        tmp: TempVoiceDir,
+        tmp: TempDir,
     ) -> Result<VoiceRecorder, RecordError> {
         if !ffmpeg.is_file() {
             return Err(RecordError::Ffmpeg);
@@ -575,6 +580,12 @@ impl VoiceRecorder {
         self.shared.auto_stopped()
     }
 
+    /// The private temp directory this recorder is writing into (owning the Ogg file).
+    /// Used by tests to assert a too-short recording's directory is removed on stop.
+    pub fn temp_path(&self) -> &Path {
+        self.tmp.path()
+    }
+
     /// Stop capturing and finalize the clip. Consumes the recorder: on success the caller
     /// owns the produced [`VoiceClip`] (whose temp dir persists until dropped); on any
     /// error the temp dir is removed. A recording under one second is discarded.
@@ -601,7 +612,7 @@ impl VoiceRecorder {
         }
         let peaks = self.shared.peaks.lock().unwrap().clone();
         let duration = duration_secs(total, rate).max(1);
-        let tmp = std::mem::replace(&mut self.tmp, TempVoiceDir::disarmed());
+        let tmp = std::mem::replace(&mut self.tmp, TempDir::disarmed());
         Ok(VoiceClip {
             duration_secs: duration,
             peaks,
@@ -644,7 +655,7 @@ impl Drop for VoiceRecorder {
 pub struct VoiceClip {
     pub duration_secs: u64,
     pub peaks: Vec<f32>,
-    pub ogg: TempVoiceDir,
+    pub ogg: TempDir,
 }
 
 impl VoiceClip {
@@ -890,7 +901,7 @@ mod tests {
 
     #[test]
     fn temp_dir_is_private_and_purgeable() {
-        let mut tmp = TempVoiceDir::create().expect("create");
+        let mut tmp = TempDir::create(VOICE_PREFIX).expect("create");
         let p = tmp.path().to_path_buf();
         assert!(p.is_dir());
         std::fs::write(p.join("voice.ogg"), b"x").unwrap();
@@ -900,7 +911,7 @@ mod tests {
 
     #[test]
     fn build_send_message_is_pinned_shape() {
-        let tmp = TempVoiceDir::create().unwrap();
+        let tmp = TempDir::create(VOICE_PREFIX).unwrap();
         std::fs::write(tmp.path().join("voice.ogg"), b"oggdata").unwrap();
         let clip = VoiceClip {
             duration_secs: 3,
@@ -957,7 +968,7 @@ mod tests {
 
     #[test]
     fn build_send_message_none_when_clip_not_sendable() {
-        let tmp = TempVoiceDir::create().unwrap();
+        let tmp = TempDir::create(VOICE_PREFIX).unwrap();
         // No file written, so `sendable` is false -> builder returns None (fail closed).
         let clip = VoiceClip {
             duration_secs: 2,
@@ -982,8 +993,8 @@ mod tests {
             rate,
             samples: sine_440(rate, 2.0),
         });
-        let rec =
-            VoiceRecorder::start(source, &ffmpeg, TempVoiceDir::create().unwrap()).expect("start");
+        let rec = VoiceRecorder::start(source, &ffmpeg, TempDir::create(VOICE_PREFIX).unwrap())
+            .expect("start");
         let clip = rec.stop().expect("encode should succeed");
         assert!(clip.duration_secs >= 2);
         let ogg_path = clip.ogg_path();
@@ -1019,7 +1030,7 @@ mod tests {
         }
 
         // Under one second is discarded as TooShort, and the recorder's temp dir is removed.
-        let short_tmp = TempVoiceDir::create().unwrap();
+        let short_tmp = TempDir::create(VOICE_PREFIX).unwrap();
         let short_path = short_tmp.path().to_path_buf();
         let short: Box<dyn PcmSource> = Box::new(FakeSource {
             rate,

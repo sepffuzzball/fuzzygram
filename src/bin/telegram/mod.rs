@@ -290,6 +290,9 @@ pub mod tgs_stickers;
 pub mod transfers;
 /// XDG Downloads directory resolver (no shell evaluation) and its pure parser.
 mod user_dirs;
+/// Round video-note recording, encoding and send dispatch (square H.264/AAC MP4 via an
+/// ffmpeg child, with a live round preview).
+pub mod video_note_record;
 /// Voice-note recording, encoding and send dispatch (mono Ogg/Opus via an ffmpeg child).
 pub mod voice_record;
 pub mod webp;

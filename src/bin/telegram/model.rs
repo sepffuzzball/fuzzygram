@@ -96,6 +96,9 @@ pub struct ChatPermissions {
     /// Whether the user can send voice notes (from `chatPermissions.can_send_voice_notes`).
     /// Parsed fail-closed: absent or false means voice notes are not offered.
     pub can_send_voice_notes: bool,
+    /// Whether the user can send round video notes (from `chatPermissions.can_send_video_notes`).
+    /// Parsed fail-closed: absent or false means video notes are not offered.
+    pub can_send_video_notes: bool,
     /// Whether the user can send any message to the chat, derived from the union of every
     /// `can_send_*` switch. `false` unless at least one send switch is positively true, so a
     /// chat never accidentally looks writable without evidence (fail closed).
