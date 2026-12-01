@@ -58,6 +58,9 @@ pub mod civil_date;
 pub mod client;
 /// Composer media draft: drag-and-drop, clipboard image paste, albums (up to 10 items).
 pub mod compose_media;
+/// Pure composer helpers: text replacement on space and template filtering.
+/// Side-effect free; the session wires them into the composer.
+pub mod composer_tools;
 mod contact_profile;
 /// Bounded resolution of Telegram custom emoji (custom-emoji sticker metadata).
 /// Self-contained coordinator + request/reply parsers + span extraction; not yet

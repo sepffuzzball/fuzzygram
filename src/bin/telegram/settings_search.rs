@@ -193,12 +193,32 @@ const KW_MESSAGE_TIME_FORMAT: &[&str] = &[
     "send time",
     "edit time",
 ];
+const KW_COMPOSER_FORMAT_TOOLBAR: &[&str] = &[
+    "format",
+    "toolbar",
+    "bold",
+    "italic",
+    "quote",
+    "code block",
+    "clear formatting",
+    "composer",
+];
+const KW_COMPOSER_TEMPLATES: &[&str] = &["template", "snippet", "save", "insert", "composer"];
+const KW_COMPOSER_REPLACEMENTS: &[&str] = &[
+    "replacement",
+    "autocorrect",
+    "expand",
+    "shortcut",
+    "text",
+    "composer",
+    "space",
+];
 
 /// The static catalog of every known setting, in canonical section order.
 ///
 /// The host renders each row by `id`; nothing here depends on how the row is
 /// actually implemented.
-pub static ENTRIES: [SettingEntry; 47] = [
+pub static ENTRIES: [SettingEntry; 50] = [
     // ------------------------------------------------------------- Appearance
     SettingEntry {
         id: "theme",
@@ -290,6 +310,24 @@ pub static ENTRIES: [SettingEntry; 47] = [
         section: SettingsSection::Media,
         title: "Time format",
         keywords: KW_MESSAGE_TIME_FORMAT,
+    },
+    SettingEntry {
+        id: "composer_format_toolbar",
+        section: SettingsSection::Media,
+        title: "Formatting toolbar",
+        keywords: KW_COMPOSER_FORMAT_TOOLBAR,
+    },
+    SettingEntry {
+        id: "composer_templates",
+        section: SettingsSection::Media,
+        title: "Message templates",
+        keywords: KW_COMPOSER_TEMPLATES,
+    },
+    SettingEntry {
+        id: "composer_replacements",
+        section: SettingsSection::Media,
+        title: "Text replacements",
+        keywords: KW_COMPOSER_REPLACEMENTS,
     },
     // --------------------------------------------------------------- Accounts
     SettingEntry {
@@ -831,7 +869,7 @@ mod tests {
         // The Media section is part of the canonical set and the catalog grew by 5.
         assert!(SettingsSection::ALL.contains(&SettingsSection::Media));
         assert_eq!(SettingsSection::ALL.len(), 9);
-        assert_eq!(ENTRIES.len(), 47);
+        assert_eq!(ENTRIES.len(), 50);
     }
 
     #[test]

@@ -29,7 +29,9 @@ use telegram::desktop_notify::{DbusToasts, ToastInput, ToastSink, compose_toast}
 use telegram::filters::{FilterVerdict, Matcher};
 use telegram::local_chats::{LocalChats, LocalChatsStore};
 use telegram::media_prefs::MediaPrefs;
-use telegram::message_prefs::{MessagePrefs, TimeFormat};
+use telegram::message_prefs::{
+    MAX_REPLACEMENTS, MAX_TEMPLATES, MessagePrefs, Replacement, Template, TimeFormat,
+};
 use telegram::model::AuthState;
 use telegram::notifications::{AudioSoundPlayer, NotificationPolicy, Notifier, SoundPlayer};
 use telegram::privacy_prefs::{
@@ -1477,6 +1479,22 @@ struct AppearanceUiState {
     reset_arm: bool,
 }
 
+/// Transient UI state for the Settings > Media "Composer" editor: the draft name
+/// and text for a new template, and the draft `from`/`to` pair for a new text
+/// replacement. These buffers are purely local; the persisted lists live on the
+/// shared `Arc<MessagePrefs>`.
+#[derive(Default)]
+struct ComposerUiState {
+    /// The name field for "Add template".
+    template_name: String,
+    /// The text field for "Add template".
+    template_text: String,
+    /// The `from` field for "Add replacement".
+    replacement_from: String,
+    /// The `to` field for "Add replacement".
+    replacement_to: String,
+}
+
 /// A connected multi-account Telegram desktop client.
 ///
 /// The app owns a single shared [`TdHub`] transport (one process-wide receive
@@ -1631,6 +1649,9 @@ struct TelegramApp {
     /// Message display preferences (12/24-hour clock for bubble send/edit times).
     /// Kept in an `Arc` so the active session can be handed a cheap clone every frame.
     message_prefs: Arc<MessagePrefs>,
+    /// Transient UI state for the Settings > Media "Composer" editor (template and
+    /// replacement draft buffers).
+    composer_ui: ComposerUiState,
     /// Transient UI state for the Settings > Privacy "Message filters" editor: per-rule
     /// pattern buffers, live compile errors, and the "Add filter for all chats" draft.
     filter_editor: FilterEditorUi,
@@ -1791,6 +1812,7 @@ impl TelegramApp {
                 privacy: Arc::new(PrivacyPrefs::default()),
                 media: Arc::new(MediaPrefs::default()),
                 message_prefs: Arc::new(MessagePrefs::default()),
+                composer_ui: ComposerUiState::default(),
                 filter_editor: FilterEditorUi::default(),
                 alert_editor: AlertEditorUi::default(),
                 tray_prefs: TrayPrefs::default(),
@@ -1889,6 +1911,7 @@ impl TelegramApp {
             privacy: Arc::new(PrivacyPrefs::default()),
             media: Arc::new(MediaPrefs::default()),
             message_prefs: Arc::new(MessagePrefs::default()),
+            composer_ui: ComposerUiState::default(),
             filter_editor: FilterEditorUi::default(),
             alert_editor: AlertEditorUi::default(),
             tray_prefs: TrayPrefs::default(),
@@ -2647,6 +2670,7 @@ impl TelegramApp {
             privacy: Arc::new(PrivacyPrefs::default()),
             media: Arc::new(MediaPrefs::default()),
             message_prefs: Arc::new(MessagePrefs::default()),
+            composer_ui: ComposerUiState::default(),
             filter_editor: FilterEditorUi::default(),
             alert_editor: AlertEditorUi::default(),
             tray_prefs: TrayPrefs::default(),
@@ -3796,6 +3820,195 @@ impl TelegramApp {
             }
             ui.add_space(6.0);
         }
+        self.composer_rows_ui(ui);
+    }
+
+    /// Media > Composer: the optional formatting toolbar toggle, saved message
+    /// templates and text-replacement rules. Every row is gated independently by
+    /// [`SettingsNav::entry_visible`] so search never shows a filtered-out row.
+    fn composer_rows_ui(&mut self, ui: &mut egui::Ui) {
+        if self.settings_nav.entry_visible("composer_format_toolbar") {
+            ui.label(egui::RichText::new("Formatting toolbar").strong());
+            ui.weak("Shows a formatting toolbar (bold, italic, quote, code block, clear) above the composer input.");
+            let mut show = self.message_prefs.show_format_toolbar;
+            if ui
+                .checkbox(&mut show, "Show the formatting toolbar")
+                .changed()
+            {
+                Arc::make_mut(&mut self.message_prefs).show_format_toolbar = show;
+            }
+            ui.add_space(6.0);
+        }
+        if self.settings_nav.entry_visible("composer_templates") {
+            ui.label(egui::RichText::new("Message templates").strong());
+            ui.weak(
+                "Saved blocks of text inserted from the composer's Templates menu. A name must be 1-64 characters; the text 1-4096 characters.",
+            );
+            let prefs = &mut *Arc::make_mut(&mut self.message_prefs);
+            let mut delete: Option<usize> = None;
+            for i in 0..prefs.templates.len() {
+                let template = prefs.templates[i].clone();
+                ui.horizontal(|ui| {
+                    let mut name = template.name.clone();
+                    let mut text = template.text.clone();
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut name)
+                                .desired_width(180.0)
+                                .hint_text("Name"),
+                        )
+                        .changed()
+                    {
+                        let name = name.trim().to_string();
+                        if (1..=64).contains(&name.chars().count()) {
+                            prefs.templates[i].name = name;
+                        }
+                    }
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut text)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Text"),
+                        )
+                        .changed()
+                        && (1..=4096).contains(&text.chars().count())
+                    {
+                        prefs.templates[i].text = text;
+                    }
+                    if ui.button("Delete").clicked() {
+                        delete = Some(i);
+                    }
+                });
+            }
+            if let Some(i) = delete {
+                prefs.templates.remove(i);
+            }
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.composer_ui.template_name)
+                        .desired_width(180.0)
+                        .hint_text("New template name"),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.composer_ui.template_text)
+                        .desired_width(240.0)
+                        .hint_text("Text"),
+                );
+                let name = self.composer_ui.template_name.trim();
+                let text = self.composer_ui.template_text.trim();
+                let name_ok = !name.is_empty()
+                    && (1..=64).contains(&name.chars().count())
+                    && !text.is_empty()
+                    && (1..=4096).contains(&text.chars().count());
+                if ui.add_enabled(name_ok, egui::Button::new("Add")).clicked() {
+                    prefs.templates.push(Template {
+                        name: name.to_string(),
+                        text: text.to_string(),
+                    });
+                    self.composer_ui.template_name.clear();
+                    self.composer_ui.template_text.clear();
+                }
+            });
+            ui.weak(format!(
+                "{} of {} template slots used.",
+                prefs.templates.len(),
+                MAX_TEMPLATES
+            ));
+            ui.add_space(6.0);
+        }
+        if self.settings_nav.entry_visible("composer_replacements") {
+            ui.label(egui::RichText::new("Text replacements").strong());
+            ui.weak(
+                "When you type a matching word and then a space, it is replaced. Ctrl+Z right after undoes it.",
+            );
+            let prefs = &mut *Arc::make_mut(&mut self.message_prefs);
+            let mut enabled = prefs.replacements_enabled;
+            if ui
+                .checkbox(&mut enabled, "Enable text replacements")
+                .changed()
+            {
+                prefs.replacements_enabled = enabled;
+            }
+            let mut delete: Option<usize> = None;
+            for i in 0..prefs.replacements.len() {
+                let replacement = prefs.replacements[i].clone();
+                ui.horizontal(|ui| {
+                    let mut from = replacement.from.clone();
+                    let mut to = replacement.to.clone();
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut from)
+                                .desired_width(120.0)
+                                .hint_text("From"),
+                        )
+                        .changed()
+                    {
+                        let from = from.trim().to_string();
+                        if (1..=32).contains(&from.chars().count())
+                            && !from.chars().any(|c| c.is_whitespace())
+                            && !prefs
+                                .replacements
+                                .iter()
+                                .enumerate()
+                                .any(|(j, r2)| j != i && r2.from == from)
+                        {
+                            prefs.replacements[i].from = from;
+                        }
+                    }
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut to)
+                                .desired_width(320.0)
+                                .hint_text("To"),
+                        )
+                        .changed()
+                        && (1..=1024).contains(&to.chars().count())
+                    {
+                        prefs.replacements[i].to = to;
+                    }
+                    if ui.button("Delete").clicked() {
+                        delete = Some(i);
+                    }
+                });
+            }
+            if let Some(i) = delete {
+                prefs.replacements.remove(i);
+            }
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.composer_ui.replacement_from)
+                        .desired_width(120.0)
+                        .hint_text("From"),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.composer_ui.replacement_to)
+                        .desired_width(240.0)
+                        .hint_text("To"),
+                );
+                let from = self.composer_ui.replacement_from.trim();
+                let to = self.composer_ui.replacement_to.trim();
+                let to_ok = !to.is_empty() && (1..=1024).contains(&to.chars().count());
+                let from_ok = !from.is_empty()
+                    && (1..=32).contains(&from.chars().count())
+                    && !from.chars().any(|c| c.is_whitespace())
+                    && to_ok
+                    && !prefs.replacements.iter().any(|r| r.from == from);
+                if ui.add_enabled(from_ok, egui::Button::new("Add")).clicked() {
+                    prefs.replacements.push(Replacement {
+                        from: from.to_string(),
+                        to: to.to_string(),
+                    });
+                    self.composer_ui.replacement_from.clear();
+                    self.composer_ui.replacement_to.clear();
+                }
+            });
+            ui.weak(format!(
+                "{} of {} replacement slots used.",
+                prefs.replacements.len(),
+                MAX_REPLACEMENTS
+            ));
+            ui.add_space(6.0);
+        }
     }
 
     /// Privacy & security: privacy toggles, sign-out (armed confirm) and active
@@ -4765,6 +4978,23 @@ impl TelegramApp {
         }
     }
 
+    /// Apply any composer-settings edit staged by a session this frame (formatting-toolbar
+    /// toggle, template add/delete) to the shared message prefs. Called after render, per the
+    /// host/outbox pattern: the session renders against a read-only clone of the `Arc` and only
+    /// stages a full prefs snapshot when the user actually edits something, so the host's
+    /// per-frame `set_message_prefs` never overwrites an unsaved edit. The result is sanitized
+    /// and adopted through the same `Arc::make_mut` path the settings UI uses, so the normal
+    /// persistence flow saves it.
+    fn sync_message_prefs_edits(&mut self) {
+        for session in self.sessions.values_mut() {
+            let Some(mut edit) = session.take_message_prefs_edit() else {
+                continue;
+            };
+            edit.sanitize();
+            *Arc::make_mut(&mut self.message_prefs) = edit;
+        }
+    }
+
     /// Start (once) and drive the system tray: attempt to start it when enabled,
     /// update the unread badge, and dispatch any user events (show/hide/toggle/quit).
     /// Fail closed — if the tray cannot start, `self.tray` stays `None` and the host
@@ -5189,6 +5419,9 @@ impl eframe::App for TelegramApp {
         self.sync_filter_edits();
         // And any keyword-alert edits staged by the same window.
         self.sync_alert_edits();
+        // And any composer-settings edits staged by a session this frame (toolbar toggle or
+        // template add/delete), adopting them into the shared prefs so they persist.
+        self.sync_message_prefs_edits();
     }
 }
 
@@ -5609,6 +5842,30 @@ mod tests {
         assert_eq!(app.sessions.get(&1).unwrap().selected_chat, Some(9));
         assert_eq!(app.sessions.get(&2).unwrap().selected_chat, None);
         assert_eq!(app.account_label(1), "Account 1");
+    }
+
+    /// A composer-settings edit staged by a session (toolbar toggle, template
+    /// add/delete) is sanitized and adopted into the shared message prefs by the
+    /// host's post-render handoff, so it is never lost to the per-frame clone and
+    /// reaches the normal persistence path. A frame with no interaction stages no
+    /// edit.
+    #[test]
+    fn host_adopts_session_message_prefs_edit_only_when_staged() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 0);
+        // An idle session stages nothing.
+        app.sync_message_prefs_edits();
+        assert!(!app.message_prefs.show_format_toolbar);
+        // A session staging a toolbar toggle yields an edit the host adopts.
+        app.sessions
+            .get_mut(&0)
+            .unwrap()
+            .with_message_prefs_edit(|p| p.show_format_toolbar = true);
+        app.sync_message_prefs_edits();
+        assert!(app.message_prefs.show_format_toolbar);
+        // The edit was taken, so it is not re-applied (no double count).
+        app.sync_message_prefs_edits();
+        assert!(app.message_prefs.show_format_toolbar);
     }
 
     #[test]

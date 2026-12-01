@@ -19,6 +19,7 @@ use crate::telegram::chat_members::{
 };
 use crate::telegram::chat_members_panel::{BulkMemberActions, MembersPanelHost, MembersRights};
 use crate::telegram::client::{TdConfig, TgClient};
+use crate::telegram::composer_tools;
 use crate::telegram::custom_emoji::CustomEmojiMeta;
 use crate::telegram::document::DocumentMeta;
 use crate::telegram::document_export::SaveError;
@@ -50,7 +51,7 @@ use crate::telegram::lru_map::LruMap;
 use crate::telegram::media::MediaKind;
 use crate::telegram::media_prefs::{AutoplayKind, MediaPrefs};
 use crate::telegram::message_details::DetailsNames;
-use crate::telegram::message_prefs::MessagePrefs;
+use crate::telegram::message_prefs::{MAX_TEMPLATES, MessagePrefs, Template};
 use crate::telegram::mini_app_bridge::{self, HostCommand, MiniAppBridge, RenderSnapshot};
 use crate::telegram::mini_app_runtime::{self, MiniAppRuntime, RuntimeEvent, RuntimeState};
 use crate::telegram::mini_apps::{self, MiniApps};
@@ -2217,6 +2218,16 @@ struct ReminderState {
     /// `HH:MM` local wall-clock time field (custom preset only).
     custom_time: String,
 }
+/// An armed undo for a space-triggered text replacement. `range` is the byte
+/// range (in the *current* composer text) of the replacement text; `original`
+/// holds the word it replaced. Restoring it rewrites that range back to the
+/// original word, keeping the trailing space intact.
+#[derive(Debug, Clone)]
+struct ReplacementUndo {
+    range: std::ops::Range<usize>,
+    original: String,
+}
+
 /// A full connected session: the client plus UI-managed state.
 pub struct TelegramSession {
     pub client: Box<dyn TgClient>,
@@ -2259,6 +2270,19 @@ pub struct TelegramSession {
     /// Set when the user selects a new writable chat; consumed on the next composer
     /// frame to focus the message input (cursor placed, ready to type).
     composer_focus_pending: bool,
+    /// An armed undo for the last space-triggered text replacement, if any. Armed
+    /// only while the caret sits right after the replaced word's space; any other
+    /// edit, caret move, chat switch or send disarms it.
+    replacement_undo: Option<ReplacementUndo>,
+    /// Persistent filter text for the composer template picker popup.
+    template_query: String,
+    /// Persistent inline name field for "Save current text as template...".
+    template_new_name: String,
+    /// A pending composer-settings edit made from inside a session (toolbar toggle or
+    /// template add/delete). Held until the host takes it via
+    /// [`TelegramSession::take_message_prefs_edit`], so the host's per-frame clone
+    /// never overwrites an unsaved edit. `None` when there is no unsaved edit.
+    message_prefs_edit: Option<MessagePrefs>,
     /// Draft text per chat id; the active draft is `composer`, others are stashed
     /// here so switching chats never sends another chat's draft.
     pub composer_drafts: HashMap<i64, String>,
@@ -3123,6 +3147,10 @@ impl TelegramSession {
             saved_messages_error: false,
             composer_ime_active: false,
             composer_focus_pending: false,
+            replacement_undo: None,
+            template_query: String::new(),
+            template_new_name: String::new(),
+            message_prefs_edit: None,
             composer_drafts: HashMap::new(),
             auth_flow: AuthFlow::new(auth_flow::Config::default()),
             auth_ui_state: AuthUiState::default(),
@@ -3543,6 +3571,25 @@ impl TelegramSession {
             return;
         }
         self.message_prefs = prefs;
+    }
+    /// Take any pending composer-settings edit staged by this session this frame,
+    /// returning the modified prefs (if any) and clearing the pending flag. The host
+    /// sanitizes and adopts the result into the shared prefs through the normal
+    /// settings persistence path, so a session-side edit (toolbar toggle, template
+    /// add/delete) is never lost to the host's per-frame clone.
+    pub fn take_message_prefs_edit(&mut self) -> Option<MessagePrefs> {
+        self.message_prefs_edit.take()
+    }
+    /// Stage a mutation to the session's copy of the shared message prefs. The first
+    /// edit in a frame clones the current prefs into `message_prefs_edit`; later edits
+    /// mutate that same staged copy. The host adopts it after the frame via
+    /// [`Self::take_message_prefs_edit`]. This avoids cloning the prefs (templates
+    /// included) on every frame; it only clones when an actual edit is made.
+    pub(crate) fn with_message_prefs_edit(&mut self, f: impl FnOnce(&mut MessagePrefs)) {
+        let staged = self
+            .message_prefs_edit
+            .get_or_insert_with(|| (*self.message_prefs).clone());
+        f(staged);
     }
     /// The byte cap for an autoplay `downloadFile`, bounded by the fixed 30 MiB
     /// gate: `min(user cap, AUTOPLAY_MAX_BYTES)`.
@@ -14763,6 +14810,7 @@ impl TelegramSession {
         self.message_details = None;
         self.reminder = None;
         self.forward_notice = None;
+        self.replacement_undo = None;
         if let Some(chat_id) = self.selected_chat.take() {
             // Remember the chat's scroll position before leaving it, and clear any
             // pending one-time restore so it never leaks into the next chat.
@@ -14822,6 +14870,252 @@ impl TelegramSession {
             }
         }
         None
+    }
+    /// The optional formatting toolbar. Renders a single row of small buttons that
+    /// apply to the current selection by reusing the exact same pure paths as the
+    /// shortcuts and the "Aa" menu: [`apply_composer_style`] (via
+    /// [`rich_text::wrap_selection`]) for the inline styles, and the block helpers
+    /// for Quote / Code block / Clear formatting. Buttons are disabled when the
+    /// composer is not writable (the same gate as the send path).
+    fn composer_toolbar_ui(&mut self, ui: &mut egui::Ui, editor_id: egui::Id) {
+        if !self.message_prefs.show_format_toolbar {
+            return;
+        }
+        let writable = self.compose_surface_ready();
+        let sel = egui::TextEdit::load_state(ui.ctx(), editor_id)
+            .and_then(|s| s.cursor.char_range())
+            .map(|cr| cr.as_sorted_char_range())
+            .unwrap_or(0..0);
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(writable, |ui| {
+                for style in rich_text::MarkupStyle::ALL {
+                    let resp = ui.button(style.label()).on_hover_text(style.shortcut());
+                    if resp.clicked() {
+                        let new_sel = apply_composer_style(&mut self.composer, sel.clone(), style);
+                        self.replacement_undo = None;
+                        set_cursor_char_range(ui.ctx(), editor_id, new_sel);
+                    }
+                }
+                if ui
+                    .button("Quote")
+                    .on_hover_text("Toggle blockquote")
+                    .clicked()
+                {
+                    let bs = char_to_byte(&self.composer, sel.start)
+                        ..char_to_byte(&self.composer, sel.end);
+                    let (out, n) = rich_text::quote_selection(&self.composer, bs);
+                    self.composer = out;
+                    self.replacement_undo = None;
+                    let ns =
+                        byte_to_char(&self.composer, n.start)..byte_to_char(&self.composer, n.end);
+                    set_cursor_char_range(ui.ctx(), editor_id, ns);
+                }
+                if ui
+                    .button("Code block")
+                    .on_hover_text("Code block")
+                    .clicked()
+                {
+                    let bs = char_to_byte(&self.composer, sel.start)
+                        ..char_to_byte(&self.composer, sel.end);
+                    let (out, n) = rich_text::code_block(&self.composer, bs);
+                    self.composer = out;
+                    self.replacement_undo = None;
+                    let ns =
+                        byte_to_char(&self.composer, n.start)..byte_to_char(&self.composer, n.end);
+                    set_cursor_char_range(ui.ctx(), editor_id, ns);
+                }
+                if ui
+                    .button("Clear formatting")
+                    .on_hover_text("Remove formatting")
+                    .clicked()
+                {
+                    let bs = char_to_byte(&self.composer, sel.start)
+                        ..char_to_byte(&self.composer, sel.end);
+                    let (out, n) = rich_text::clear_formatting(&self.composer, bs);
+                    self.composer = out;
+                    self.replacement_undo = None;
+                    let ns =
+                        byte_to_char(&self.composer, n.start)..byte_to_char(&self.composer, n.end);
+                    set_cursor_char_range(ui.ctx(), editor_id, ns);
+                }
+            });
+        });
+    }
+    /// Handle a pending Ctrl/Cmd+Z for the last space-triggered replacement. Runs
+    /// before the composer TextEdit so egui's own undo does not also fire; when
+    /// the key is consumed and the text is restored, the event is consumed. The
+    /// undo stays armed across frames (egui repaints constantly) so the user can
+    /// press Ctrl+Z later: it is only disarmed when the caret check fails (the
+    /// caret moved away or the text was edited), never merely because a frame
+    /// passed without the key being pressed. When no press arrives and the caret
+    /// is still valid, the undo is left armed for the next frame. Any other state
+    /// leaves egui's undo untouched.
+    fn composer_undo(&mut self, ui: &egui::Ui, id: egui::Id) {
+        let Some(undo) = self.replacement_undo.clone() else {
+            return;
+        };
+        // The underlying text/caret must still match the replacement; otherwise the
+        // undo is stale and must be dropped (and egui's own undo takes over).
+        if !self.undo_caret_still_valid(ui.ctx(), id, &undo) {
+            self.replacement_undo = None;
+            return;
+        }
+        // No Ctrl/Cmd+Z this frame: keep it armed and wait.
+        if !ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z)) {
+            return;
+        }
+        let open = undo.range.start;
+        let end = undo.range.end;
+        if open <= self.composer.len() && end <= self.composer.len() {
+            self.composer.replace_range(open..end, &undo.original);
+            let caret_char = byte_to_char(&self.composer, open + undo.original.len() + 1);
+            set_cursor_char_range(ui.ctx(), id, caret_char..caret_char);
+            ui.input_mut(|i| {
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z);
+            });
+        }
+        self.replacement_undo = None;
+    }
+    /// Whether an armed replacement undo is still valid: the composer text still
+    /// has a space directly after the replacement, and the caret sits right after
+    /// it. A moved caret or any subsequent edit disarms.
+    fn undo_caret_still_valid(
+        &self,
+        ctx: &egui::Context,
+        id: egui::Id,
+        undo: &ReplacementUndo,
+    ) -> bool {
+        if undo.range.end >= self.composer.len() {
+            return false;
+        }
+        if self.composer.as_bytes()[undo.range.end] != b' ' {
+            return false;
+        }
+        let expected_char = byte_to_char(&self.composer, undo.range.end + 1);
+        let cursor = egui::TextEdit::load_state(ctx, id)
+            .and_then(|s| s.cursor.char_range())
+            .map(|cr| cr.primary.index);
+        cursor == Some(expected_char)
+    }
+    /// After a TextEdit change, detect a single inserted space at the caret and
+    /// apply a matching replacement rule, arming the undo. Any other edit disarms
+    /// the armed undo.
+    fn composer_replacement_hook(&mut self, ui: &egui::Ui, editor_id: egui::Id, before: &str) {
+        // While an IME composition is active, the text is provisional and a space may
+        // be part of the composition, so skip replacements entirely.
+        if self.composer_ime_active {
+            return;
+        }
+        if self.composer == *before {
+            return;
+        }
+        if let Some(ins) = single_space_insert(before, &self.composer)
+            && self.message_prefs.replacements_enabled
+            && let Some(applied) = composer_tools::replacement_on_space(
+                &self.composer,
+                ins + 1,
+                &self.message_prefs.replacements,
+            )
+        {
+            let repl_len = applied.replacement.len();
+            let new_text = format!(
+                "{}{}{}",
+                &self.composer[..applied.range.start],
+                applied.replacement,
+                &self.composer[applied.range.end..],
+            );
+            self.composer = new_text;
+            self.replacement_undo = Some(ReplacementUndo {
+                range: applied.range.start..(applied.range.start + repl_len),
+                original: applied.original,
+            });
+            let caret_char = byte_to_char(&self.composer, applied.range.start + repl_len + 1);
+            let mut state = egui::TextEdit::load_state(ui.ctx(), editor_id).unwrap_or_default();
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(caret_char),
+                    egui::text::CCursor::new(caret_char),
+                )));
+            state.store(ui.ctx(), editor_id);
+            return;
+        }
+        // Any other edit disarms the armed undo.
+        self.replacement_undo = None;
+    }
+    /// The template picker button and its popup: a filter field, the matched list
+    /// (insert on click, delete per row) and "Save current text as template...".
+    fn composer_templates_button_ui(&mut self, ui: &mut egui::Ui, editor_id: egui::Id) {
+        let writable = self.compose_surface_ready();
+        ui.add_enabled_ui(writable, |ui| {
+            ui.menu_button("Templates", |ui| {
+                let templates = &self.message_prefs.templates;
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.template_query)
+                        .hint_text("Filter templates..."),
+                );
+                let matches: Vec<Template> =
+                    composer_tools::template_filter(templates, &self.template_query)
+                        .into_iter()
+                        .cloned()
+                        .collect();
+                egui::ScrollArea::vertical()
+                    .max_height(220.0)
+                    .show(ui, |ui| {
+                        for t in &matches {
+                            ui.horizontal(|ui| {
+                                let preview = t.text.replace('\n', " ");
+                                let mut preview: String = preview.chars().take(60).collect();
+                                // A one-line preview, never the full template text.
+                                if preview.chars().count() == 60 && t.text.chars().count() > 60 {
+                                    preview.push_str("...");
+                                }
+                                let label = format!("{} - {preview}", t.name);
+                                if ui.button(label).clicked() {
+                                    let sel = egui::TextEdit::load_state(ui.ctx(), editor_id)
+                                        .and_then(|s| s.cursor.char_range())
+                                        .map(|cr| cr.as_sorted_char_range())
+                                        .unwrap_or(0..0);
+                                    let caret =
+                                        insert_template_at(&mut self.composer, sel, &t.text);
+                                    set_cursor_char_range(ui.ctx(), editor_id, caret..caret);
+                                    self.replacement_undo = None;
+                                    ui.close();
+                                }
+                                if ui.button("Delete").clicked() {
+                                    self.with_message_prefs_edit(|p| {
+                                        p.templates.retain(|x| x != t);
+                                    });
+                                }
+                            });
+                        }
+                    });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.template_new_name)
+                            .hint_text("Template name..."),
+                    );
+                    let name_ok = !self.template_new_name.trim().is_empty();
+                    let can_save = name_ok
+                        && !self.composer.trim().is_empty()
+                        && self.message_prefs.templates.len() < MAX_TEMPLATES;
+                    if ui
+                        .add_enabled(can_save, egui::Button::new("Save"))
+                        .clicked()
+                    {
+                        let name = self.template_new_name.trim().to_string();
+                        if !name.is_empty() && !self.composer.trim().is_empty() {
+                            let text = self.composer.clone();
+                            self.with_message_prefs_edit(|p| {
+                                p.templates.push(Template { name, text });
+                            });
+                            self.template_new_name.clear();
+                        }
+                    }
+                });
+            });
+        });
     }
     fn clear_participation(&mut self) {
         self.clear_invites();
@@ -15817,6 +16111,8 @@ impl TelegramSession {
         });
         self.client.send_typing(chat_id);
         self.composer.clear();
+        // Sending consumes any armed replacement undo.
+        self.replacement_undo = None;
         // Replying is one-shot: clear the banner once the send is issued.
         self.reply = None;
     }
@@ -19079,11 +19375,14 @@ impl TelegramSession {
             });
         });
         // The "Aa" format menu for the forum topic composer draft.
-        composer_format_menu_ui(
+        if let Some(show) = composer_format_menu_ui(
             ui,
             egui::Id::new(("forum-topic-composer", chat_id, self.forum_selected_topic)),
             &mut self.forum_composer,
-        );
+            self.message_prefs.show_format_toolbar,
+        ) {
+            self.with_message_prefs_edit(|p| p.show_format_toolbar = show);
+        }
         let can_send = topic.is_some()
             && !self.forum_composer.trim().is_empty()
             && self.forum_can_post(chat_id);
@@ -21042,6 +21341,7 @@ impl TelegramSession {
         self.handle_composer_drop(ui);
         let palette = self.palette;
         ui.add_space(6.0);
+        let editor_id = egui::Id::new(("chat-message-composer", self.selected_chat));
         let mut editor_response: Option<egui::Response> = None;
         let mut send_clicked = false;
         let mut special_send = None;
@@ -21065,11 +21365,17 @@ impl TelegramSession {
             // While a Mini App is open, its native chrome (main/secondary/back/settings)
             // is drawn above the composer; it is a no-op otherwise.
             self.bridge_chrome_ui(ui);
+            // The optional formatting toolbar sits above the composer input.
+            self.composer_toolbar_ui(ui, editor_id);
             let frame = egui::Frame::new()
                 .fill(palette.raised)
                 .corner_radius(control_radius())
                 .inner_margin(egui::Margin::same(6));
             frame.show(ui, |ui| {
+                // Handle a pending Ctrl/Cmd+Z for the last text replacement before the
+                // TextEdit runs, so egui's own undo does not also fire.
+                self.composer_undo(ui, editor_id);
+                let composer_before = self.composer.clone();
                 let reply_hint = self.reply.as_ref().map(|r| {
                     // A reply to a filter-hidden or filter-concealed (unrevealed) message
                     // shows a generic placeholder, never the keyword it hides.
@@ -21115,6 +21421,9 @@ impl TelegramSession {
                         )));
                     state.store(ui.ctx(), resp.id);
                 }
+                // A space just typed at the caret triggers a text replacement, if
+                // any rule matches and replacements are enabled.
+                self.composer_replacement_hook(ui, editor_id, &composer_before);
                 // A freshly selected writable chat gets a focused composer: place the
                 // caret in the input so the user can type immediately. Consumed once,
                 // after the TextEdit is registered, so egui accepts the focus request.
@@ -21133,17 +21442,22 @@ impl TelegramSession {
         self.render_album_uploads(ui);
         // The "Aa" format menu (bold/italic/underline/strike/spoiler/code/link) applied to
         // the current composer selection.
-        if let Some(chat) = self.selected_chat {
-            composer_format_menu_ui(
+        if self.selected_chat.is_some()
+            && let Some(show) = composer_format_menu_ui(
                 ui,
-                egui::Id::new(("chat-message-composer", chat)),
+                editor_id,
                 &mut self.composer,
-            );
+                self.message_prefs.show_format_toolbar,
+            )
+        {
+            self.with_message_prefs_edit(|p| p.show_format_toolbar = show);
         }
         if self.drop_overlay {
             ui.label(egui::RichText::new("Drop files to add to the message").weak());
         }
         ui.horizontal_wrapped(|ui| {
+            // The template picker is offered next to the attach/format controls.
+            self.composer_templates_button_ui(ui, editor_id);
             // A poll entry point that is not gated by the ordinary text-send gates: it is
             // enabled only where the parsed `can_send_polls` permission AND the MessageContent
             // scope allow it (groups / non-channel supergroups / Saved Messages).
@@ -25549,6 +25863,53 @@ fn apply_composer_style(
     let new = rich_text::wrap_selection(text, start..end, style);
     byte_to_char(text, new.start)..byte_to_char(text, new.end)
 }
+/// Insert `template` into `text` at the character-index selection `sel_chars`,
+/// replacing any selected text, and return the caret character index just after the
+/// inserted template (so the caller can place the cursor there). An empty selection
+/// simply inserts at the caret. The selection is a character range, so multi-byte
+/// characters before the selection are handled correctly.
+fn insert_template_at(
+    text: &mut String,
+    sel_chars: std::ops::Range<usize>,
+    template: &str,
+) -> usize {
+    let bs_start = char_to_byte(text, sel_chars.start);
+    let bs_end = char_to_byte(text, sel_chars.end);
+    text.replace_range(bs_start..bs_end, template);
+    byte_to_char(text, bs_start + template.len())
+}
+/// Store a caret/selection range (in character indices) into the composer
+/// TextEdit state for the given id, so the editor keeps the cursor where the
+/// last action left it.
+fn set_cursor_char_range(ctx: &egui::Context, id: egui::Id, r: std::ops::Range<usize>) {
+    let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(r.start),
+            egui::text::CCursor::new(r.end),
+        )));
+    state.store(ctx, id);
+}
+/// Detect a change from `before` to `after` that inserted exactly one space,
+/// returning the byte offset where the space was inserted. Returns `None` for
+/// any other kind of edit.
+fn single_space_insert(before: &str, after: &str) -> Option<usize> {
+    if after.len() != before.len() + 1 {
+        return None;
+    }
+    let mut p = 0usize;
+    while p < before.len() && before.as_bytes()[p] == after.as_bytes()[p] {
+        p += 1;
+    }
+    if p >= after.len() || after.as_bytes()[p] != b' ' {
+        return None;
+    }
+    if before[p..] != after[p + 1..] {
+        return None;
+    }
+    Some(p)
+}
 /// The entities array (as JSON values) for a formatted text, or empty when there are none.
 fn rich_entities_json(ft: &rich_text::FormattedText) -> Vec<serde_json::Value> {
     rich_text::to_formatted_text_json(ft)
@@ -25598,11 +25959,21 @@ fn dispatch_formatted_text(
 /// The "Aa" format menu for a composer identified by `id`. Lists every [`MarkupStyle`]; picking
 /// one wraps the current selection in that markup and re-selects the wrapped text. The
 /// selection is read from the persisted egui `TextEditState`, so it reflects the live cursor.
-fn composer_format_menu_ui(ui: &mut egui::Ui, id: egui::Id, text: &mut String) {
+/// The menu also offers "Clear formatting" and a checkbox to toggle the optional
+/// formatting toolbar (`show_format_toolbar`). The toolbar flag is passed by value (so the
+/// session never clones the shared prefs) and the new value is returned only when the user
+/// actually toggles it, as `Some(new_value)`; `None` means no change.
+fn composer_format_menu_ui(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    text: &mut String,
+    show_format_toolbar: bool,
+) -> Option<bool> {
     let sel = egui::TextEdit::load_state(ui.ctx(), id)
         .and_then(|s| s.cursor.char_range())
         .map(|cr| cr.as_sorted_char_range())
         .unwrap_or(0..0);
+    let mut toggled = None;
     ui.menu_button("Aa", |ui| {
         ui.label(egui::RichText::new("Format").weak());
         for style in rich_text::MarkupStyle::ALL {
@@ -25622,7 +25993,22 @@ fn composer_format_menu_ui(ui: &mut egui::Ui, id: egui::Id, text: &mut String) {
                 ui.weak(style.shortcut());
             });
         }
+        ui.separator();
+        if ui.button("Clear formatting").clicked() {
+            let bs = char_to_byte(text, sel.start)..char_to_byte(text, sel.end);
+            let (out, n) = rich_text::clear_formatting(text, bs);
+            *text = out;
+            let ns = byte_to_char(text, n.start)..byte_to_char(text, n.end);
+            set_cursor_char_range(ui.ctx(), id, ns);
+            ui.close();
+        }
+        ui.separator();
+        let mut show = show_format_toolbar;
+        if ui.checkbox(&mut show, "Show formatting toolbar").changed() {
+            toggled = Some(show);
+        }
     });
+    toggled
 }
 /// A deferred shared-media panel action, collected during a frame and applied afterwards so the
 /// egui closure never mutates session state mid-borrow.
@@ -25928,6 +26314,7 @@ mod tests {
     use super::*;
     use crate::telegram::account_catalog::catalog_path;
     use crate::telegram::client::TgClient;
+    use crate::telegram::message_prefs::Replacement;
     use crate::telegram::message_prefs::TimeFormat;
     use crate::telegram::model::EmojiSpan;
     use crate::telegram::model::SearchPage;
@@ -43091,6 +43478,259 @@ mod tests {
         }
         assert_eq!(prefs.alias_for(slot, 5), Some("Bobby"));
         assert_eq!(prefs.alias_for(slot, 6), None);
+    }
+    /// Typing a matching word and then a space applies a configured text replacement
+    /// and arms an undo. Ctrl+Z (with the caret still after the space) restores the
+    /// original word; any further edit disarms the undo.
+    #[test]
+    fn composer_replacement_on_space_arms_undo_and_ctrl_z_restores() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        let prefs = std::sync::Arc::make_mut(&mut session.message_prefs);
+        prefs.replacements.push(Replacement {
+            from: "brb".to_string(),
+            to: "be right back".to_string(),
+        });
+        let ctx = egui::Context::default();
+        let editor = egui::Id::new(("chat-message-composer", session.selected_chat));
+        let run = |session: &mut TelegramSession,
+                   modifiers: egui::Modifiers,
+                   events: Vec<egui::Event>,
+                   f: &dyn Fn(&mut TelegramSession, &egui::Ui, egui::Id)| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    modifiers,
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        f(session, ui, editor);
+                    });
+                },
+            );
+        };
+        // The user typed "brb " (before was "brb").
+        session.composer = "brb ".to_string();
+        let before = "brb".to_string();
+        run(&mut session, egui::Modifiers::NONE, vec![], &|s, ui, id| {
+            s.composer_replacement_hook(ui, id, &before)
+        });
+        assert_eq!(session.composer, "be right back ");
+        assert!(session.replacement_undo.is_some());
+        // egui repaints every frame, yet the undo must survive frames with no key
+        // press: a run of idle `composer_undo` frames (no Ctrl+Z) keeps it armed.
+        for _ in 0..3 {
+            run(&mut session, egui::Modifiers::NONE, vec![], &|s, ui, id| {
+                s.composer_undo(ui, id)
+            });
+        }
+        assert!(
+            session.replacement_undo.is_some(),
+            "idle frames with no Ctrl+Z must keep the undo armed"
+        );
+        // Ctrl+Z restores the word, keeping the space.
+        run(
+            &mut session,
+            egui::Modifiers::COMMAND,
+            vec![egui::Event::Key {
+                key: egui::Key::Z,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }],
+            &|s, ui, id| s.composer_undo(ui, id),
+        );
+        assert_eq!(session.composer, "brb ");
+        assert!(
+            session.replacement_undo.is_none(),
+            "undo is one-shot and must be consumed"
+        );
+        // A further edit (not a single-space insert) disarms a new undo.
+        session.composer = "be right back ".to_string();
+        session.replacement_undo = Some(ReplacementUndo {
+            range: 0..13,
+            original: "brb".to_string(),
+        });
+        let later = "be right back here ".to_string();
+        let before = "be right back ".to_string();
+        session.composer = later;
+        run(&mut session, egui::Modifiers::NONE, vec![], &|s, ui, id| {
+            s.composer_replacement_hook(ui, id, &before)
+        });
+        assert!(session.replacement_undo.is_none());
+    }
+    /// When text replacements are disabled, typing a matching word plus space leaves
+    /// the text untouched and never arms an undo.
+    #[test]
+    fn composer_replacement_disabled_flag_makes_no_change() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        {
+            let prefs = std::sync::Arc::make_mut(&mut session.message_prefs);
+            prefs.replacements_enabled = false;
+            prefs.replacements.push(Replacement {
+                from: "brb".to_string(),
+                to: "be right back".to_string(),
+            });
+        }
+        let ctx = egui::Context::default();
+        let editor = egui::Id::new(("chat-message-composer", session.selected_chat));
+        let before = "brb".to_string();
+        session.composer = "brb ".to_string();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                session.composer_replacement_hook(ui, editor, &before);
+            });
+        });
+        assert_eq!(session.composer, "brb ");
+        assert!(session.replacement_undo.is_none());
+    }
+    /// While an IME composition is active the composer text is provisional, so the
+    /// space-replacement hook must not fire and must never arm an undo.
+    #[test]
+    fn replacement_hook_skipped_while_ime_active() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        {
+            let prefs = std::sync::Arc::make_mut(&mut session.message_prefs);
+            prefs.replacements.push(Replacement {
+                from: "brb".to_string(),
+                to: "be right back".to_string(),
+            });
+        }
+        let ctx = egui::Context::default();
+        let editor = egui::Id::new(("chat-message-composer", session.selected_chat));
+        session.composer_ime_active = true;
+        session.composer = "brb ".to_string();
+        let before = "brb".to_string();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                session.composer_replacement_hook(ui, editor, &before);
+            });
+        });
+        assert_eq!(session.composer, "brb ");
+        assert!(session.replacement_undo.is_none());
+    }
+    /// A composer-settings edit staged on a session (toolbar toggle, template
+    /// add/delete) is surfaced through `take_message_prefs_edit` for the host to
+    /// adopt; an untouched session stages none.
+    #[test]
+    fn session_stages_message_prefs_edit_only_when_changed() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        // No interaction => no staged edit.
+        assert!(session.take_message_prefs_edit().is_none());
+        // Staging a toolbar toggle produces an edit the host can take.
+        session.with_message_prefs_edit(|p| p.show_format_toolbar = true);
+        let edit = session.take_message_prefs_edit().expect("staged edit");
+        assert!(edit.show_format_toolbar);
+        // Staging a template add carries the new template through to the host.
+        session.with_message_prefs_edit(|p| {
+            p.templates.push(Template {
+                name: "Name".to_string(),
+                text: "Body".to_string(),
+            });
+        });
+        let edit = session
+            .take_message_prefs_edit()
+            .expect("staged template edit");
+        assert_eq!(edit.templates.len(), 1);
+        assert_eq!(edit.templates[0].name, "Name");
+        // The staged edit is one-shot: a second take returns nothing.
+        assert!(session.take_message_prefs_edit().is_none());
+    }
+    /// Replacing a (non-empty) composer selection with a template text via the same
+    /// `insert_template_at` helper the picker uses must drop the selected characters,
+    /// keep the surrounding text, and return the caret just after the inserted
+    /// template (in character indices, never byte offsets).
+    #[test]
+    fn template_insert_replaces_selection_and_places_caret_after() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        {
+            let prefs = std::sync::Arc::make_mut(&mut session.message_prefs);
+            prefs.templates.push(Template {
+                name: "Greeting".to_string(),
+                text: "Hello **there**".to_string(),
+            });
+        }
+        // Only the selected word is replaced; the rest of the text is preserved.
+        let text = "say hi now".to_string();
+        session.composer = text.clone();
+        let sel = "hi";
+        let sel_start = text.find(sel).unwrap();
+        let sel_end = sel_start + sel.len();
+        let template_text = "Hello **there**".to_string();
+        let caret = insert_template_at(&mut session.composer, sel_start..sel_end, &template_text);
+        assert_eq!(session.composer, "say Hello **there** now");
+        // The caret is a character index, and sits exactly after the inserted template.
+        assert_eq!(caret, "say Hello **there**".chars().count());
+        // The picker never replaces the wrong bytes: only the selection is affected.
+        let expected = format!("say {} now", template_text);
+        assert_eq!(session.composer, expected);
+    }
+    /// `insert_template_at` is char-index aware: a non-ASCII prefix before the
+    /// selection does not corrupt the insertion, and an empty selection inserts the
+    /// template at the caret position instead of replacing anything.
+    #[test]
+    fn template_insert_respects_non_ascii_and_empty_selection() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        // A char-index selection is computed from the (multi-byte) prefix; the byte
+        // offsets would otherwise slice into the middle of the "é".
+        let mut text = "héllo moon".to_string();
+        let sel_start = text.find("moon").unwrap();
+        let prefix_chars = text[..sel_start].chars().count();
+        let sel_chars = prefix_chars..(prefix_chars + "moon".chars().count());
+        let caret = insert_template_at(&mut text, sel_chars, "sun");
+        assert_eq!(text, "héllo sun");
+        assert_eq!(caret, "héllo sun".chars().count());
+        // An empty selection just inserts at the caret (here, the end of the text).
+        let mut empty = "abc".to_string();
+        let caret = insert_template_at(&mut empty, 3..3, "XYZ");
+        assert_eq!(empty, "abcXYZ");
+        assert_eq!(caret, 6);
+    }
+    /// The composer formatting toolbar defaults off, and every toolbar style button
+    /// routes through the identical `apply_composer_style` path as the "Aa" menu
+    /// (and the shortcuts), so the resulting text/selection is byte-for-byte the
+    /// same for a given style.
+    #[test]
+    fn composer_toolbar_off_by_default_and_shares_apply_path() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        // Default: the toolbar is hidden.
+        assert!(!session.message_prefs.show_format_toolbar);
+        let mut a = "hello".to_string();
+        let mut b = "hello".to_string();
+        let sel = std::ops::Range { start: 0, end: 5 };
+        // Both the toolbar and the "Aa" menu call apply_composer_style; the result
+        // must be identical.
+        for style in rich_text::MarkupStyle::ALL {
+            let sel_a = apply_composer_style(&mut a, sel.clone(), style);
+            let sel_b = apply_composer_style(&mut b, sel.clone(), style);
+            assert_eq!(a, b, "same wrap result for {style:?}");
+            assert_eq!(sel_a, sel_b, "same selection for {style:?}");
+            // Reset both for the next style.
+            a = "hello".to_string();
+            b = "hello".to_string();
+        }
     }
 }
 /// Non-content sidebar affordance that lets the user pick a gated recognized

@@ -1299,6 +1299,320 @@ pub fn apply_shortcut(modifiers: egui::Modifiers, key: egui::Key) -> Option<Mark
     })
 }
 
+// ---------------------------------------------------------------- block helpers
+
+/// The byte start of the line containing byte `pos` (the index just after the
+/// preceding newline, or 0).
+fn line_start(text: &str, pos: usize) -> usize {
+    let pos = pos.min(text.len());
+    text[..pos].rfind('\n').map(|i| i + 1).unwrap_or(0)
+}
+
+/// The byte end of the line containing byte `pos`: the index of the next '\n'
+/// (exclusive), or `text.len()` when there is none.
+fn line_end(text: &str, pos: usize) -> usize {
+    let pos = pos.min(text.len());
+    text[pos..]
+        .find('\n')
+        .map(|i| pos + i)
+        .unwrap_or(text.len())
+}
+
+/// Byte length of the character at byte `i` (clamped to at least 1).
+fn char_len_at(text: &str, i: usize) -> usize {
+    text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1)
+}
+
+/// Toggle blockquote markup over the selection (or over the caret line when the
+/// selection is empty). Each selected line is prefixed with `> `; if every line
+/// already has it, the prefixes are removed instead. Returns the new text and a
+/// byte range covering the modified block.
+pub fn quote_selection(text: &str, sel: Range<usize>) -> (String, Range<usize>) {
+    let start = sel.start.min(text.len());
+    let end = sel.end.min(text.len());
+    let (ls, le) = if start == end {
+        let ls = line_start(text, start);
+        let le = line_end(text, start);
+        (ls, le)
+    } else {
+        let lhs = line_start(text, start);
+        let rhs = line_end(text, end.max(start));
+        (lhs, rhs)
+    };
+    let block = &text[ls..le];
+    let lines: Vec<&str> = block.split('\n').collect();
+    let all_quoted = lines
+        .iter()
+        .all(|l| l.starts_with("> ") || l.starts_with('>'));
+    let mut out_block = String::new();
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 {
+            out_block.push('\n');
+        }
+        if all_quoted {
+            let stripped = if let Some(rest) = line.strip_prefix("> ") {
+                rest
+            } else if let Some(rest) = line.strip_prefix('>') {
+                rest
+            } else {
+                line
+            };
+            out_block.push_str(stripped);
+        } else {
+            out_block.push_str("> ");
+            out_block.push_str(line);
+        }
+    }
+    let out = format!("{}{}{}", &text[..ls], out_block, &text[le..]);
+    let new_sel = ls..(ls + out_block.len());
+    (out, new_sel)
+}
+
+/// Wrap the selection (or the caret) in fenced code-block markup on its own
+/// lines: ```` ```\n…\n``` ````. Returns the new text and the byte range of the
+/// wrapped code content.
+pub fn code_block(text: &str, sel: Range<usize>) -> (String, Range<usize>) {
+    let start = sel.start.min(text.len());
+    let end = sel.end.min(text.len());
+    let content = &text[start..end];
+    let mut wrapped = String::from("```\n");
+    wrapped.push_str(content);
+    wrapped.push_str("\n```");
+    let out = format!("{}{}{}", &text[..start], wrapped, &text[end..]);
+    let new_sel = (start + 4)..(start + 4 + content.len());
+    (out, new_sel)
+}
+
+/// A removable block of markup in the raw composer text: the whole raw span and
+/// the precise byte ranges of the markers that must be deleted to clear it.
+struct MarkupRegion {
+    span: Range<usize>,
+    markers: Vec<Range<usize>>,
+}
+
+/// Scan the raw composer text for every marker-removable markup block (inline
+/// styles, links, inline code, fences, quote prefixes and backslash escapes).
+/// Returns one [`MarkupRegion`] per construct, mirroring the parse_markup rules.
+fn collect_format_markers(text: &str) -> Vec<MarkupRegion> {
+    let bytes = text.as_bytes();
+    let len = text.len();
+    let mut regions = Vec::new();
+    let mut pos = 0usize;
+    while pos < len {
+        let at_line_start = pos == 0 || bytes[pos - 1] == b'\n';
+        if at_line_start && text[pos..].starts_with("```") {
+            let fence_start = pos;
+            let opening_end = text[pos..].find('\n').map(|x| pos + x).unwrap_or(len);
+            let mut search = if opening_end < len {
+                opening_end + 1
+            } else {
+                len
+            };
+            let mut closing: Option<(usize, usize)> = None;
+            while search <= len {
+                let next = text[search..].find('\n').map(|x| search + x).unwrap_or(len);
+                let line = &text[search..next];
+                if line.trim_start().trim_end().starts_with("```") {
+                    closing = Some((search, next));
+                    break;
+                }
+                if next >= len {
+                    break;
+                }
+                search = next + 1;
+            }
+            let mut markers = Vec::new();
+            let opening_del_end = if opening_end < len {
+                opening_end + 1
+            } else {
+                opening_end
+            };
+            markers.push(fence_start..opening_del_end);
+            if let Some((cstart, _cend)) = closing {
+                let close_del_start = if cstart > 0 && bytes[cstart - 1] == b'\n' {
+                    cstart - 1
+                } else {
+                    cstart
+                };
+                markers.push(close_del_start..(cstart + 3).min(len));
+            }
+            let span_end = closing.map(|(_, e)| e).unwrap_or(len);
+            regions.push(MarkupRegion {
+                span: fence_start..span_end,
+                markers,
+            });
+            pos = span_end;
+            continue;
+        }
+        if at_line_start && bytes[pos] == b'>' {
+            let block_start = pos;
+            let mut qpos = pos;
+            let mut markers = Vec::new();
+            while qpos < len {
+                if !(qpos == 0 || bytes[qpos - 1] == b'\n') || bytes[qpos] != b'>' {
+                    break;
+                }
+                let mut m_end = qpos + 1;
+                if m_end < len && bytes[m_end] == b' ' {
+                    m_end += 1;
+                }
+                markers.push(qpos..m_end);
+                let line_end = text[qpos..].find('\n').map(|x| qpos + x).unwrap_or(len);
+                qpos = line_end;
+                if qpos < len {
+                    qpos += 1;
+                }
+            }
+            regions.push(MarkupRegion {
+                span: block_start..qpos,
+                markers,
+            });
+            pos = qpos;
+            continue;
+        }
+        match text[pos..].chars().next().unwrap() {
+            '\\' => {
+                if pos + 1 < len {
+                    let next_len = char_len_at(text, pos + 1);
+                    regions.push(MarkupRegion {
+                        span: pos..(pos + 1 + next_len),
+                        markers: std::iter::once(pos..pos + 1).collect(),
+                    });
+                    pos += 1 + next_len;
+                } else {
+                    pos += 1;
+                }
+            }
+            '`' => {
+                let after = pos + 1;
+                if let Some(ci) = find_unescaped_char(text, after, b'`') {
+                    regions.push(MarkupRegion {
+                        span: pos..(ci + 1),
+                        markers: vec![pos..pos + 1, ci..ci + 1],
+                    });
+                    pos = ci + 1;
+                } else {
+                    pos += 1;
+                }
+            }
+            '[' => {
+                if let Some((close_end, m_open, m_close)) = scan_link_markers(text, pos) {
+                    regions.push(MarkupRegion {
+                        span: pos..close_end,
+                        markers: vec![m_open, m_close],
+                    });
+                    pos = close_end;
+                } else {
+                    pos += 1;
+                }
+            }
+            '|' if text[pos..].starts_with("||") => {
+                styled_region(&mut regions, text, pos, "||", "||", &mut pos);
+            }
+            '*' if text[pos..].starts_with("**") => {
+                styled_region(&mut regions, text, pos, "**", "**", &mut pos);
+            }
+            '_' if text[pos..].starts_with("__") => {
+                styled_region(&mut regions, text, pos, "__", "__", &mut pos);
+            }
+            '+' if text[pos..].starts_with("++") => {
+                styled_region(&mut regions, text, pos, "++", "++", &mut pos);
+            }
+            '~' if text[pos..].starts_with("~~") => {
+                styled_region(&mut regions, text, pos, "~~", "~~", &mut pos);
+            }
+            _ => {
+                pos += char_len_at(text, pos);
+            }
+        }
+    }
+    regions
+}
+
+fn styled_region(
+    regions: &mut Vec<MarkupRegion>,
+    text: &str,
+    pos: usize,
+    open: &str,
+    close: &str,
+    next: &mut usize,
+) {
+    let after = pos + open.len();
+    if let Some(ci) = find_close(text, after, close) {
+        regions.push(MarkupRegion {
+            span: pos..(ci + close.len()),
+            markers: vec![pos..pos + open.len(), ci..ci + close.len()],
+        });
+        // Advance past only the opener so nested markup inside the region is still
+        // scanned (e.g. `**bold __it__**` reveals both the bold and italic markers).
+        *next = pos + open.len();
+    } else {
+        *next = pos + open.len();
+    }
+}
+
+/// Find a `[label](url)` link starting at byte `pos`. Returns the byte offset just
+/// past the closing `)`, the opening `[` marker range and the closing `](…)`
+/// marker range.
+fn scan_link_markers(text: &str, pos: usize) -> Option<(usize, Range<usize>, Range<usize>)> {
+    let after = pos + 1;
+    let label_end = find_byte(text, after, b']')?;
+    let paren_start = label_end + 1;
+    if paren_start >= text.len() || text.as_bytes()[paren_start] != b'(' {
+        return None;
+    }
+    let paren_end = find_paren_end(text, paren_start + 1)?;
+    Some((paren_end + 1, pos..pos + 1, label_end..paren_end + 1))
+}
+
+/// Remove every inline and block markup that intersects `sel`, or the whole
+/// text when the selection is empty. The visible text is kept exactly as is
+/// (only markup markers are deleted). Returns the cleared text and the new byte
+/// range. The selection is remapped to the cleared positions, so it stays valid
+/// on character boundaries even with non-ASCII content.
+pub fn clear_formatting(text: &str, sel: Range<usize>) -> (String, Range<usize>) {
+    let len = text.len();
+    let mut removed = vec![false; len];
+    let whole = sel.start == sel.end;
+    for region in collect_format_markers(text) {
+        let intersects = if whole {
+            true
+        } else {
+            sel.start < region.span.end && region.span.start < sel.end
+        };
+        if intersects {
+            for m in region.markers {
+                for slot in removed[m.start..m.end.min(len)].iter_mut() {
+                    *slot = true;
+                }
+            }
+        }
+    }
+    let mut out = String::new();
+    let mut raw_to_out = vec![0usize; len + 1];
+    let mut out_pos = 0usize;
+    let mut raw = 0usize;
+    while raw < len {
+        raw_to_out[raw] = out_pos;
+        if removed[raw] {
+            raw += 1;
+            continue;
+        }
+        let cl = char_len_at(text, raw);
+        out.push_str(&text[raw..raw + cl]);
+        out_pos += cl;
+        raw += cl;
+    }
+    raw_to_out[len] = out_pos;
+    if whole {
+        let out_len = out.len();
+        return (out, 0..out_len);
+    }
+    let start = raw_to_out[sel.start.min(len)];
+    let end = raw_to_out[sel.end.min(len)];
+    (out, start.min(end)..end.max(start))
+}
+
 // ---------------------------------------------------------------- rendering
 
 /// Render a [`FormattedText`] into an egui [`LayoutJob`] plus interactive spans.
@@ -1981,5 +2295,99 @@ mod tests {
             &revealed,
         );
         ctx.fonts_mut(|f| f.layout_job(job));
+    }
+
+    #[test]
+    fn clear_formatting_removes_selection_markup_but_keeps_text() {
+        let (out, sel) = clear_formatting("**bold** and __it__", 0..7);
+        assert_eq!(out, "bold and __it__");
+        assert_eq!(sel, 0..4);
+        // Selecting the wrapping markers also clears them.
+        let (out2, _) = clear_formatting("x **bold** y", 2..10);
+        assert_eq!(out2, "x bold y");
+    }
+
+    #[test]
+    fn clear_formatting_empty_selection_clears_whole_text() {
+        let (out, sel) = clear_formatting("**bold** __it__", 0..0);
+        assert_eq!(out, "bold it");
+        assert_eq!(sel, 0..out.len());
+    }
+
+    #[test]
+    fn clear_formatting_handles_nested_and_partial_overlap() {
+        let (out, _) = clear_formatting("**bold __it__**", 2..9);
+        assert_eq!(out, "bold it");
+        // A partial overlap clears the whole enclosing span.
+        let (out2, _) = clear_formatting("hello **world** there", 8..11);
+        assert_eq!(out2, "hello world there");
+    }
+
+    #[test]
+    fn clear_formatting_keeps_selection_valid_on_non_ascii_boundaries() {
+        // A brace surrounded by an emoji: selecting the brace clears the style,
+        // and the resulting selection stays on char boundaries.
+        let (out, sel) = clear_formatting("**héllo**", 2..7);
+        assert_eq!(out, "héllo");
+        assert!(out.is_char_boundary(sel.start));
+        assert!(out.is_char_boundary(sel.end));
+        assert_eq!(&out[sel.clone()], "héll");
+    }
+
+    #[test]
+    fn clear_formatting_removes_quotes_fences_and_links() {
+        let (out, _) = clear_formatting("> quoted line\nplain", 0..0);
+        assert_eq!(out, "quoted line\nplain");
+        let (out2, _) = clear_formatting("[name](https://e.example) rest", 0..0);
+        assert_eq!(out2, "name rest");
+        let (out3, _) = clear_formatting("```\ncode\n```", 0..0);
+        assert_eq!(out3, "code");
+    }
+
+    #[test]
+    fn quote_selection_prefixes_and_toggles_off() {
+        let (out, sel) = quote_selection("hello\nworld", 0..11);
+        assert_eq!(out, "> hello\n> world");
+        assert_eq!(sel, 0..out.len());
+        // Toggle off when every line is already quoted.
+        let (out2, _) = quote_selection(&out, sel);
+        assert_eq!(out2, "hello\nworld");
+    }
+
+    #[test]
+    fn quote_selection_toggles_off_mixed_quote_style() {
+        // A line that only has '>' but no space is still treated as quoted.
+        let (out, _) = quote_selection(">a\n> b", 0..6);
+        assert_eq!(out, "a\nb");
+    }
+
+    #[test]
+    fn quote_selection_uses_caret_line_when_empty() {
+        let (out, _) = quote_selection("line one\nline two", 5..5);
+        assert_eq!(out, "> line one\nline two");
+    }
+
+    #[test]
+    fn code_block_wraps_selection_on_its_own_lines() {
+        let (out, sel) = code_block("fn main() {}", 0..12);
+        assert_eq!(out, "```\nfn main() {}\n```");
+        assert_eq!(&out[sel.clone()], "fn main() {}");
+    }
+
+    #[test]
+    fn blockquote_and_pre_markup_round_trips() {
+        // '> ' line prefixes produce BlockQuote and ``` fences produce Pre; the
+        // markup round-trips through parse and emit.
+        let samples = [
+            "> quoted line\n> second line",
+            "```\ncode block\n```",
+            "```rust\nlet x = 1;\n```",
+        ];
+        for sample in samples {
+            let ft = parse_markup(sample);
+            let out = to_markup(&ft);
+            let ft2 = parse_markup(&out);
+            assert_eq!(ft, ft2, "round-trip failed for {sample:?} -> {out:?}");
+        }
     }
 }

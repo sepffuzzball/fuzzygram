@@ -12,7 +12,18 @@
 //! # Defaults
 //!
 //! The default time format is 24-hour (`TimeFormat::H24`), which reproduces the
-//! historical short `HH:MM` display.
+//! historical short `HH:MM` display. The format toolbar is off by default and
+//! replacements are enabled by default (but the replacement list starts empty),
+//! so with no configured rules typing behaves exactly as it always did.
+//!
+//! # Composer data
+//!
+//! [`MessagePrefs`] also carries the composer-only data that is shared by all
+//! accounts: the optional formatting toolbar toggle, saved message templates
+//! and text-replacement rules. Each is bounded and sanitized on load so a
+//! hand-edited or oversized file cannot push the UI out of its supported range.
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
 /// The clock convention for message send/edit times.
@@ -27,6 +38,31 @@ pub enum TimeFormat {
     H12,
 }
 
+/// A saved composer template: a named block of (markup) text inserted at the
+/// caret. Stored locally and shared by all accounts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Template {
+    pub name: String,
+    pub text: String,
+}
+
+/// A single text replacement rule: the typed word `from` is replaced by `to`
+/// when a space is typed immediately after it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Replacement {
+    pub from: String,
+    pub to: String,
+}
+
+/// Hard caps for the composer data lists. Kept private and applied only in
+/// [`MessagePrefs::sanitize`].
+pub const MAX_TEMPLATES: usize = 50;
+pub const MAX_REPLACEMENTS: usize = 100;
+const TEMPLATE_NAME_MAX: usize = 64;
+const TEMPLATE_TEXT_MAX: usize = 4096;
+const REPLACEMENT_FROM_MAX: usize = 32;
+const REPLACEMENT_TO_MAX: usize = 1024;
+
 /// Persisted message display preferences.
 ///
 /// Every field is individually user-controlled. Fields are `#[serde(default)]`
@@ -37,12 +73,28 @@ pub enum TimeFormat {
 pub struct MessagePrefs {
     /// The clock convention for displayed message send/edit times.
     pub time_format: TimeFormat,
+    /// Whether the optional composer formatting toolbar (Bold/Italic/Quote/...)
+    /// is shown above the composer input. Off by default so the look is
+    /// unchanged.
+    pub show_format_toolbar: bool,
+    /// Saved composer templates (a named block of text inserted at the caret).
+    pub templates: Vec<Template>,
+    /// Text-replacement rules applied when a space is typed after a matching
+    /// word. Shared by all accounts; not seeded, so it starts empty.
+    pub replacements: Vec<Replacement>,
+    /// Whether the text-replacement rules are active. On by default, but with
+    /// an empty rule list typing behaves exactly as before.
+    pub replacements_enabled: bool,
 }
 
 impl Default for MessagePrefs {
     fn default() -> Self {
         Self {
             time_format: TimeFormat::H24,
+            show_format_toolbar: false,
+            templates: Vec::new(),
+            replacements: Vec::new(),
+            replacements_enabled: true,
         }
     }
 }
@@ -71,10 +123,55 @@ impl MessagePrefs {
             ),
         }
     }
-    /// Clamp every field into its supported set. Idempotent. Currently a no-op:
-    /// `TimeFormat` has only two valid values and serde rejects anything else
-    /// (which then fails closed to the default), so there is nothing to clamp.
-    fn sanitize(&mut self) {}
+    /// Clamp every field into its supported set. Idempotent.
+    ///
+    /// - Templates are capped at [`MAX_TEMPLATES`]; entries are kept only when
+    ///   the trimmed name is 1..=`TEMPLATE_NAME_MAX` characters and the text is
+    ///   1..=`TEMPLATE_TEXT_MAX` characters. Invalid entries are dropped.
+    /// - Replacements are capped at [`MAX_REPLACEMENTS`]; an entry is kept only
+    ///   when the trimmed `from` is 1..=`REPLACEMENT_FROM_MAX` characters with
+    ///   no whitespace and is unique (the first occurrence wins), and `to` is
+    ///   1..=`REPLACEMENT_TO_MAX` characters.
+    pub fn sanitize(&mut self) {
+        let mut templates: Vec<Template> = Vec::new();
+        for t in self.templates.drain(..) {
+            if templates.len() >= MAX_TEMPLATES {
+                break;
+            }
+            let name = t.name.trim().to_string();
+            let name_chars = name.chars().count();
+            let text_chars = t.text.chars().count();
+            if !name.is_empty()
+                && name_chars <= TEMPLATE_NAME_MAX
+                && !t.text.is_empty()
+                && text_chars <= TEMPLATE_TEXT_MAX
+            {
+                templates.push(Template { name, text: t.text });
+            }
+        }
+        self.templates = templates;
+
+        let mut replacements: Vec<Replacement> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for r in self.replacements.drain(..) {
+            if replacements.len() >= MAX_REPLACEMENTS {
+                break;
+            }
+            let from = r.from.trim().to_string();
+            let from_chars = from.chars().count();
+            let to_chars = r.to.chars().count();
+            if !from.is_empty()
+                && from_chars <= REPLACEMENT_FROM_MAX
+                && !from.chars().any(|c| c.is_whitespace())
+                && !r.to.is_empty()
+                && to_chars <= REPLACEMENT_TO_MAX
+                && seen.insert(from.clone())
+            {
+                replacements.push(Replacement { from, to: r.to });
+            }
+        }
+        self.replacements = replacements;
+    }
 }
 
 #[cfg(test)]
@@ -85,6 +182,15 @@ mod tests {
     fn default_is_24_hour() {
         let prefs = MessagePrefs::default();
         assert_eq!(prefs.time_format, TimeFormat::H24);
+    }
+
+    #[test]
+    fn defaults_leave_composer_look_unchanged() {
+        let prefs = MessagePrefs::default();
+        assert!(!prefs.show_format_toolbar);
+        assert!(prefs.replacements_enabled);
+        assert!(prefs.templates.is_empty());
+        assert!(prefs.replacements.is_empty());
     }
 
     #[test]
@@ -118,5 +224,90 @@ mod tests {
         let (prefs, err) = MessagePrefs::from_json(r#"{ "time_format": "H25" }"#);
         assert!(err.is_some());
         assert_eq!(prefs, MessagePrefs::default());
+    }
+
+    fn prefs_with(json: &str) -> MessagePrefs {
+        let (prefs, err) = MessagePrefs::from_json(json);
+        assert!(err.is_none());
+        prefs
+    }
+
+    #[test]
+    fn old_json_without_new_fields_loads_with_defaults() {
+        let prefs = prefs_with(r#"{ "time_format": "H24" }"#);
+        assert_eq!(prefs.time_format, TimeFormat::H24);
+        assert!(!prefs.show_format_toolbar);
+        assert!(prefs.templates.is_empty());
+        assert!(prefs.replacements.is_empty());
+        assert!(prefs.replacements_enabled);
+    }
+
+    #[test]
+    fn sanitize_drops_invalid_templates_and_caps_count() {
+        // Blank name, overlong name, empty text, overlong text are dropped.
+        let json = r#"{
+            "show_format_toolbar": true,
+            "templates": [
+                {"name": "", "text": "x"},
+                {"name": "  ok  ", "text": "hello"},
+                {"name": "good", "text": ""},
+                {"name": "b", "text": "t"}
+            ],
+            "replacements": []
+        }"#;
+        let prefs = prefs_with(json);
+        assert!(prefs.show_format_toolbar);
+        assert_eq!(prefs.templates.len(), 2);
+        assert_eq!(prefs.templates[0].name, "ok");
+        assert_eq!(prefs.templates[0].text, "hello");
+        assert_eq!(prefs.templates[1].name, "b");
+        assert_eq!(prefs.templates[1].text, "t");
+
+        // More than the cap: keep the first 50 valid entries.
+        let mut many = MessagePrefs::default();
+        for i in 0..60 {
+            many.templates.push(Template {
+                name: format!("t{i}"),
+                text: "text".into(),
+            });
+        }
+        let mut prefs = MessagePrefs {
+            templates: many.templates,
+            ..Default::default()
+        };
+        prefs.sanitize();
+        assert_eq!(prefs.templates.len(), MAX_TEMPLATES);
+    }
+
+    #[test]
+    fn sanitize_norm_and_caps_replacements() {
+        // Whitespace in `from` is invalid and dropped; leading/trailing
+        // whitespace is trimmed; duplicates keep the first.
+        let json = r#"{
+            "replacements": [
+                {"from": " brb ", "to": "be right back"},
+                {"from": "br b", "to": "x"},
+                {"from": "brb", "to": "second"},
+                {"from": "", "to": "x"},
+                {"from": "a", "to": ""},
+                {"from": "ok", "to": "fine"}
+            ]
+        }"#;
+        let prefs = prefs_with(json);
+        assert_eq!(prefs.replacements.len(), 2);
+        // First occurrence of "brb" wins.
+        assert_eq!(prefs.replacements[0].from, "brb");
+        assert_eq!(prefs.replacements[0].to, "be right back");
+        assert_eq!(prefs.replacements[1].from, "ok");
+        assert_eq!(prefs.replacements[1].to, "fine");
+    }
+
+    #[test]
+    fn sanitize_replacement_from_with_internal_whitespace_is_dropped() {
+        let prefs = prefs_with(
+            r#"{ "replacements": [ {"from": "a b", "to": "x"}, {"from": "ab", "to": "y"} ] }"#,
+        );
+        assert_eq!(prefs.replacements.len(), 1);
+        assert_eq!(prefs.replacements[0].from, "ab");
     }
 }
