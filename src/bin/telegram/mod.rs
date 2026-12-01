@@ -14,6 +14,8 @@ pub mod actions;
 pub mod active_sessions;
 mod archive;
 pub mod attachment_send;
+/// Bounded audio input (cpal) for voice-note recording.
+pub mod audio_in;
 /// Bounded audio output (cpal) for the built-in media player.
 pub mod audio_out;
 /// Full sign-in state machine: QR login, registration + ToS, password hint/recovery, resend code, log out.
@@ -288,6 +290,8 @@ pub mod tgs_stickers;
 pub mod transfers;
 /// XDG Downloads directory resolver (no shell evaluation) and its pure parser.
 mod user_dirs;
+/// Voice-note recording, encoding and send dispatch (mono Ogg/Opus via an ffmpeg child).
+pub mod voice_record;
 pub mod webp;
 mod youtube;
 /// Separate-window YouTube player via the WebKitGTK helper (browser fallback).

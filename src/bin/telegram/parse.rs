@@ -1085,6 +1085,7 @@ fn chat_permissions(v: Option<&Value>) -> ChatPermissions {
     ChatPermissions {
         can_send_polls,
         can_send_documents: bool_at(p, "can_send_documents") == Some(true),
+        can_send_voice_notes: bool_at(p, "can_send_voice_notes") == Some(true),
         can_send_messages,
     }
 }
@@ -4172,5 +4173,29 @@ mod tests {
         // The new tag is disjoint from the generic `fz:` token.
         let tag = "fzfs:";
         assert!(!tag.starts_with("fz:") && !"fz:".starts_with(tag));
+    }
+    #[test]
+    fn chat_permissions_voice_notes_parse_fail_closed() {
+        // Absent permissions object: the default denies voice notes and writes.
+        let p = super::chat_permissions(None);
+        assert!(!p.can_send_voice_notes);
+        assert!(!p.can_send_messages);
+        // Voice notes positively true but no other switch: this alone must make the chat
+        // writable (SEND_SWITCHES union) and parse the dedicated flag true.
+        let v = serde_json::json!({"can_send_voice_notes": true});
+        let p = super::chat_permissions(Some(&v));
+        assert!(p.can_send_voice_notes);
+        assert!(p.can_send_messages);
+        // Voice notes false / absent while another switch is on: not offered, still writable.
+        let absent = serde_json::json!({"can_send_basic_messages": true});
+        let p = super::chat_permissions(Some(&absent));
+        assert!(!p.can_send_voice_notes);
+        assert!(p.can_send_messages);
+        // Malformed (non-bool) voice-note value is treated as false (fail closed).
+        let bad =
+            serde_json::json!({"can_send_voice_notes": "yes", "can_send_basic_messages": true});
+        let p = super::chat_permissions(Some(&bad));
+        assert!(!p.can_send_voice_notes);
+        assert!(p.can_send_messages);
     }
 }

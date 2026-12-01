@@ -150,6 +150,20 @@ pub struct OutboxEntry {
     pub status: SendStatus,
     pub tdlib_id: Option<i64>,
     pub error: Option<String>,
+    /// The private temp directory holding a transcribed voice-note Ogg. `None` for a
+    /// non-voice send. Dropping the entry (or clearing this field on a failed send) removes
+    /// the directory, so a spoken note never leaks across the outbox lifecycle.
+    pub voice_dir: Option<super::voice_record::TempVoiceDir>,
+}
+/// The hosted voice-note composer state: idle, capturing, or previewing a finalized clip.
+enum VoiceState {
+    None,
+    Recording {
+        recorder: super::voice_record::VoiceRecorder,
+    },
+    Preview {
+        clip: super::voice_record::VoiceClip,
+    },
 }
 /// A record of a newly-arrived message for the host's notification lane. It
 /// carries the mute/outgoing flags the policy needs plus the display-time
@@ -2644,6 +2658,9 @@ pub struct TelegramSession {
     forward_recent: Vec<i64>,
     /// A transient forward notice (success or failure), shown as a small toast; event-scoped.
     forward_notice: Option<(String, std::time::Instant)>,
+    /// The hosted voice-note composer state (idle / recording / preview). Reset on chat
+    /// switch and auth reset; a pending send's temp dir is owned by its outbox entry.
+    voice: VoiceState,
     /// The open "Remind me..." modal state, if any. Cleared on chat switch / auth reset.
     reminder: Option<ReminderState>,
     /// In-conversation message search coordinator (bounded, correlated, never auto-runs).
@@ -3346,6 +3363,7 @@ impl TelegramSession {
             saved_chat_pending: None,
             forward_recent: Vec::new(),
             forward_notice: None,
+            voice: VoiceState::None,
             reminder: None,
             search: SearchCoordinator::new(),
             search_query: String::new(),
@@ -4931,6 +4949,7 @@ impl TelegramSession {
             self.message_details = None;
             self.reminder = None;
             self.clear_screenshot_state();
+            self.reset_voice();
             self.forward_recent.clear();
             self.saved_chat_pending = None;
             self.forward_direct = None;
@@ -5076,6 +5095,7 @@ impl TelegramSession {
                     status: SendStatus::Sending,
                     tdlib_id: None,
                     error: None,
+                    voice_dir: None,
                 });
             }
             ResendOutcome::Denied => {
@@ -5174,6 +5194,7 @@ impl TelegramSession {
                         status: SendStatus::Sending,
                         tdlib_id: None,
                         error: None,
+                        voice_dir: None,
                     });
                     self.client.send(json);
                 }
@@ -5944,6 +5965,7 @@ impl TelegramSession {
         self.pin_confirm = None;
         self.scroll_to_message = None;
         self.outbox.clear();
+        self.reset_voice();
         self.scheduled_notice = None;
         self.saved_messages_pending = None;
         self.saved_messages_error = false;
@@ -7972,6 +7994,7 @@ impl TelegramSession {
             status: SendStatus::Sending,
             tdlib_id: None,
             error: None,
+            voice_dir: None,
         });
     }
     fn keyboard_intent(&mut self, _ui: &egui::Ui, intent: KeyboardIntent) {
@@ -9330,6 +9353,7 @@ impl TelegramSession {
                     self.message_details = None;
                     self.reminder = None;
                     self.clear_screenshot_state();
+                    self.reset_voice();
                     self.forward_recent.clear();
                     self.saved_chat_pending = None;
                     self.forward_direct = None;
@@ -13426,6 +13450,10 @@ impl TelegramSession {
         {
             let entry = &mut self.outbox[pos];
             entry.status = SendStatus::Failed;
+            // A failed voice send is not retried (no path re-dispatches it), so its temp
+            // dir is dropped immediately; the entry itself stays as a "failed" bubble. A
+            // non-voice entry's `None` is a no-op.
+            entry.voice_dir.take();
             // Safe generic failure; never leak the nested or raw error text.
             entry.error = Some("Send failed".to_string());
             return;
@@ -14128,6 +14156,9 @@ impl TelegramSession {
                     .is_some_and(|id| message_ids.contains(id))
             {
                 entry.status = SendStatus::Failed;
+                // A failed voice send is not retried, so drop its disposable temp dir now
+                // (Non-voice is a no-op).
+                entry.voice_dir.take();
                 entry.error = Some("Send failed".to_string());
             }
         }
@@ -14315,6 +14346,8 @@ impl TelegramSession {
                     Some(EarlyResult::Failed) => {
                         let entry = &mut self.outbox[pos];
                         entry.status = SendStatus::Failed;
+                        // A failed voice send is not retried; drop its disposable temp dir.
+                        entry.voice_dir.take();
                         entry.error = Some("Send failed".to_string());
                     }
                     None => {
@@ -14325,6 +14358,8 @@ impl TelegramSession {
             ReplyResult::Error { .. } => {
                 let entry = &mut self.outbox[pos];
                 entry.status = SendStatus::Failed;
+                // A failed voice send is not retried; drop its disposable temp dir.
+                entry.voice_dir.take();
                 entry.error = Some("Send failed".to_string());
             }
             _ => {}
@@ -14514,6 +14549,7 @@ impl TelegramSession {
             self.message_details = None;
             self.reminder = None;
             self.clear_screenshot_state();
+            self.reset_voice();
             self.forward_notice = None;
             // Remember the previous chat's scroll position before leaving it (a
             // run-scoped, non-persistent recall for reopening), and arm a one-time
@@ -14885,6 +14921,7 @@ impl TelegramSession {
         self.message_details = None;
         self.reminder = None;
         self.clear_screenshot_state();
+        self.reset_voice();
         self.forward_notice = None;
         self.replacement_undo = None;
         if let Some(chat_id) = self.selected_chat.take() {
@@ -16467,6 +16504,7 @@ impl TelegramSession {
             status: SendStatus::Sending,
             tdlib_id: None,
             error: None,
+            voice_dir: None,
         });
         self.client.send_typing(chat_id);
         self.composer.clear();
@@ -16830,6 +16868,227 @@ impl TelegramSession {
                 ChatKind::BasicGroup | ChatKind::Supergroup { is_channel: false } => true,
                 _ => false,
             }
+    }
+    /// Whether voice notes may be recorded in `chat`: the session is ready, the chat is
+    /// visible, `can_send_voice_notes` is positively true, and the chat kind accepts a
+    /// normal text/message send. Fails closed for channels / secret chats.
+    fn voice_eligible(&self, chat: &ChatInfo) -> bool {
+        self.favorites_ready()
+            && self.chat_visible(chat)
+            && chat.permissions.can_send_voice_notes
+            && match chat.kind {
+                ChatKind::Private => send_capable(chat, &self.state.users),
+                ChatKind::BasicGroup | ChatKind::Supergroup { is_channel: false } => true,
+                _ => false,
+            }
+    }
+    // ------------------------------------------------------------ voice note
+    /// Drop any live recording or preview back to idle. Dropping a recorder stops the
+    /// capture and removes its temp dir; dropping a preview removes the temp dir too.
+    fn reset_voice(&mut self) {
+        self.voice = VoiceState::None;
+    }
+    /// Open the default microphone and begin a voice-note capture in the selected chat.
+    /// On any failure a transient notice is set and nothing is recorded.
+    fn start_voice_recording(&mut self) {
+        let Some(chat_id) = self.selected_chat else {
+            return;
+        };
+        if !self
+            .state
+            .chats
+            .get(&chat_id)
+            .is_some_and(|chat| self.voice_eligible(chat))
+        {
+            return;
+        }
+        let source: Box<dyn super::voice_record::PcmSource> =
+            match super::audio_in::AudioIn::open_default() {
+                Ok(a) => Box::new(a),
+                Err(_) => {
+                    self.set_forward_notice(&super::voice_record::RecordError::NoMic.to_string());
+                    return;
+                }
+            };
+        self.start_voice_recording_with(source);
+    }
+    /// Start a capture from an explicit `PcmSource` (the mic wrapper, or a test injector).
+    fn start_voice_recording_with(&mut self, source: Box<dyn super::voice_record::PcmSource>) {
+        let tmp = match super::voice_record::TempVoiceDir::create() {
+            Ok(t) => t,
+            Err(_) => {
+                self.set_forward_notice("Couldn't start recording");
+                return;
+            }
+        };
+        let ffmpeg = super::voice_record::ffmpeg_path();
+        match super::voice_record::VoiceRecorder::start(source, &ffmpeg, tmp) {
+            Ok(recorder) => self.voice = VoiceState::Recording { recorder },
+            Err(e) => self.set_forward_notice(&e.to_string()),
+        }
+    }
+    /// Finalize a capture. With `cancel`, the recording is discarded (temp dir removed);
+    /// otherwise it is encoded into a preview clip, or reported on failure and discarded.
+    fn stop_voice_recording(&mut self, cancel: bool) {
+        let VoiceState::Recording { recorder } =
+            std::mem::replace(&mut self.voice, VoiceState::None)
+        else {
+            return;
+        };
+        if cancel {
+            // Dropping the recorder stops the child and deletes the temp dir.
+            return;
+        }
+        match recorder.stop() {
+            Ok(clip) => self.voice = VoiceState::Preview { clip },
+            Err(e) => self.set_forward_notice(&e.to_string()),
+        }
+    }
+    /// Dispatch the previewed voice note. Builds the pinned `inputMessageVoiceNote`
+    /// request, records a correlated outbox entry that owns the temp dir, and clears the
+    /// reply banner (replying is one-shot). On failure the temp dir is removed.
+    fn send_voice(&mut self) {
+        let VoiceState::Preview { clip } = std::mem::replace(&mut self.voice, VoiceState::None)
+        else {
+            return;
+        };
+        let Some(chat_id) = self.selected_chat else {
+            // Dropping the clip removes its temp dir; nothing was sent.
+            return;
+        };
+        let reply = self.reply.clone();
+        let topic = self.forum_selected_topic;
+        let extra = self.client.fresh_extra();
+        // Clone the temp dir guard before disarming the clip below, so the outbox entry
+        // is the only owner that deletes the directory.
+        let ogg = clip.ogg.clone();
+        let Some(json) =
+            super::voice_record::build_voice_send_message(chat_id, &clip, reply, topic, &extra)
+        else {
+            self.set_forward_notice("Couldn't send the voice note");
+            return;
+        };
+        self.client.send(json);
+        self.outbox.push(OutboxEntry {
+            extra,
+            chat_id,
+            text: "Voice note".to_string(),
+            status: SendStatus::Sending,
+            tdlib_id: None,
+            error: None,
+            voice_dir: Some(ogg),
+        });
+        self.client.send_typing(chat_id);
+        self.reply = None;
+        // The clip is dropped at end of scope; disarm its guard so it does not delete the
+        // directory the outbox entry now owns.
+        let mut clip = clip;
+        clip.ogg.disarm();
+    }
+    /// Whether the "Record voice" capture button should be rendered at all. It is hidden
+    /// (never rendered) - not merely disabled - while editing a message, while a recording
+    /// or preview is active, and in a chat that does not accept voice notes. Fail-closed:
+    /// an unknown or unloaded selected chat hides the button.
+    fn voice_button_visible(&self) -> bool {
+        if self.edit.is_some() || !matches!(self.voice, VoiceState::None) {
+            return false;
+        }
+        self.selected_chat
+            .and_then(|id| self.state.chats.get(&id))
+            .is_some_and(|chat| self.voice_eligible(chat))
+    }
+    /// The "Record voice" button, rendered only while idle, not editing, and the chat
+    /// accepts voice notes.
+    fn voice_record_button_ui(&mut self, ui: &mut egui::Ui) {
+        if !self.voice_button_visible() {
+            return;
+        }
+        let resp = ui.button("Record voice");
+        if resp.clicked() {
+            self.start_voice_recording();
+        }
+    }
+    /// The recording/preview surface: a capture meter + Stop/Cancel while recording, or a
+    /// duration + waveform + Send/Discard preview. Renders nothing while idle.
+    fn voice_panel_ui(&mut self, ui: &mut egui::Ui) {
+        let palette = self.palette;
+        let mut stop = false;
+        let mut cancel = false;
+        let mut send = false;
+        let mut discard = false;
+        match &mut self.voice {
+            VoiceState::None => {}
+            VoiceState::Recording { recorder } => {
+                let secs = recorder.duration_secs();
+                let level = recorder.level().clamp(0.0, 1.0);
+                let auto = recorder.auto_stopped();
+                ui.ctx().request_repaint_after(Duration::from_millis(500));
+                ui.horizontal(|ui| {
+                    // A painted recording dot (no non-ASCII glyph): a filled error-coloured
+                    // circle instead of a typed bullet character.
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(12.0, 14.0), egui::Sense::hover());
+                    let c = rect.center();
+                    ui.painter()
+                        .circle_filled(egui::pos2(c.x, c.y), 4.5, palette.error);
+                    ui.label(super::voice_record::format_duration(secs));
+                    ui.add(egui::ProgressBar::new(level).desired_width(100.0));
+                    if ui.button("Stop").clicked() {
+                        stop = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+                if auto {
+                    stop = true;
+                }
+            }
+            VoiceState::Preview { clip } => {
+                let dur = clip.duration_secs;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Voice note {}",
+                            super::voice_record::format_duration(dur)
+                        ))
+                        .strong(),
+                    );
+                    if ui.button("Send").clicked() {
+                        send = true;
+                    }
+                    if ui.button("Discard").clicked() {
+                        discard = true;
+                    }
+                });
+                let bars = super::voice_record::waveform(&clip.peaks, &[], 100);
+                ui.horizontal_wrapped(|ui| {
+                    for &b in &bars {
+                        let level = b as f32 / 31.0;
+                        let h = (level * 26.0).max(1.0);
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::vec2(3.0, 26.0), egui::Sense::hover());
+                        ui.painter().rect_filled(
+                            egui::Rect::from_min_max(
+                                rect.min,
+                                egui::pos2(rect.max.x, rect.min.y + 26.0 - h),
+                            ),
+                            0.0,
+                            palette.muted,
+                        );
+                    }
+                });
+            }
+        }
+        if stop {
+            self.stop_voice_recording(false);
+        } else if cancel {
+            self.stop_voice_recording(true);
+        } else if send {
+            self.send_voice();
+        } else if discard {
+            self.reset_voice();
+        }
     }
     /// The account's own user id (from the validated `getMe` identity), used to detect the
     /// Saved Messages chat. `None` while unauthenticated.
@@ -17384,6 +17643,7 @@ impl TelegramSession {
             status: SendStatus::Sending,
             tdlib_id: None,
             error: None,
+            voice_dir: None,
         });
         self.poll_compose = None;
         self.poll_note = None;
@@ -17739,6 +17999,7 @@ impl TelegramSession {
             status: SendStatus::Sending,
             tdlib_id: None,
             error: None,
+            voice_dir: None,
         });
         self.client.send(json);
         self.record_recent(chat_id);
@@ -18139,6 +18400,7 @@ impl TelegramSession {
             status: SendStatus::Sending,
             tdlib_id: None,
             error: None,
+            voice_dir: None,
         });
         self.client.send(json);
         self.record_recent(saved);
@@ -18173,6 +18435,7 @@ impl TelegramSession {
             status: SendStatus::Sending,
             tdlib_id: None,
             error: None,
+            voice_dir: None,
         });
         self.client.send(json);
         self.record_recent(saved);
@@ -18759,6 +19022,7 @@ impl TelegramSession {
             status: SendStatus::Sending,
             tdlib_id: None,
             error: None,
+            voice_dir: None,
         });
         self.client.send(request);
         self.close_inline_bots();
@@ -19733,6 +19997,8 @@ impl TelegramSession {
                 editor_response = Some(resp);
             });
         });
+        // The active voice-note recorder meter / preview strip (no-op while idle).
+        self.voice_panel_ui(ui);
         // The "Aa" format menu for the forum topic composer draft.
         if let Some(show) = composer_format_menu_ui(
             ui,
@@ -19753,6 +20019,9 @@ impl TelegramSession {
             {
                 send_clicked = true;
             }
+            // Voice-note capture entry point, offered only where the chat accepts voice
+            // notes (no-op while a recording or preview is active).
+            self.voice_record_button_ui(ui);
             if !self.forum_can_post(chat_id) {
                 ui.weak("No post permission in this forum.");
             } else if self.forum_selected_topic.is_some_and(|tid| {
@@ -21815,6 +22084,8 @@ impl TelegramSession {
                 editor_response = Some(resp);
             });
         });
+        // The active voice-note recorder meter / preview strip. Renders nothing while idle.
+        self.voice_panel_ui(ui);
         // The media draft strip (attached files) sits between the input and the buttons.
         self.render_compose_draft_strip(ui);
         // Aggregate album upload progress (one line per album, never per member).
@@ -21877,6 +22148,9 @@ impl TelegramSession {
             // A private bot chat offers its APP MENU button; restricted bots render a
             // disabled button with a reason. Never shown for non-bot chats.
             self.bot_menu_button_ui(ui);
+            // Voice-note capture entry point, offered only where the chat accepts voice
+            // notes. No-op while a recording or preview is active.
+            self.voice_record_button_ui(ui);
             let send_enabled = self.reply.as_ref().is_none_or(|r| r.verified);
             ui.add_enabled_ui(send_enabled, |ui| {
                 send_clicked = ui
@@ -26773,6 +27047,7 @@ mod tests {
     use crate::telegram::message_prefs::TimeFormat;
     use crate::telegram::model::EmojiSpan;
     use crate::telegram::model::SearchPage;
+    use crate::telegram::voice_record;
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
     use std::path::PathBuf;
@@ -42017,6 +42292,7 @@ mod tests {
             permissions: ChatPermissions {
                 can_send_polls: true,
                 can_send_documents: false,
+                can_send_voice_notes: false,
                 can_send_messages: true,
             },
             message_auto_delete_time: None,
@@ -44662,6 +44938,410 @@ mod tests {
             a = "hello".to_string();
             b = "hello".to_string();
         }
+    }
+
+    /// A private chat that positively grants voice-note sending (all other permissions
+    /// denied, so only voice is available - exercising the SEND_SWITCHES union edge case).
+    fn voice_chat(id: i64, user_id: i64) -> TgEvent {
+        TgEvent::Chat(ChatUpdate::Full(ChatInfo {
+            id,
+            title: "Alex".to_string(),
+            unread_count: 0,
+            last_message: None,
+            order: Some(100),
+            kind: ChatKind::Private,
+            user_id: Some(user_id),
+            avatar: None,
+            permissions: ChatPermissions {
+                can_send_voice_notes: true,
+                ..Default::default()
+            },
+            message_auto_delete_time: None,
+            notification_settings: None,
+            positions: Vec::new(),
+        }))
+    }
+
+    /// A fake [`voice_record::PcmSource`] that emits a fixed mono buffer.
+    struct VoiceFakeSource {
+        rate: u32,
+        samples: Vec<f32>,
+    }
+
+    impl voice_record::PcmSource for VoiceFakeSource {
+        fn sample_rate(&self) -> u32 {
+            self.rate
+        }
+        fn channels(&self) -> u16 {
+            1
+        }
+        fn start(
+            self: Box<Self>,
+            tx: std::sync::mpsc::SyncSender<Vec<f32>>,
+        ) -> Result<Box<dyn voice_record::PcmHandle>, String> {
+            for chunk in self.samples.chunks(1024) {
+                let _ = tx.try_send(chunk.to_vec());
+            }
+            Ok(Box::new(VoiceFakeHandle))
+        }
+    }
+
+    struct VoiceFakeHandle;
+    impl voice_record::PcmHandle for VoiceFakeHandle {}
+
+    fn voice_sine(rate: u32, secs: f32) -> Vec<f32> {
+        let n = (rate as f32 * secs) as usize;
+        (0..n)
+            .map(|i| (i as f32 / rate as f32 * 2.0 * std::f32::consts::PI).sin() * 0.5)
+            .collect()
+    }
+
+    #[test]
+    fn voice_eligibility_is_fail_closed() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        establish_identity(&mut session, &handle);
+        session.apply(regular_user(5));
+        // Default permissions (voice notes denied) must not offer voice.
+        session.apply(private_chat(5, 5));
+        let chat = session.state.chats.get(&5).unwrap();
+        assert!(!session.voice_eligible(chat));
+        // Explicitly granting voice notes flips eligibility on, even with no other switch.
+        session.apply(voice_chat(5, 5));
+        let chat = session.state.chats.get(&5).unwrap();
+        assert!(session.voice_eligible(chat));
+    }
+
+    #[test]
+    fn voice_send_dispatches_pinned_voice_note_request() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        establish_identity(&mut session, &handle);
+        session.apply(regular_user(5));
+        session.apply(voice_chat(5, 5));
+        session.open_chat(5);
+        let tmp = voice_record::TempVoiceDir::create().unwrap();
+        let ogg_path = tmp.path().join("voice.ogg");
+        std::fs::write(&ogg_path, b"ogg").unwrap();
+        session.voice = VoiceState::Preview {
+            clip: voice_record::VoiceClip {
+                duration_secs: 2,
+                peaks: vec![0.1, 0.5, 0.9, 0.2],
+                ogg: tmp,
+            },
+        };
+        session.send_voice();
+        assert!(matches!(session.voice, VoiceState::None));
+        assert_eq!(session.outbox.len(), 1);
+        assert!(session.outbox[0].voice_dir.is_some());
+        let bodies = handle.sent_bodies_of_type("sendMessage");
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["chat_id"], 5);
+        assert_eq!(
+            bodies[0]["input_message_content"]["@type"],
+            "inputMessageVoiceNote"
+        );
+        // The temp dir survives the dispatch (now owned by the outbox entry, so it is
+        // removed only once the entry settles or is failed).
+        assert!(ogg_path.is_file());
+    }
+
+    #[test]
+    fn voice_record_preview_send_round_trip() {
+        require_ffmpeg();
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        establish_identity(&mut session, &handle);
+        session.apply(regular_user(5));
+        session.apply(voice_chat(5, 5));
+        session.open_chat(5);
+        let rate = 16000;
+        let source: Box<dyn voice_record::PcmSource> = Box::new(VoiceFakeSource {
+            rate,
+            samples: voice_sine(rate, 2.0),
+        });
+        session.start_voice_recording_with(source);
+        assert!(matches!(session.voice, VoiceState::Recording { .. }));
+        session.stop_voice_recording(false);
+        assert!(matches!(session.voice, VoiceState::Preview { .. }));
+        session.send_voice();
+        assert!(matches!(session.voice, VoiceState::None));
+        let bodies = handle.sent_bodies_of_type("sendMessage");
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(
+            bodies[0]["input_message_content"]["@type"],
+            "inputMessageVoiceNote"
+        );
+    }
+
+    /// Panic (never skip) when the voice-note encode tests cannot find `ffmpeg` with Opus
+    /// support, naming the `FUZZYGRAM_FFMPEG` override the harness uses.
+    fn require_ffmpeg() {
+        if !voice_record::ffmpeg_path().is_file() {
+            panic!("voice tests need ffmpeg with libopus; set FUZZYGRAM_FFMPEG to that binary");
+        }
+    }
+
+    /// A voice-enabled session with chat 5 open and a non-voice chat 6 known (for switching).
+    fn voice_test_session(fake: &FakeClient, handle: &FakeClient) -> TelegramSession {
+        let mut session = TelegramSession::new(Box::new(fake.clone()), &dummy_config());
+        establish_identity(&mut session, handle);
+        session.apply(regular_user(5));
+        session.apply(voice_chat(5, 5));
+        session.open_chat(5);
+        session
+    }
+
+    #[test]
+    fn voice_button_visible_is_fail_closed_and_hidden_while_editing() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = voice_test_session(&fake, &handle);
+        // A voice-enabled chat, idle and not editing: the button is visible.
+        assert!(session.voice_button_visible());
+        // Hidden while the message edit dialog is open.
+        session.edit = Some(crate::telegram::model::EditState {
+            chat_id: 5,
+            message_id: 9,
+            input: String::new(),
+            verifying: false,
+            phase: crate::telegram::model::ActionPhase::Verify,
+        });
+        assert!(!session.voice_button_visible());
+        session.edit = None;
+        assert!(session.voice_button_visible());
+        // A chat that denies voice notes hides the button (fail closed).
+        session.apply(regular_user(6));
+        session.apply(private_chat(6, 6));
+        session.open_chat(6);
+        assert!(!session.voice_button_visible());
+    }
+
+    #[test]
+    fn voice_recording_start_stop_produces_two_second_preview() {
+        require_ffmpeg();
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = voice_test_session(&fake, &handle);
+        let rate = 16000;
+        let source: Box<dyn voice_record::PcmSource> = Box::new(VoiceFakeSource {
+            rate,
+            samples: voice_sine(rate, 2.0),
+        });
+        session.start_voice_recording_with(source);
+        assert!(matches!(session.voice, VoiceState::Recording { .. }));
+        session.stop_voice_recording(false);
+        match &session.voice {
+            VoiceState::Preview { clip } => assert_eq!(clip.duration_secs, 2),
+            _ => panic!("expected a two-second preview"),
+        }
+    }
+
+    #[test]
+    fn voice_too_short_discards_and_never_sends() {
+        require_ffmpeg();
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = voice_test_session(&fake, &handle);
+        let rate = 16000;
+        let source: Box<dyn voice_record::PcmSource> = Box::new(VoiceFakeSource {
+            rate,
+            samples: voice_sine(rate, 0.4),
+        });
+        session.start_voice_recording_with(source);
+        assert!(matches!(session.voice, VoiceState::Recording { .. }));
+        session.stop_voice_recording(false);
+        // Too short: no preview, nothing dispatched, no outbox entry.
+        assert!(matches!(session.voice, VoiceState::None));
+        assert!(session.outbox.is_empty());
+        assert!(handle.sent_bodies_of_type("sendMessage").is_empty());
+    }
+
+    #[test]
+    fn voice_cancel_during_recording_clears_state_and_sends_nothing() {
+        require_ffmpeg();
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = voice_test_session(&fake, &handle);
+        let rate = 16000;
+        let source: Box<dyn voice_record::PcmSource> = Box::new(VoiceFakeSource {
+            rate,
+            samples: voice_sine(rate, 2.0),
+        });
+        session.start_voice_recording_with(source);
+        assert!(matches!(session.voice, VoiceState::Recording { .. }));
+        session.stop_voice_recording(true);
+        assert!(matches!(session.voice, VoiceState::None));
+        assert!(handle.sent_bodies_of_type("sendMessage").is_empty());
+    }
+
+    #[test]
+    fn voice_chat_switch_clears_recording_and_preview() {
+        require_ffmpeg();
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = voice_test_session(&fake, &handle);
+        session.apply(regular_user(6));
+        session.apply(private_chat(6, 6));
+        // Recording: switching chat drops the capture.
+        let rate = 16000;
+        let source: Box<dyn voice_record::PcmSource> = Box::new(VoiceFakeSource {
+            rate,
+            samples: voice_sine(rate, 2.0),
+        });
+        session.start_voice_recording_with(source);
+        assert!(matches!(session.voice, VoiceState::Recording { .. }));
+        session.open_chat(6);
+        assert!(matches!(session.voice, VoiceState::None));
+        // Preview: switching chat drops the preview (and its temp dir).
+        session.open_chat(5);
+        let tmp = voice_record::TempVoiceDir::create().unwrap();
+        let path = tmp.path().to_path_buf();
+        std::fs::write(tmp.path().join("voice.ogg"), b"ogg").unwrap();
+        session.voice = VoiceState::Preview {
+            clip: voice_record::VoiceClip {
+                duration_secs: 2,
+                peaks: vec![0.1, 0.5],
+                ogg: tmp,
+            },
+        };
+        assert!(matches!(session.voice, VoiceState::Preview { .. }));
+        session.open_chat(6);
+        assert!(matches!(session.voice, VoiceState::None));
+        assert!(!path.exists(), "preview temp dir must be removed on switch");
+    }
+
+    #[test]
+    fn voice_auth_reset_clears_recording() {
+        require_ffmpeg();
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = voice_test_session(&fake, &handle);
+        let rate = 16000;
+        let source: Box<dyn voice_record::PcmSource> = Box::new(VoiceFakeSource {
+            rate,
+            samples: voice_sine(rate, 2.0),
+        });
+        session.start_voice_recording_with(source);
+        assert!(matches!(session.voice, VoiceState::Recording { .. }));
+        session.apply(TgEvent::auth(AuthState::LoggingOut));
+        assert!(matches!(session.voice, VoiceState::None));
+    }
+
+    #[test]
+    fn voice_auth_reset_clears_preview_and_removes_dir() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = voice_test_session(&fake, &handle);
+        let tmp = voice_record::TempVoiceDir::create().unwrap();
+        let path = tmp.path().to_path_buf();
+        std::fs::write(tmp.path().join("voice.ogg"), b"ogg").unwrap();
+        session.voice = VoiceState::Preview {
+            clip: voice_record::VoiceClip {
+                duration_secs: 2,
+                peaks: vec![0.1, 0.5],
+                ogg: tmp,
+            },
+        };
+        session.apply(TgEvent::auth(AuthState::LoggingOut));
+        assert!(matches!(session.voice, VoiceState::None));
+        assert!(
+            !path.exists(),
+            "auth reset must remove the preview temp dir"
+        );
+    }
+
+    #[test]
+    fn voice_send_carries_reply_and_forum_topic_addressing() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = voice_test_session(&fake, &handle);
+        let tmp = voice_record::TempVoiceDir::create().unwrap();
+        std::fs::write(tmp.path().join("voice.ogg"), b"ogg").unwrap();
+        session.voice = VoiceState::Preview {
+            clip: voice_record::VoiceClip {
+                duration_secs: 2,
+                peaks: vec![0.1, 0.5],
+                ogg: tmp,
+            },
+        };
+        session.reply = Some(crate::telegram::model::ReplyTarget {
+            chat_id: 5,
+            message_id: 22,
+            text: "hi".into(),
+            verified: true,
+        });
+        session.forum_selected_topic = Some(7);
+        session.send_voice();
+        assert!(session.reply.is_none(), "replying is one-shot");
+        assert_eq!(session.outbox.len(), 1);
+        let bodies = handle.sent_bodies_of_type("sendMessage");
+        assert_eq!(bodies.len(), 1);
+        let b = &bodies[0];
+        assert_eq!(b["chat_id"], 5);
+        assert_eq!(b["reply_to"]["@type"], "inputMessageReplyToMessage");
+        assert_eq!(b["reply_to"]["message_id"], 22);
+        assert_eq!(b["topic_id"]["@type"], "messageTopicForum");
+        assert_eq!(b["topic_id"]["forum_topic_id"], 7);
+    }
+
+    #[test]
+    fn voice_send_settle_success_removes_entry_and_temp_dir() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = voice_test_session(&fake, &handle);
+        let tmp = voice_record::TempVoiceDir::create().unwrap();
+        let path = tmp.path().to_path_buf();
+        std::fs::write(tmp.path().join("voice.ogg"), b"ogg").unwrap();
+        session.voice = VoiceState::Preview {
+            clip: voice_record::VoiceClip {
+                duration_secs: 2,
+                peaks: vec![0.1, 0.5],
+                ogg: tmp,
+            },
+        };
+        session.send_voice();
+        assert_eq!(session.outbox.len(), 1);
+        let extra = session.outbox[0].extra.clone();
+        assert!(session.outbox[0].voice_dir.is_some());
+        // Bind the temporary id exactly as the sendMessage reply does.
+        let temp = text_message(100, 5, true, "Voice note");
+        session.apply_reply(&extra, ReplyResult::Message(Box::new(temp.clone())));
+        assert_eq!(session.outbox[0].tdlib_id, Some(100));
+        // A clean send success settles: entry removed, temp dir dropped.
+        session.on_send_succeeded(temp, 100);
+        assert!(session.outbox.is_empty());
+        assert!(!path.exists(), "success settle must remove the temp dir");
+    }
+
+    #[test]
+    fn voice_send_settle_failure_marks_failed_and_removes_temp_dir() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = voice_test_session(&fake, &handle);
+        let tmp = voice_record::TempVoiceDir::create().unwrap();
+        let path = tmp.path().to_path_buf();
+        std::fs::write(tmp.path().join("voice.ogg"), b"ogg").unwrap();
+        session.voice = VoiceState::Preview {
+            clip: voice_record::VoiceClip {
+                duration_secs: 2,
+                peaks: vec![0.1, 0.5],
+                ogg: tmp,
+            },
+        };
+        session.send_voice();
+        assert_eq!(session.outbox.len(), 1);
+        let extra = session.outbox[0].extra.clone();
+        let temp = text_message(100, 5, true, "Voice note");
+        session.apply_reply(&extra, ReplyResult::Message(Box::new(temp)));
+        // A failed settle keeps the (non-retryable) entry but frees the temp dir.
+        session.on_send_failed(5, 100);
+        assert_eq!(session.outbox[0].status, SendStatus::Failed);
+        assert!(session.outbox[0].voice_dir.is_none());
+        assert!(!path.exists(), "failed settle must remove the temp dir");
     }
 }
 /// Non-content sidebar affordance that lets the user pick a gated recognized

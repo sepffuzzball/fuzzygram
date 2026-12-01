@@ -93,6 +93,9 @@ pub struct ChatPermissions {
     pub can_send_polls: bool,
     /// Whether the user can send a document, not merely any kind of message.
     pub can_send_documents: bool,
+    /// Whether the user can send voice notes (from `chatPermissions.can_send_voice_notes`).
+    /// Parsed fail-closed: absent or false means voice notes are not offered.
+    pub can_send_voice_notes: bool,
     /// Whether the user can send any message to the chat, derived from the union of every
     /// `can_send_*` switch. `false` unless at least one send switch is positively true, so a
     /// chat never accidentally looks writable without evidence (fail closed).
