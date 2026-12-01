@@ -76,6 +76,7 @@ use crate::telegram::resend::{
     ResendCoordinator, ResendOutcome, SendClass, cloud_drawer_send, send_capable, send_class,
 };
 use crate::telegram::rich_text;
+use crate::telegram::save_dialog::{self, DialogResult};
 use crate::telegram::scroll_memory::{ScrollMemory, ScrollPos};
 use crate::telegram::search::{MessageFilter, SearchCoordinator};
 use crate::telegram::secret_chats::{self, SecretChats};
@@ -1586,6 +1587,12 @@ struct ExportUi {
     media_size: u64,
     /// The absolute destination path the user is editing.
     path: String,
+    /// A sanitized, displayable suggested file name for the export (shown read-only and
+    /// used to prefill the native Save dialog / Save to Downloads).
+    suggested_name: String,
+    /// Whether the typed-path fallback should be auto-expanded (set when the native
+    /// dialog reported [`DialogResult::Unavailable`]).
+    dialog_unavailable: bool,
     /// Status text (Idle / Downloading / Copying / Saved / error / Cancelled).
     status: String,
     /// A stable token while a copy worker is in flight.
@@ -1597,6 +1604,24 @@ struct ExportUi {
 struct WorkerDone {
     token: String,
     result: Result<std::path::PathBuf, SaveError>,
+}
+/// The request context a native "Save as" dialog was opened for, so a later result can be
+/// revalidated against the current export before anything is dispatched.
+struct ExportDialogKey {
+    /// The auth/account epoch captured at dialog-open time.
+    epoch: u64,
+    /// The `(chat_id, message_id)` the dialog was targeting.
+    target: (i64, i64),
+    /// The monotonically increasing request id that identifies this dialog request.
+    request_id: u64,
+    /// For a media save, the on-disk source the dialog was opened for; `None` for the
+    /// document-transfer flow.
+    media_source: Option<PathBuf>,
+}
+/// A pending native "Save as" dialog plus the context it was opened for.
+struct ExportDialog {
+    rx: mpsc::Receiver<DialogResult>,
+    key: ExportDialogKey,
 }
 /// An explicit, unconfirmed pin/unpin intent awaiting the user's confirmation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2221,6 +2246,16 @@ pub struct TelegramSession {
     export_cancel: Arc<AtomicBool>,
     /// Receiver for copy-worker completion (polled each frame; one worker at a time).
     export_rx: Option<mpsc::Receiver<(String, Result<PathBuf, SaveError>)>>,
+    /// A monotonically increasing id for each native "Save as" dialog request, so a stale
+    /// picker result from a superseded dialog can be rejected.
+    export_dialog_seq: u64,
+    /// The pending native "Save as" dialog (receiver + the context it was opened for). At
+    /// most one may be pending per session; second clicks while one is pending are ignored.
+    export_dialog: Option<ExportDialog>,
+    /// Test-only override for the Downloads folder so Save to Downloads can be tested
+    /// against a temp directory instead of the real home.
+    #[cfg(test)]
+    downloads_dir_override: Option<PathBuf>,
     /// A confirmed reply target attached to the next composer send (if any).
     pub reply: Option<ReplyTarget>,
     /// The in-flight edit dialog for one text message (if any).
@@ -2839,6 +2874,10 @@ impl TelegramSession {
             export: ExportUi::default(),
             export_cancel: Arc::new(AtomicBool::new(false)),
             export_rx: None,
+            export_dialog_seq: 0,
+            export_dialog: None,
+            #[cfg(test)]
+            downloads_dir_override: None,
             reply: None,
             edit: None,
             delete: None,
@@ -3986,6 +4025,7 @@ impl TelegramSession {
         self.expire_reaction_polls();
         self.expire_transfer();
         self.poll_export_worker();
+        self.poll_export_dialog();
         // Sponsored rosters may be requested for eligible channel/bot chats each
         // frame (so they can become displayable without being opened first), and
         // the controller's correlated fetch/action deadlines must be advanced.
@@ -5763,14 +5803,22 @@ impl TelegramSession {
         {
             return;
         }
+        let suggested = if meta.suggested_name.trim().is_empty() {
+            "file".to_string()
+        } else {
+            meta.suggested_name.clone()
+        };
         let path = self.default_export_path(&meta);
         self.export.target = Some((chat_id, message_id));
         self.export.meta = Some(meta);
         self.export.media_source = None;
+        self.export.suggested_name = suggested;
         self.export.path = path.display().to_string();
         self.export.status = String::new();
         self.export.error = None;
         self.export.copying = None;
+        self.export.dialog_unavailable = false;
+        self.export_dialog = None;
     }
     /// Open the explicit "Save media…" path modal for an already-downloaded media row
     /// (audio/voice/video-note/video). Copies the real local path to the destination; never
@@ -5783,27 +5831,47 @@ impl TelegramSession {
         size: u64,
         suggested_name: &str,
     ) {
-        let dir = super::user_dirs::downloads_dir()
+        let suggested = if suggested_name.trim().is_empty() {
+            "file".to_string()
+        } else {
+            suggested_name.trim().to_string()
+        };
+        let dir = self
+            .downloads_dir()
             .or_else(|| std::env::var("HOME").ok().map(std::path::PathBuf::from))
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| std::path::PathBuf::from("."));
-        let path = dir.join(suggested_name);
+        let path = dir.join(&suggested);
         self.export.target = Some((chat_id, message_id));
         self.export.meta = None;
         self.export.media_source = Some(source);
         self.export.media_size = size;
+        self.export.suggested_name = suggested;
         self.export.path = path.display().to_string();
         self.export.status = String::new();
         self.export.error = None;
         self.export.copying = None;
+        self.export.dialog_unavailable = false;
+        self.export_dialog = None;
     }
     /// A sensible default absolute destination (Downloads folder, else home) + suggested name.
     fn default_export_path(&self, meta: &DocumentMeta) -> PathBuf {
-        let dir = super::user_dirs::downloads_dir()
+        let dir = self
+            .downloads_dir()
             .or_else(|| std::env::var("HOME").ok().map(PathBuf::from))
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("."));
         dir.join(&meta.suggested_name)
+    }
+    /// The Downloads folder for the "Save to Downloads" action: the test override when set,
+    /// otherwise the resolved user Downloads directory. `None` when no Downloads folder is
+    /// known/usable.
+    fn downloads_dir(&self) -> Option<PathBuf> {
+        #[cfg(test)]
+        if let Some(dir) = &self.downloads_dir_override {
+            return Some(dir.clone());
+        }
+        super::user_dirs::downloads_dir()
     }
     /// Confirm the modal: begin the export for the intended destination (made absolute).
     fn confirm_export(&mut self) {
@@ -5868,6 +5936,107 @@ impl TelegramSession {
         );
         self.apply_transfer_outcome(outcome);
     }
+    /// Open the native "Save as…" dialog for the current export (prefilled with the
+    /// sanitized suggested name, starting in the Downloads folder). Returns immediately;
+    /// the outcome is polled by [`poll_export_dialog`]. A second click while one is
+    /// already pending is ignored.
+    fn open_save_dialog(&mut self) {
+        if self.export_dialog.is_some() {
+            return;
+        }
+        let Some(target) = self.export.target else {
+            return;
+        };
+        let name = if self.export.suggested_name.is_empty() {
+            "file".to_string()
+        } else {
+            self.export.suggested_name.clone()
+        };
+        let start_dir = self.downloads_dir();
+        self.export_dialog_seq += 1;
+        let request_id = self.export_dialog_seq;
+        let rx = save_dialog::save_file(name, start_dir);
+        self.export_dialog = Some(ExportDialog {
+            rx,
+            key: ExportDialogKey {
+                epoch: self.epoch,
+                target,
+                request_id,
+                media_source: self.export.media_source.clone(),
+            },
+        });
+    }
+    /// Save directly to the Downloads folder (no dialog). The copy primitive auto-renames
+    /// on collision, so an existing same-named file becomes `name (1).ext`.
+    fn save_to_downloads(&mut self) {
+        let Some(dir) = self.downloads_dir() else {
+            return;
+        };
+        let name = if self.export.suggested_name.is_empty() {
+            "file".to_string()
+        } else {
+            self.export.suggested_name.clone()
+        };
+        self.export.path = dir.join(&name).display().to_string();
+        self.confirm_export();
+    }
+    /// Drain any finished native "Save as…" dialog result. Nothing blocks: a result that is
+    /// no longer valid (the target/epoch/request changed, or a media source is gone) is
+    /// dropped silently; `Cancelled` returns to idle; `Unavailable` expands the typed-path
+    /// fallback.
+    fn poll_export_dialog(&mut self) {
+        let Some(dialog) = self.export_dialog.take() else {
+            return;
+        };
+        let result = match dialog.rx.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => {
+                self.export_dialog = Some(dialog);
+                return;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => DialogResult::Unavailable,
+        };
+        if !self.export_dialog_revalidates(&dialog.key) {
+            // The dialog result is stale (the export was cancelled, the account epoch changed,
+            // or a newer modal/dialog superseded it). Drop it without touching the state.
+            return;
+        }
+        match result {
+            DialogResult::Picked(path) => {
+                self.export.path = path.display().to_string();
+                self.confirm_export();
+            }
+            DialogResult::Cancelled => {
+                self.export.status = String::new();
+                self.export.error = None;
+            }
+            DialogResult::Unavailable => {
+                self.export.dialog_unavailable = true;
+                self.export.status = String::new();
+            }
+        }
+    }
+    /// Whether a pending native dialog result still applies to the current export.
+    fn export_dialog_revalidates(&self, key: &ExportDialogKey) -> bool {
+        if key.epoch != self.epoch {
+            return false;
+        }
+        if self.export.target != Some(key.target) {
+            return false;
+        }
+        if key.request_id != self.export_dialog_seq {
+            return false;
+        }
+        if let Some(source) = &key.media_source {
+            if self.export.media_source.as_ref() != Some(source) {
+                return false;
+            }
+            if !source.is_file() {
+                return false;
+            }
+        }
+        true
+    }
     /// Render the explicit "Download …" modal (only while a document export is targeted).
     fn export_modal_ui(&mut self, ctx: &egui::Context) {
         if self.export.target.is_none() {
@@ -5875,6 +6044,8 @@ impl TelegramSession {
         }
         let mut close = false;
         let busy = self.transfer.is_busy() || self.export_rx.is_some();
+        let dialog_pending = self.export_dialog.is_some();
+        let controls_disabled = busy || dialog_pending;
         let media = self.export.media_source.is_some();
         let modal = egui::Modal::new(egui::Id::new("download-document")).show(ctx, |ui| {
             ui.heading(if media {
@@ -5882,23 +6053,53 @@ impl TelegramSession {
             } else {
                 "Download document"
             });
-            ui.label("Destination (absolute path):");
-            ui.add_enabled(!busy, egui::TextEdit::singleline(&mut self.export.path));
+            if !self.export.suggested_name.is_empty() {
+                ui.label(egui::RichText::new(&self.export.suggested_name).strong());
+            }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(
-                        !busy,
-                        egui::Button::new(if media { "Save" } else { "Download" }),
-                    )
+                    .add_enabled(!controls_disabled, egui::Button::new("Save as…"))
                     .clicked()
                 {
-                    self.confirm_export();
+                    self.open_save_dialog();
+                }
+                let dl = self.downloads_dir();
+                let dl_enabled = !controls_disabled && dl.is_some();
+                let save_dl = ui.add_enabled(dl_enabled, egui::Button::new("Save to Downloads"));
+                let save_dl = if dl.is_none() {
+                    save_dl.on_disabled_hover_text("No Downloads folder found")
+                } else {
+                    save_dl
+                };
+                if save_dl.clicked() {
+                    self.save_to_downloads();
                 }
                 if ui.button(if busy { "Cancel" } else { "Close" }).clicked() {
                     close = true;
                 }
             });
+            if dialog_pending {
+                ui.weak("Waiting for the file dialog...");
+            }
+            egui::CollapsingHeader::new("Type a path instead")
+                .id_salt(("type-path-fallback", self.export.dialog_unavailable))
+                .default_open(self.export.dialog_unavailable)
+                .show(ui, |ui| {
+                    if self.export.dialog_unavailable {
+                        ui.label("The system file dialog isn't available; type a path instead.");
+                    }
+                    ui.add_enabled(!busy, egui::TextEdit::singleline(&mut self.export.path));
+                    if ui
+                        .add_enabled(
+                            !controls_disabled,
+                            egui::Button::new(if media { "Save" } else { "Download" }),
+                        )
+                        .clicked()
+                    {
+                        self.confirm_export();
+                    }
+                });
             if !self.export.status.is_empty() {
                 ui.weak(&self.export.status);
             }
@@ -5926,17 +6127,21 @@ impl TelegramSession {
             _ => {}
         }
     }
-    /// Apply a copy-worker result to the export status. The final path is not used for
-    /// display here; the `SaveError` message (never a path) is surfaced to the user.
+    /// Apply a copy-worker result to the export status. Only the final basename is shown
+    /// (never the full path); the `SaveError` message (never a path) is surfaced to the user.
     fn apply_worker_result(&mut self, done: WorkerDone) {
         if self.export.copying.as_deref() != Some(done.token.as_str()) {
             return;
         }
         self.export.copying = None;
         match done.result {
-            Ok(_path) => {
+            Ok(path) => {
                 self.export.error = None;
-                self.export.status = "Saved".to_string();
+                let base = path.file_name().map(|s| s.to_string_lossy().into_owned());
+                self.export.status = match base {
+                    Some(name) => format!("Saved as {name}"),
+                    None => "Saved".to_string(),
+                };
             }
             Err(SaveError::Cancelled) => {
                 self.export.status = "Cancelled".to_string();
@@ -28018,6 +28223,162 @@ mod tests {
         }]);
         assert_eq!(session.export.target, None);
         assert!(session.player_note.is_some());
+    }
+    /// A session with a real, completed media source staged under the files root, so a save
+    /// can copy it to the picked destination. Returns the session, the source path, and the
+    /// source bytes.
+    fn media_save_session() -> (TelegramSession, PathBuf, Vec<u8>) {
+        let session_dir = temp_session_dir();
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let cfg = config_in(&session_dir);
+        let fake = FakeClient::new();
+        let mut session = TelegramSession::new(Box::new(fake.clone()), &cfg);
+        let docs = cfg.session_dir.join("files").join("documents");
+        std::fs::create_dir_all(&docs).unwrap();
+        let source = docs.join("voice.ogg");
+        let data = b"hello media".to_vec();
+        std::fs::write(&source, &data).unwrap();
+        session.export.target = Some((5, 20));
+        session.export.meta = None;
+        session.export.media_source = Some(source.clone());
+        session.export.media_size = data.len() as u64;
+        session.export.suggested_name = "voice.ogg".to_string();
+        (session, source, data)
+    }
+    /// Poll the export copy worker until it finishes (or fail the test if it never does).
+    fn drain_export_worker(session: &mut TelegramSession) {
+        for _ in 0..1000 {
+            session.poll_export_worker();
+            if session.export_rx.is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("export copy worker never finished");
+    }
+    #[test]
+    fn picked_dialog_runs_confirm_export_and_writes_picked_path() {
+        let (mut session, source, data) = media_save_session();
+        let out = tempfile::tempdir().unwrap();
+        let picked = out.path().join("chosen.ogg");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let key = ExportDialogKey {
+            epoch: session.epoch,
+            target: (5, 20),
+            request_id: 1,
+            media_source: Some(source),
+        };
+        session.export_dialog_seq = 1;
+        session.export_dialog = Some(ExportDialog { rx, key });
+        tx.send(DialogResult::Picked(picked.clone())).unwrap();
+        session.poll_export_dialog();
+        assert!(
+            session.export_rx.is_some(),
+            "a media save worker must start"
+        );
+        drain_export_worker(&mut session);
+        assert!(session.export_rx.is_none());
+        assert_eq!(std::fs::read(&picked).unwrap(), data);
+        let base = picked.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(session.export.status, format!("Saved as {base}"));
+    }
+    #[test]
+    fn picked_dialog_after_cancel_transfer_dispatches_nothing() {
+        let (mut session, source, _data) = media_save_session();
+        let dest = tempfile::tempdir().unwrap().keep().join("nope.ogg");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let key = ExportDialogKey {
+            epoch: session.epoch,
+            target: (5, 20),
+            request_id: 1,
+            media_source: Some(source),
+        };
+        session.export_dialog_seq = 1;
+        session.export_dialog = Some(ExportDialog { rx, key });
+        // Invalidate the export (target/epoch reset) before the picker result arrives.
+        session.cancel_transfer();
+        tx.send(DialogResult::Picked(dest.clone())).unwrap();
+        session.poll_export_dialog();
+        assert!(
+            session.export_rx.is_none(),
+            "a stale picker must not start a worker"
+        );
+        assert!(!dest.exists(), "a stale picker must not write a file");
+    }
+    #[test]
+    fn picked_dialog_with_stale_request_id_is_ignored() {
+        let (mut session, source, _data) = media_save_session();
+        let dest = tempfile::tempdir().unwrap().keep().join("nope.ogg");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let key = ExportDialogKey {
+            epoch: session.epoch,
+            target: (5, 20),
+            request_id: 1,
+            media_source: Some(source),
+        };
+        // A newer dialog/request superseded request id 1.
+        session.export_dialog_seq = 2;
+        session.export_dialog = Some(ExportDialog { rx, key });
+        tx.send(DialogResult::Picked(dest.clone())).unwrap();
+        session.poll_export_dialog();
+        assert!(
+            session.export_rx.is_none(),
+            "a stale request must be ignored"
+        );
+        assert!(!dest.exists());
+    }
+    #[test]
+    fn unavailable_expands_fallback_and_cancelled_returns_idle() {
+        let (mut session, source, _data) = media_save_session();
+        // Unavailable expands the typed-path fallback.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let key = ExportDialogKey {
+            epoch: session.epoch,
+            target: (5, 20),
+            request_id: 1,
+            media_source: Some(source.clone()),
+        };
+        session.export_dialog_seq = 1;
+        session.export_dialog = Some(ExportDialog { rx, key });
+        tx.send(DialogResult::Unavailable).unwrap();
+        session.poll_export_dialog();
+        assert!(session.export.dialog_unavailable);
+        assert!(session.export_rx.is_none());
+        // Cancelled returns to idle with no dispatch.
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let key2 = ExportDialogKey {
+            epoch: session.epoch,
+            target: (5, 20),
+            request_id: 2,
+            media_source: Some(source),
+        };
+        session.export_dialog_seq = 2;
+        session.export_dialog = Some(ExportDialog { rx: rx2, key: key2 });
+        tx2.send(DialogResult::Cancelled).unwrap();
+        session.poll_export_dialog();
+        assert!(session.export_rx.is_none());
+        assert_eq!(session.export.status, "");
+    }
+    #[test]
+    fn save_to_downloads_auto_renames_existing_name() {
+        let (mut session, source, data) = media_save_session();
+        let dl = tempfile::tempdir().unwrap();
+        let dl_path = dl.path().to_path_buf();
+        session.downloads_dir_override = Some(dl_path.clone());
+        std::fs::write(dl_path.join("voice.ogg"), b"old").unwrap();
+        session.save_to_downloads();
+        assert!(
+            session.export_rx.is_some(),
+            "Save to Downloads must start a worker"
+        );
+        drain_export_worker(&mut session);
+        assert!(session.export_rx.is_none());
+        assert_eq!(std::fs::read(dl_path.join("voice (1).ogg")).unwrap(), data);
+        // The pre-existing file is never overwritten.
+        assert_eq!(std::fs::read(dl_path.join("voice.ogg")).unwrap(), b"old");
+        assert_eq!(session.export.status, "Saved as voice (1).ogg");
+        // `source` is bound to keep the helper's fixture alive; used only in the media path.
+        let _ = source;
     }
     /// Build the correlated `fzmd` reply extra plus a success reply for the most recent send.
     fn finish_media_send(session: &mut TelegramSession, fake: &FakeClient) {

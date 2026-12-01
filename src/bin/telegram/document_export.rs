@@ -8,10 +8,6 @@
 //! # Scope
 //! This is a backend-style deliverable. The session wires the primitives here; the
 //! next step adds the native Save/Choose-folder dialogs and the Downloads resolver.
-//! Public items that are not yet wired by the session (e.g. the "save to a folder"
-//! entry mode) are intentionally kept warning-free until that wiring lands.
-#![allow(dead_code)]
-
 use std::{
     fs::File,
     io::{self, Read, Write},
