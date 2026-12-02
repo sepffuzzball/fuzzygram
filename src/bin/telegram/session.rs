@@ -2321,6 +2321,20 @@ enum StoryReplyKind {
     GetStory(i64, i32),
     /// A `downloadFile` request for the given file id, routed outside the download manager.
     Download(i32),
+    /// A `canPostStory` request (D4) for the own chat.
+    CanPost,
+    /// A `postStory` request (D4).
+    Post,
+    /// A `getStoryInteractions` request (D4); the sole field is the story id.
+    GetInteractions(i32),
+    /// A `deleteStory` request (D4); the tuple is the `(poster_chat_id, story_id)` it targets,
+    /// so an `ok` reply can remove the story locally and an `error` reply can surface a notice.
+    Delete(i64, i32),
+    /// A `getChatArchivedStories` request (D4); the sole field is the `from_story_id`.
+    Archive(i32),
+    /// A `createPrivateChat` request resolving the own Saved Messages chat for the story
+    /// strip/compose (D4).
+    CreateOwnChat,
 }
 
 /// The open story viewer, independent of the currently selected chat (a chat switch
@@ -2335,6 +2349,9 @@ struct StoryViewer {
     pos: usize,
     /// Whether auto-advance is paused.
     paused: bool,
+    /// Whether an overlay (Viewers window or Delete confirm) is the reason auto-advance is
+    /// currently paused, so closing that overlay does not override a manual pause/resume.
+    overlay_paused: bool,
     /// The wall-clock instant the current story started, for the auto-advance timer.
     started_at: Instant,
     /// When the viewer was paused, if currently paused. Used to shift `started_at`
@@ -2392,6 +2409,137 @@ struct StoryMedia {
     requested: bool,
     /// The local path once the download completed.
     path: Option<std::path::PathBuf>,
+}
+
+/// The privacy choice in the story compose window, mirroring [`stories::StoryPrivacy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StoryComposePrivacy {
+    Everyone,
+    Contacts,
+    CloseFriends,
+    SelectedUsers,
+}
+
+impl StoryComposePrivacy {
+    /// Convert to the request-side [`stories::StoryPrivacy`] for a post. The compose UI
+    /// never selects exceptions, so `except_user_ids` is always empty for Everyone/Contacts.
+    fn to_story_privacy(self, selected: &BTreeSet<i64>) -> stories::StoryPrivacy {
+        match self {
+            StoryComposePrivacy::Everyone => stories::StoryPrivacy::Everyone {
+                except_user_ids: vec![],
+            },
+            StoryComposePrivacy::Contacts => stories::StoryPrivacy::Contacts {
+                except_user_ids: vec![],
+            },
+            StoryComposePrivacy::CloseFriends => stories::StoryPrivacy::CloseFriends,
+            StoryComposePrivacy::SelectedUsers => stories::StoryPrivacy::SelectedUsers {
+                user_ids: selected.iter().copied().collect(),
+            },
+        }
+    }
+}
+
+/// The editable state of the "Post story" compose window.
+struct StoryCompose {
+    /// The chosen local file path, if a file was successfully picked.
+    path: Option<PathBuf>,
+    /// Whether the chosen file is a video. `None` = no valid file chosen yet (`false` =
+    /// photo, `true` = video).
+    is_video: Option<bool>,
+    /// Probed video duration (seconds) when `is_video` is `true`.
+    duration: Option<f64>,
+    /// A validation message from the last pick/probe ("Unsupported file", ...), if any.
+    media_error: Option<String>,
+    /// A transient compose notice, generic server-free text (never a raw TDLib error).
+    /// The compose window closes on dispatch, so own-story post outcomes surface as a
+    /// transient forward notice instead; this field is kept for in-compose validation hints.
+    notice: Option<String>,
+    /// A pending native file-picker result, polled each frame (never blocks the UI).
+    picker_rx: Option<mpsc::Receiver<save_dialog::DialogResult>>,
+    /// The caption field (plain text).
+    caption: String,
+    /// The chosen privacy.
+    privacy: StoryComposePrivacy,
+    /// The selected user ids for the Selected-people privacy.
+    selected: BTreeSet<i64>,
+    /// The search filter text for the Selected-people checklist.
+    selected_query: String,
+    /// The active period (seconds).
+    active_period: i32,
+}
+
+impl StoryCompose {
+    fn new() -> Self {
+        Self {
+            path: None,
+            is_video: None,
+            duration: None,
+            media_error: None,
+            notice: None,
+            picker_rx: None,
+            caption: String::new(),
+            privacy: StoryComposePrivacy::Everyone,
+            selected: BTreeSet::new(),
+            selected_query: String::new(),
+            active_period: 86_400,
+        }
+    }
+    /// Whether a pickable media is valid enough to show the Post button as usable.
+    fn media_ok(&self) -> bool {
+        match (self.path.as_ref(), self.is_video, self.duration) {
+            (Some(_), Some(false), _) => true,
+            (Some(_), Some(true), Some(d)) => (0.0..=60.0).contains(&d),
+            _ => false,
+        }
+    }
+    /// Whether the current selection can be posted. Fails closed: a pending `media_error`
+    /// (unsupported file, unreadable video, or file-picker failure), a missing path, or an
+    /// unset `is_video` are all not postable. When Selected people is chosen, at least one
+    /// user must be selected.
+    fn can_post(&self) -> bool {
+        self.media_error.is_none()
+            && self.media_ok()
+            && match self.privacy {
+                StoryComposePrivacy::SelectedUsers => !self.selected.is_empty(),
+                _ => true,
+            }
+    }
+}
+
+/// The paged Viewers (`getStoryInteractions`) state for an own story.
+struct StoryViewers {
+    /// The story id the panel is open for.
+    story_id: i32,
+    total: i32,
+    next_offset: String,
+    rows: Vec<stories::StoryInteractionRow>,
+    loading: bool,
+}
+
+/// The paged Story archive (`getChatArchivedStories`) state for the own chat.
+struct StoryArchive {
+    /// The archive rows (full story objects) loaded so far.
+    rows: Vec<stories::Story>,
+    /// The next `from_story_id` to page from, or 0 when none has been requested yet.
+    next_from: i32,
+    total: i32,
+    loading: bool,
+    /// Whether another page may be requested (cleared on an empty page).
+    has_more: bool,
+}
+
+impl StoryArchive {
+    fn reset(&mut self) {
+        self.rows.clear();
+        self.next_from = 0;
+        self.total = 0;
+        self.loading = false;
+        self.has_more = false;
+    }
+    /// The last loaded story id, if any (used as the next `from_story_id`).
+    fn last_story_id(&self) -> Option<i32> {
+        self.rows.last().map(|s| s.id)
+    }
 }
 
 /// A full connected session: the client plus UI-managed state.
@@ -3289,6 +3437,27 @@ pub struct TelegramSession {
     /// outside the user-visible download manager so a story never pollutes the Downloads
     /// panel. Cleared on auth/account reset.
     story_media: HashMap<i32, StoryMedia>,
+    // ---- D4: own-story posting / interactions / archive ----
+    /// The own chat (Saved Messages) id used for story posting. Equal to the account user
+    /// id in TDLib; `None` until the identity is known.
+    story_own_chat_id: Option<i64>,
+    /// Whether a `createPrivateChat` resolving the own Saved Messages chat is in flight, so
+    /// the same request is never issued twice.
+    story_own_chat_pending: bool,
+    /// The story compose window, or `None` when closed.
+    story_compose: Option<StoryCompose>,
+    /// Whether a `postStory` request is currently in flight (disables the Post/Cancel
+    /// actions and keeps the button labelled "Posting story...").
+    story_post_in_flight: bool,
+    /// The own-story viewers (`getStoryInteractions`) panel, or `None` when closed.
+    story_viewers: Option<StoryViewers>,
+    /// Whether the story archive window is open.
+    story_archive_open: bool,
+    /// The paged story archive (`getChatArchivedStories`) state.
+    story_archive: StoryArchive,
+    /// The `(poster_chat_id, story_id)` awaiting delete confirmation from the own-story
+    /// viewer, or `None` when no confirm dialog is open.
+    story_delete_confirm: Option<(i64, i32)>,
     /// Sender for background media-file classification; cloned per spawned batch.
     classify_tx: mpsc::Sender<MediaClassifyResult>,
     /// Receiver drained once per frame in `poll()`. Results are staged into the draft only
@@ -3692,6 +3861,20 @@ impl TelegramSession {
             story_video: None,
             story_video_source: None,
             story_media: HashMap::new(),
+            story_own_chat_id: None,
+            story_own_chat_pending: false,
+            story_compose: None,
+            story_post_in_flight: false,
+            story_viewers: None,
+            story_archive_open: false,
+            story_archive: StoryArchive {
+                rows: Vec::new(),
+                next_from: 0,
+                total: 0,
+                loading: false,
+                has_more: false,
+            },
+            story_delete_confirm: None,
             classify_tx,
             classify_rx,
             classify_in_flight: 0,
@@ -10261,6 +10444,12 @@ impl TelegramSession {
             // A correlated story reply (loadActiveStories / open / close / reaction /
             // getStory). Exact-correlated by `@extra` token; unmatched are dropped.
             TgEvent::Stories(raw) => self.apply_stories_reply(&raw),
+            // A story we posted succeeded (`updateStoryPostSucceeded`); settle the compose
+            // window and refresh the strip (`loadActiveStories`).
+            TgEvent::StoryPostSucceeded(story) => self.apply_story_post_succeeded(*story),
+            // A story we posted failed (`updateStoryPostFailed`); settle the compose window
+            // with a generic notice (the server error text is never surfaced).
+            TgEvent::StoryPostFailed => self.apply_story_post_failed(),
             // A YouTube player handoff reply (currently unused by the controller, which
             // drives the player entirely via its own process stdout; kept for symmetry).
             TgEvent::YouTube(_raw) => {}
@@ -10474,6 +10663,86 @@ impl TelegramSession {
                 // updateChatActiveStories; nothing is assumed locally.
                 self.story_reply.remove(&extra);
             }
+            // -------- D4: own-story posting / interactions / archive / delete --------
+            StoryReplyKind::CanPost => {
+                // The `canPostStory` result gates the compose window. An `ok` result opens
+                // it; any other result (Premium/Booost/limit) or an error surfaces a transient
+                // forward notice, never a persistent strip label.
+                let result = stories::CanPostStory::parse(&v);
+                if result.is_ok() {
+                    self.story_compose = Some(StoryCompose::new());
+                } else if let Some(notice) = result.notice() {
+                    self.set_forward_notice(notice);
+                }
+                self.story_reply.remove(&extra);
+            }
+            StoryReplyKind::Post => {
+                // `postStory` returns the temporary story (or `ok`) immediately; the actual
+                // result arrives as `updateStoryPostSucceeded`/`updateStoryPostFailed`. Only a
+                // synchronous error is user-visible (the compose window already closed), and a
+                // non-error reply does nothing user-visible.
+                if is_error {
+                    self.story_post_in_flight = false;
+                    self.set_forward_notice("Couldn't post the story");
+                }
+                self.story_reply.remove(&extra);
+            }
+            StoryReplyKind::GetInteractions(story_id) => {
+                if !is_error
+                    && let Some(page) = stories::parse_story_interactions(&v)
+                    && let Some(viewers) = self.story_viewers.as_mut()
+                    && viewers.story_id == story_id
+                {
+                    viewers.total = page.total_count;
+                    // Replace rather than append: a re-open resets the page, and a duplicate
+                    // row at the boundary is avoided by keying on the (already-loaded) actor.
+                    for row in page.rows {
+                        if !viewers.rows.contains(&row) {
+                            viewers.rows.push(row);
+                        }
+                    }
+                    viewers.next_offset = page.next_offset;
+                }
+                if let Some(viewers) = self.story_viewers.as_mut() {
+                    viewers.loading = false;
+                }
+                self.story_reply.remove(&extra);
+            }
+            StoryReplyKind::Delete(poster_chat_id, story_id) => {
+                // `deleteStory` returns `ok`: remove the story locally through the existing
+                // deleted-stories path, so the strip/viewer drop it immediately. An `error`
+                // reply surfaces a transient notice (never a raw server text).
+                if is_error {
+                    self.set_forward_notice("Couldn't delete the story");
+                } else {
+                    self.apply_story_deleted(poster_chat_id, story_id);
+                }
+                self.story_reply.remove(&extra);
+            }
+            StoryReplyKind::Archive(_from_story_id) => {
+                self.story_archive.loading = false;
+                if !is_error && let Some(page) = stories::parse_story_archive(&v) {
+                    self.story_archive.total = page.total_count;
+                    let has_stories = !page.stories.is_empty();
+                    for story in page.stories {
+                        if !self.story_archive.rows.iter().any(|s| s.id == story.id) {
+                            self.story_archive.rows.push(story);
+                        }
+                    }
+                    self.story_archive.next_from = self.story_archive.last_story_id().unwrap_or(0);
+                    // No stories on a page means the archive is exhausted.
+                    self.story_archive.has_more = has_stories;
+                } else if is_error {
+                    self.story_archive.has_more = false;
+                }
+                self.story_reply.remove(&extra);
+            }
+            StoryReplyKind::CreateOwnChat => {
+                // The own Saved Messages chat id is the account user id and is already known;
+                // the `createPrivateChat` reply only confirms TDLib has the chat object.
+                self.story_own_chat_pending = false;
+                self.story_reply.remove(&extra);
+            }
         }
     }
 
@@ -10489,6 +10758,754 @@ impl TelegramSession {
         self.story_media.clear();
         self.stories_loaded = false;
         self.story_reply.clear();
+        // D4: drop the own-story compose/viewers/archive panes and the own-chat resolve
+        // flag so a fresh account re-resolves the own Saved Messages chat.
+        self.story_compose = None;
+        self.story_post_in_flight = false;
+        self.story_viewers = None;
+        self.story_archive_open = false;
+        self.story_archive.reset();
+        self.story_own_chat_id = None;
+        self.story_own_chat_pending = false;
+        self.story_delete_confirm = None;
+    }
+
+    // ---------------------------------------------------------------- D4: own-story posting / interactions / archive
+
+    /// The own chat (Saved Messages) id for story posting. Equal to the account user id in
+    /// TDLib; `None` until the identity is known.
+    fn story_own_chat(&self) -> Option<i64> {
+        self.story_own_chat_id.or_else(|| self.self_user_id())
+    }
+
+    /// Ensure the own Saved Messages chat is known to TDLib (issuing `createPrivateChat`
+    /// once if it is not yet in the chat list), then return its id. The reply correlates on
+    /// the `fzys` lane; the strip/compose can proceed with the id even before it returns.
+    fn ensure_own_chat(&mut self) -> Option<i64> {
+        let id = self.self_user_id()?;
+        self.story_own_chat_id = Some(id);
+        if !self.state.chats.contains_key(&id) && !self.story_own_chat_pending {
+            let extra = self.fresh_story_extra();
+            self.story_reply
+                .insert(extra.clone(), StoryReplyKind::CreateOwnChat);
+            self.story_own_chat_pending = true;
+            self.client
+                .send(stories::create_private_chat_request(&extra, id));
+        }
+        Some(id)
+    }
+
+    /// Open the story compose window by asking `canPostStory`; the reply decides whether it
+    /// opens (Ok) or a notice is shown (Premium/Booost/limit). No-op while a compose window
+    /// is open or a `canPostStory` is already in flight.
+    fn open_story_compose(&mut self) {
+        if self.story_compose.is_some() {
+            return;
+        }
+        if self
+            .story_reply
+            .values()
+            .any(|k| matches!(k, StoryReplyKind::CanPost))
+        {
+            return;
+        }
+        let Some(chat_id) = self.ensure_own_chat() else {
+            return;
+        };
+        let extra = self.fresh_story_extra();
+        self.story_reply
+            .insert(extra.clone(), StoryReplyKind::CanPost);
+        self.client
+            .send(stories::can_post_story_request(&extra, chat_id));
+    }
+
+    /// A posted story succeeded (`updateStoryPostSucceeded`): cache it, settle the in-flight
+    /// flag, ensure the compose window stays closed and show a transient success notice.
+    fn apply_story_post_succeeded(&mut self, story: stories::Story) {
+        self.story_post_in_flight = false;
+        self.stories.apply_story(story);
+        self.story_compose = None;
+        self.set_forward_notice("Story posted");
+        self.request_load_active_stories();
+    }
+
+    /// A posted story failed (`updateStoryPostFailed` or an error `postStory` reply): settle
+    /// the in-flight flag and surface a generic transient notice (never a raw server text).
+    fn apply_story_post_failed(&mut self) {
+        self.story_post_in_flight = false;
+        self.set_forward_notice("Couldn't post the story");
+    }
+
+    /// Send the `postStory` request from the compose window's current selection. Refuses to
+    /// send unless `can_post()` is true (the disabled button alone is never trusted), so a
+    /// Selected-people post with no selection sends nothing. On dispatch the compose window
+    /// closes and a transient "Posting story..." notice is shown; the outcome arrives as
+    /// `updateStoryPostSucceeded`/`updateStoryPostFailed` (or a synchronous error reply).
+    fn post_story(&mut self) {
+        let Some(chat_id) = self.ensure_own_chat() else {
+            return;
+        };
+        let Some(compose) = self.story_compose.as_ref() else {
+            return;
+        };
+        if !compose.can_post() {
+            return;
+        }
+        let media = match (compose.path.as_ref(), compose.is_video, compose.duration) {
+            (Some(path), Some(false), _) => stories::StoryPostMedia::Photo { path: path.clone() },
+            (Some(path), Some(true), Some(d)) => stories::StoryPostMedia::Video {
+                path: path.clone(),
+                duration_secs: d,
+            },
+            _ => return,
+        };
+        let caption = compose.caption.clone();
+        let privacy = compose.privacy.to_story_privacy(&compose.selected);
+        let active_period = compose.active_period;
+        let extra = self.fresh_story_extra();
+        self.story_reply.insert(extra.clone(), StoryReplyKind::Post);
+        self.story_post_in_flight = true;
+        self.client.send(stories::post_story_request(
+            &extra,
+            chat_id,
+            &media,
+            &caption,
+            &privacy,
+            active_period,
+        ));
+        // Close the compose and surface the transient posting notice.
+        self.story_compose = None;
+        self.set_forward_notice("Posting story...");
+    }
+
+    /// Validate a picked file for a story and stage it in the compose window. Photos must be
+    /// JPG/PNG/WebP; videos MP4/MOV/WebM and no longer than 60s (probed via `ffprobe`). The
+    /// file is referenced directly (never copied to a temp file).
+    fn accept_story_pick(&mut self, path: PathBuf) {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase());
+        let Some(compose) = self.story_compose.as_mut() else {
+            return;
+        };
+        compose.media_error = None;
+        compose.path = Some(path.clone());
+        match ext.as_deref() {
+            Some("jpg" | "jpeg" | "png" | "webp") => {
+                compose.is_video = Some(false);
+                compose.duration = None;
+            }
+            Some("mp4" | "mov" | "webm") => {
+                compose.is_video = Some(true);
+                let d = super::video_note_record::duration_from_file(&path);
+                match d {
+                    Some(d) if d > 60.0 => {
+                        compose.duration = Some(d);
+                        compose.media_error =
+                            Some("Videos over 60 seconds can't be posted".to_string());
+                    }
+                    Some(d) => {
+                        compose.duration = Some(d);
+                    }
+                    None => {
+                        // ffprobe missing/unreadable: the clip is not postable until the user
+                        // picks a readable file (media_error keeps can_post() false).
+                        compose.duration = None;
+                        compose.media_error = Some("Couldn't read the video".to_string());
+                    }
+                }
+            }
+            _ => {
+                compose.is_video = None;
+                compose.media_error = Some("Unsupported file".to_string());
+            }
+        }
+    }
+
+    /// Open the own-story viewers panel for `story_id`, issuing the first `getStoryInteractions`.
+    fn open_story_viewers(&mut self, story_id: i32) {
+        if self
+            .story_reply
+            .values()
+            .any(|k| matches!(k, StoryReplyKind::GetInteractions(id) if *id == story_id))
+        {
+            return;
+        }
+        self.story_viewers = Some(StoryViewers {
+            story_id,
+            total: 0,
+            next_offset: String::new(),
+            rows: Vec::new(),
+            loading: true,
+        });
+        let extra = self.fresh_story_extra();
+        self.story_reply
+            .insert(extra.clone(), StoryReplyKind::GetInteractions(story_id));
+        self.client.send(stories::get_story_interactions_request(
+            &extra, story_id, "", 50,
+        ));
+    }
+
+    /// Request the next viewers page from the current `next_offset`.
+    fn story_viewers_more(&mut self) {
+        let Some(viewers) = self.story_viewers.as_ref() else {
+            return;
+        };
+        if viewers.loading || viewers.next_offset.is_empty() {
+            return;
+        }
+        let story_id = viewers.story_id;
+        let next_offset = viewers.next_offset.clone();
+        let extra = self.fresh_story_extra();
+        self.story_reply
+            .insert(extra.clone(), StoryReplyKind::GetInteractions(story_id));
+        self.client.send(stories::get_story_interactions_request(
+            &extra,
+            story_id,
+            &next_offset,
+            50,
+        ));
+        if let Some(v) = self.story_viewers.as_mut() {
+            v.loading = true;
+        }
+    }
+
+    /// Send `deleteStory` for an own story (after the confirm dialog). The reply carries the
+    /// `(poster_chat_id, story_id)` so an `ok` reply removes it locally and an `error` reply
+    /// surfaces a notice.
+    fn delete_own_story(&mut self, poster_chat_id: i64, story_id: i32) {
+        let extra = self.fresh_story_extra();
+        self.story_reply.insert(
+            extra.clone(),
+            StoryReplyKind::Delete(poster_chat_id, story_id),
+        );
+        self.client.send(stories::delete_story_request(
+            &extra,
+            poster_chat_id,
+            story_id,
+        ));
+    }
+
+    /// Resolve the pending delete-confirm dialog. `true` sends `deleteStory`; `false` (or a
+    /// window close) cancels and sends nothing. Always clears the dialog.
+    fn story_delete_confirm_resolve(&mut self, confirm: bool) {
+        if let Some((poster_chat_id, story_id)) = self.story_delete_confirm {
+            if confirm {
+                self.delete_own_story(poster_chat_id, story_id);
+            }
+            self.story_delete_confirm = None;
+        }
+    }
+
+    /// Open the story archive window and request the first page.
+    fn open_story_archive(&mut self) {
+        self.story_archive_open = true;
+        if self.story_archive.rows.is_empty() && !self.story_archive.loading {
+            self.story_archive_from(0);
+        }
+    }
+
+    /// Request an archive page starting at `from_story_id` (0 = newest first).
+    fn story_archive_from(&mut self, from_story_id: i32) {
+        let Some(chat_id) = self.ensure_own_chat() else {
+            return;
+        };
+        let extra = self.fresh_story_extra();
+        self.story_reply
+            .insert(extra.clone(), StoryReplyKind::Archive(from_story_id));
+        self.story_archive.loading = true;
+        self.client.send(stories::get_chat_archived_stories_request(
+            &extra,
+            chat_id,
+            from_story_id,
+            30,
+        ));
+    }
+
+    /// Request the next (older) archive page.
+    fn story_archive_more(&mut self) {
+        if self.story_archive.loading || !self.story_archive.has_more {
+            return;
+        }
+        let from = self.story_archive.next_from;
+        self.story_archive_from(from);
+    }
+
+    /// A short title for a chat, used in the own-story viewers/archive lists.
+    fn story_chat_title(&self, id: i64) -> String {
+        self.state
+            .chats
+            .get(&id)
+            .map(|c| c.title.clone())
+            .unwrap_or_else(|| format!("#{id}"))
+    }
+
+    /// The private user chats selectable for the Selected-people story privacy, as
+    /// `(user_id, display name)`. Built only from chats whose kind is `Private` (never from
+    /// `state.users` alone), using the peer user id; the account's own user and any bots
+    /// (`UserKind::Bot`/`RestrictedBot`) are excluded. Sorted by display name.
+    fn story_selectable_users(&self) -> Vec<(i64, String)> {
+        let self_id = self.self_user_id();
+        let mut users: Vec<(i64, String)> = self
+            .state
+            .chats
+            .values()
+            .filter(|c| matches!(c.kind, ChatKind::Private))
+            .filter_map(|c| c.user_id.map(|uid| (uid, c)))
+            .filter(|(uid, _)| *uid != self_id.unwrap_or(i64::MIN))
+            .filter(|(uid, _)| {
+                !self
+                    .state
+                    .users
+                    .get(uid)
+                    .is_some_and(|u| matches!(u.kind, UserKind::Bot | UserKind::RestrictedBot))
+            })
+            .map(|(uid, c)| {
+                let name = self
+                    .state
+                    .users
+                    .get(&uid)
+                    .map(|u| u.name.clone())
+                    .or_else(|| Some(c.title.clone()))
+                    .unwrap_or_else(|| format!("#{uid}"));
+                (uid, name)
+            })
+            .collect();
+        users.sort_by(|a, b| a.1.cmp(&b.1));
+        users
+    }
+
+    /// The main-list active-story strip entries as `(chat_id, label)`, with the own account's
+    /// chat pinned first and labelled "Your story"; all other entries keep their truncated
+    /// chat title. Pure ordering/label extraction for `story_strip_ui` and its tests.
+    fn story_strip_entries(&self) -> Vec<(i64, String)> {
+        let own = self.story_own_chat();
+        let mut entries: Vec<(i64, String)> = self
+            .active_story_chats()
+            .into_iter()
+            .map(|chat_id| {
+                let is_own = own == Some(chat_id);
+                let label = if is_own {
+                    "Your story".to_string()
+                } else {
+                    let title = self
+                        .state
+                        .chats
+                        .get(&chat_id)
+                        .map(|c| c.title.clone())
+                        .unwrap_or_else(|| format!("#{chat_id}"));
+                    story_strip_label(&title)
+                };
+                (chat_id, label)
+            })
+            .collect();
+        // The own chat's story is always pinned first so it is never buried among other chats.
+        if let Some(pos) = entries
+            .iter()
+            .position(|(c, _)| *c == own.unwrap_or(i64::MIN))
+        {
+            let entry = entries.remove(pos);
+            entries.insert(0, entry);
+        }
+        entries
+    }
+
+    /// Whether the own-story viewer should show the Like, Reply, Viewers and Delete controls
+    /// for `(chat_id, story_id)`, as `(show_like, show_reply, show_viewers, show_delete)`.
+    /// An own story cannot be liked or replied-to (the owner already knows the audience), so
+    /// those are hidden; Viewers/Delete appear only when the parsed flags allow. Fails closed
+    /// (flags missing -> hidden).
+    fn story_own_controls(&self, chat_id: i64, story_id: i32) -> (bool, bool, bool, bool) {
+        let is_own = self.story_own_chat() == Some(chat_id);
+        let story = self.stories.story(chat_id, story_id);
+        let can_get = story.is_some_and(|s| s.can_get_interactions);
+        let can_delete = story.is_some_and(|s| s.can_be_deleted);
+        (
+            !is_own,
+            !is_own && self.story_reply_allowed(chat_id, story_id),
+            is_own && can_get,
+            is_own && can_delete,
+        )
+    }
+
+    /// Kick off a native file picker for the story compose window, filtered to images and
+    /// short videos. No-op if one is already open. Returns immediately; the result is polled
+    /// each frame and never blocks the UI.
+    fn story_compose_pick(&mut self) {
+        let start_dir = self.downloads_dir();
+        let Some(compose) = self.story_compose.as_mut() else {
+            return;
+        };
+        if compose.picker_rx.is_some() {
+            return;
+        }
+        let rx = save_dialog::pick_file(
+            start_dir,
+            "Media",
+            &["jpg", "jpeg", "png", "webp", "mp4", "mov", "webm"],
+        );
+        compose.picker_rx = Some(rx);
+    }
+
+    /// The "Post story" compose window. Validates the picked media, edits the caption,
+    /// privacy and active period, and posts via `postStory`. Never creates a temp file; the
+    /// user's file is referenced directly. Premium-only active-period choices are hidden for
+    /// a non-premium account (only 24h is offered).
+    fn story_compose_ui(&mut self, ctx: &egui::Context) {
+        if self.story_compose.is_none() {
+            return;
+        }
+        // Drain any completed native file picker (never block the UI thread).
+        let mut picked: Option<PathBuf> = None;
+        let mut clear_rx = false;
+        let mut unavailable = false;
+        if let Some(rx) = self
+            .story_compose
+            .as_ref()
+            .and_then(|c| c.picker_rx.as_ref())
+        {
+            match rx.try_recv() {
+                Ok(save_dialog::DialogResult::Picked(path)) => {
+                    picked = Some(path);
+                    clear_rx = true;
+                }
+                Ok(save_dialog::DialogResult::Cancelled) => clear_rx = true,
+                Ok(save_dialog::DialogResult::Unavailable) => {
+                    unavailable = true;
+                    clear_rx = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => clear_rx = true,
+            }
+        }
+        if clear_rx {
+            self.story_compose.as_mut().unwrap().picker_rx = None;
+        }
+        if unavailable {
+            self.story_compose.as_mut().unwrap().media_error =
+                Some("File picker unavailable".to_string());
+        }
+        if let Some(path) = picked {
+            self.accept_story_pick(path);
+        }
+
+        let mut open = true;
+        let mut cancel = false;
+        let mut post = false;
+        let premium = self
+            .self_profile
+            .as_ref()
+            .map(|p| p.is_premium)
+            .unwrap_or(false);
+        let users = self.story_selectable_users();
+
+        egui::Window::new("Post story")
+            .id(egui::Id::new("story-compose"))
+            .open(&mut open)
+            .resizable(true)
+            .default_width(440.0)
+            .default_height(420.0)
+            .show(ctx, |ui| {
+                // Media row.
+                ui.horizontal(|ui| {
+                    if ui.button("Choose photo/video").clicked() {
+                        self.story_compose_pick();
+                    }
+                    let label = match self.story_compose.as_ref().and_then(|c| c.path.as_ref()) {
+                        Some(p) => p
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| p.display().to_string()),
+                        None => "No file chosen".to_string(),
+                    };
+                    ui.label(label);
+                });
+                if let Some(err) = self
+                    .story_compose
+                    .as_ref()
+                    .and_then(|c| c.media_error.as_ref())
+                    .cloned()
+                {
+                    ui.colored_label(self.palette.error, err);
+                }
+                ui.add_space(4.0);
+                // Caption.
+                {
+                    let compose = self.story_compose.as_mut().unwrap();
+                    ui.add(
+                        egui::TextEdit::multiline(&mut compose.caption)
+                            .desired_rows(2)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("Write a caption..."),
+                    );
+                }
+                ui.add_space(4.0);
+                // Privacy.
+                ui.label("Who can see it?");
+                let initial_privacy = self
+                    .story_compose
+                    .as_ref()
+                    .map(|c| c.privacy)
+                    .unwrap_or(StoryComposePrivacy::Everyone);
+                let mut privacy = initial_privacy;
+                for (kind, label) in [
+                    (StoryComposePrivacy::Everyone, "Everyone"),
+                    (StoryComposePrivacy::Contacts, "Contacts"),
+                    (StoryComposePrivacy::CloseFriends, "Close friends"),
+                    (StoryComposePrivacy::SelectedUsers, "Selected people"),
+                ] {
+                    ui.radio_value(&mut privacy, kind, label);
+                }
+                if privacy != initial_privacy {
+                    self.story_compose.as_mut().unwrap().privacy = privacy;
+                }
+                if privacy == StoryComposePrivacy::SelectedUsers {
+                    let mut query = self
+                        .story_compose
+                        .as_ref()
+                        .map(|c| c.selected_query.clone())
+                        .unwrap_or_default();
+                    ui.add(
+                        egui::TextEdit::singleline(&mut query)
+                            .hint_text("Search people...")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if query != self.story_compose.as_ref().unwrap().selected_query {
+                        self.story_compose.as_mut().unwrap().selected_query = query.clone();
+                    }
+                    let lq = query.to_lowercase();
+                    for (id, name) in &users {
+                        if !lq.is_empty() && !name.to_lowercase().contains(&lq) {
+                            continue;
+                        }
+                        let mut sel = self.story_compose.as_ref().unwrap().selected.contains(id);
+                        if ui.checkbox(&mut sel, name).changed() {
+                            let compose = self.story_compose.as_mut().unwrap();
+                            if sel {
+                                compose.selected.insert(*id);
+                            } else {
+                                compose.selected.remove(id);
+                            }
+                        }
+                    }
+                }
+                ui.add_space(4.0);
+                // Active period.
+                ui.label("Shown for");
+                if premium {
+                    let initial_period = self
+                        .story_compose
+                        .as_ref()
+                        .map(|c| c.active_period)
+                        .unwrap_or(86_400);
+                    let mut period = initial_period;
+                    for (secs, label) in [
+                        (21_600, "6 hours"),
+                        (43_200, "12 hours"),
+                        (86_400, "24 hours"),
+                        (172_800, "48 hours"),
+                    ] {
+                        ui.radio_value(&mut period, secs, label);
+                    }
+                    if period != initial_period {
+                        self.story_compose.as_mut().unwrap().active_period = period;
+                    }
+                } else {
+                    ui.weak("24 hours");
+                }
+                ui.add_space(6.0);
+                // Post/Cancel.
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                    let can_post = self
+                        .story_compose
+                        .as_ref()
+                        .map(|c| c.can_post())
+                        .unwrap_or(false);
+                    let label = if self.story_post_in_flight {
+                        "Posting story..."
+                    } else {
+                        "Post"
+                    };
+                    if ui
+                        .add_enabled(
+                            can_post && !self.story_post_in_flight,
+                            egui::Button::new(label),
+                        )
+                        .clicked()
+                    {
+                        post = true;
+                    }
+                });
+                if let Some(notice) = self
+                    .story_compose
+                    .as_ref()
+                    .and_then(|c| c.notice.as_ref())
+                    .cloned()
+                {
+                    ui.colored_label(self.palette.accent, notice);
+                }
+                if self.story_post_in_flight {
+                    ui.ctx().request_repaint();
+                }
+            });
+        if cancel || !open {
+            self.story_compose = None;
+            self.story_post_in_flight = false;
+        }
+        if post {
+            self.post_story();
+        }
+    }
+
+    /// The own-story viewers window (`getStoryInteractions`), paged via `next_offset`.
+    fn story_viewers_ui(&mut self, ctx: &egui::Context) {
+        if self.story_viewers.is_none() {
+            return;
+        }
+        let mut open = true;
+        let mut more = false;
+        egui::Window::new("Story viewers")
+            .id(egui::Id::new("story-viewers"))
+            .open(&mut open)
+            .resizable(true)
+            .default_width(360.0)
+            .default_height(440.0)
+            .show(ctx, |ui| {
+                let viewers = self.story_viewers.as_ref().unwrap();
+                ui.label(egui::RichText::new(format!("{} views", viewers.total)).strong());
+                ui.add_space(4.0);
+                if viewers.rows.is_empty() {
+                    if viewers.loading {
+                        ui.weak("Loading...");
+                    } else {
+                        ui.weak("No views yet");
+                    }
+                }
+                for row in &viewers.rows {
+                    let name = match row.actor {
+                        Some(stories::StoryActor::User(uid)) => self.user_display_name(uid),
+                        Some(stories::StoryActor::Chat(cid)) => self.story_chat_title(cid),
+                        None => "Unknown".to_string(),
+                    };
+                    let kind = if row.is_shared {
+                        "Shared"
+                    } else if row.is_liked {
+                        "Liked"
+                    } else {
+                        "Viewed"
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(name);
+                        ui.weak(format!("  {kind}"));
+                    });
+                }
+                if viewers.loading {
+                    ui.weak("Loading...");
+                } else if !viewers.next_offset.is_empty() && ui.button("Load more").clicked() {
+                    more = true;
+                }
+            });
+        if !open {
+            self.story_viewers = None;
+        } else if more {
+            self.story_viewers_more();
+        }
+    }
+
+    /// The story archive window (`getChatArchivedStories`), paged from the newest. An
+    /// archived story can be opened in the full viewer.
+    fn story_archive_ui(&mut self, ctx: &egui::Context) {
+        if !self.story_archive_open {
+            return;
+        }
+        let mut open = true;
+        let mut more = false;
+        let mut open_id: Option<i32> = None;
+        egui::Window::new("Story archive")
+            .id(egui::Id::new("story-archive"))
+            .open(&mut open)
+            .resizable(true)
+            .default_width(380.0)
+            .default_height(480.0)
+            .show(ctx, |ui| {
+                if self.story_archive.rows.is_empty() {
+                    if self.story_archive.loading {
+                        ui.weak("Loading...");
+                    } else {
+                        ui.weak("No archived stories");
+                    }
+                }
+                for story in &self.story_archive.rows {
+                    let date = story_relative_time(story.date);
+                    let kind = match &story.content {
+                        stories::StoryContent::Photo { .. } => "Photo",
+                        stories::StoryContent::Video { .. } => "Video",
+                        stories::StoryContent::Unsupported => "Story",
+                    };
+                    let cap: String = story.caption.chars().take(40).collect();
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{date} - {kind}"));
+                        if !cap.is_empty() {
+                            ui.weak(format!(" - {cap}"));
+                        }
+                        if ui.button("Open").clicked() {
+                            open_id = Some(story.id);
+                        }
+                    });
+                }
+                if self.story_archive.has_more
+                    && !self.story_archive.loading
+                    && ui.button("Load more").clicked()
+                {
+                    more = true;
+                }
+            });
+        if !open {
+            self.story_archive_open = false;
+        } else if more {
+            self.story_archive_more();
+        }
+        if let Some(id) = open_id
+            && let Some(chat_id) = self.ensure_own_chat()
+            && let Some(story) = self.story_archive.rows.iter().find(|s| s.id == id).cloned()
+        {
+            self.stories.apply_story(story);
+            self.open_story_viewer(chat_id, StoryTarget::Story(id));
+        }
+    }
+
+    /// A small confirm dialog before deleting an own story from the own-story viewer.
+    fn story_delete_confirm_ui(&mut self, ctx: &egui::Context) {
+        if self.story_delete_confirm.is_none() {
+            return;
+        }
+        let mut open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+        egui::Window::new("Delete story?")
+            .id(egui::Id::new("story-delete-confirm"))
+            .open(&mut open)
+            .resizable(false)
+            .default_width(280.0)
+            .show(ctx, |ui| {
+                ui.label("Delete this story?");
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Delete").clicked() {
+                        confirm = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if confirm || cancel || !open {
+            self.story_delete_confirm_resolve(confirm);
+        }
     }
 
     /// The `(poster_chat_id, story_id)` currently shown, if the viewer has a valid position.
@@ -10538,6 +11555,7 @@ impl TelegramSession {
             ids,
             pos,
             paused: false,
+            overlay_paused: false,
             started_at: Instant::now(),
             paused_at: None,
             reply_input: String::new(),
@@ -10673,6 +11691,31 @@ impl TelegramSession {
         } else {
             viewer.paused = true;
             viewer.paused_at = Some(now);
+        }
+    }
+
+    /// Synchronize the overlay-driven auto-advance hold with the current overlay state. While
+    /// the Viewers window or the Delete confirm is open, auto-advance is held through the
+    /// existing pause seam (elapsed story time is never counted while the overlay is shown);
+    /// when the overlay closes the hold is released and any manual pause/resume is preserved.
+    fn story_sync_overlay_pause(&mut self, now: Instant) {
+        let overlay = self.story_viewers.is_some() || self.story_delete_confirm.is_some();
+        let Some(viewer) = self.story_viewer.as_ref() else {
+            return;
+        };
+        if overlay {
+            // Open: hold auto-advance, but only if neither the user nor the overlay holds it.
+            if !viewer.paused && !viewer.overlay_paused {
+                self.story_viewer.as_mut().unwrap().overlay_paused = true;
+                self.story_toggle_pause_at(now);
+            }
+        } else if viewer.overlay_paused {
+            // Closed: release our hold. Resume only if we are the one currently holding the
+            // pause, so a manual pause/resume while the overlay was open is left untouched.
+            self.story_viewer.as_mut().unwrap().overlay_paused = false;
+            if self.story_viewer.as_ref().unwrap().paused {
+                self.story_toggle_pause_at(now);
+            }
         }
     }
 
@@ -10832,6 +11875,8 @@ impl TelegramSession {
         if self.story_viewer.is_none() {
             return;
         }
+        // Hold auto-advance while an overlay (Viewers or Delete confirm) is open.
+        self.story_sync_overlay_pause(now);
         let Some((chat_id, story_id)) = self.story_current() else {
             // Out of range (empty list or past the end): the server should not be told to
             // keep a story open; close the viewer.
@@ -10964,17 +12009,45 @@ impl TelegramSession {
 
     /// The main-list active-stories strip, drawn above the chat list. Each entry is an
     /// avatar ringed by its read/unread state; clicking opens the viewer at the first unread
-    /// story. Only rendered for the main list (never archive/hidden/search/discovery).
+    /// story. The own account's story is pinned first and labelled "Your story"; prior to the
+    /// strip sit the "Post story" and "Archive" affordances. Only rendered for the main list
+    /// (never archive/hidden/search/discovery).
     fn story_strip_ui(&mut self, ui: &mut egui::Ui) {
-        let chats = self.active_story_chats();
-        if chats.is_empty() {
-            return;
-        }
+        let entries = self.story_strip_entries();
         let palette = self.palette;
         let mut open_chat: Option<i64> = None;
+        let mut open_compose = false;
+        let mut open_archive = false;
         ui.horizontal(|ui| {
             let size = 44.0;
-            for chat_id in &chats {
+            // "Post story" affordance; the `canPostStory` reply decides whether the compose
+            // window opens (a Premium/limit result surfaces a notice instead).
+            if self.state.auth.is_ready() {
+                ui.vertical(|ui| {
+                    let (rect, resp) =
+                        ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
+                    let center = rect.center();
+                    ui.painter().circle_stroke(
+                        center,
+                        size * 0.46,
+                        egui::Stroke::new(2.0_f32, palette.accent),
+                    );
+                    ui.painter().text(
+                        center,
+                        egui::Align2::CENTER_CENTER,
+                        "+",
+                        egui::FontId::proportional(22.0),
+                        palette.accent,
+                    );
+                    if resp.clicked() {
+                        open_compose = true;
+                    }
+                    ui.add_space(2.0);
+                    ui.label(egui::RichText::new("Post").weak().size(11.0));
+                });
+                ui.add_space(8.0);
+            }
+            for (chat_id, label) in &entries {
                 let unread = self
                     .stories
                     .active_of(*chat_id)
@@ -10993,13 +12066,6 @@ impl TelegramSession {
                 }
                 self.visible_sidebar_avatars
                     .insert(AvatarTarget::Chat(*chat_id));
-                let title = self
-                    .state
-                    .chats
-                    .get(chat_id)
-                    .map(|c| c.title.clone())
-                    .unwrap_or_else(|| format!("#{chat_id}"));
-                let label = story_strip_label(&title);
                 ui.vertical(|ui| {
                     let (rect, resp) =
                         ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
@@ -11019,11 +12085,42 @@ impl TelegramSession {
                         open_chat = Some(*chat_id);
                     }
                     ui.add_space(2.0);
-                    ui.label(egui::RichText::new(&label).weak().size(11.0));
+                    ui.label(egui::RichText::new(label).weak().size(11.0));
                 });
                 ui.add_space(8.0);
             }
+            // The story archive (`getChatArchivedStories`) affordance.
+            if self.state.auth.is_ready() {
+                ui.vertical(|ui| {
+                    let (rect, resp) =
+                        ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
+                    let center = rect.center();
+                    ui.painter().circle_stroke(
+                        center,
+                        size * 0.46,
+                        egui::Stroke::new(2.0_f32, palette.muted),
+                    );
+                    ui.painter().text(
+                        center,
+                        egui::Align2::CENTER_CENTER,
+                        "A",
+                        egui::FontId::proportional(16.0),
+                        palette.muted,
+                    );
+                    if resp.clicked() {
+                        open_archive = true;
+                    }
+                    ui.add_space(2.0);
+                    ui.label(egui::RichText::new("Archive").weak().size(11.0));
+                });
+            }
         });
+        if open_compose {
+            self.open_story_compose();
+        }
+        if open_archive {
+            self.open_story_archive();
+        }
         if let Some(chat_id) = open_chat {
             self.open_story_viewer(chat_id, StoryTarget::FirstUnread);
         }
@@ -11187,8 +12284,11 @@ impl TelegramSession {
                 let paused = viewer.paused;
                 let notice = viewer.notice.clone();
                 let story_id = ids.get(pos).copied();
-                let reply_allowed =
-                    story_id.is_some_and(|sid| self.story_reply_allowed(chat_id, sid));
+                let (show_like, show_reply, show_viewers, show_delete) = match story_id {
+                    Some(sid) => self.story_own_controls(chat_id, sid),
+                    None => (true, false, false, false),
+                };
+                let reply_allowed = show_reply;
                 // Viewer header: the poster chat title plus a relative time from the story
                 // date (UI only; never logged). The title comes from the loaded chat, or the
                 // id as a fallback, and the time from the full story (or its active-list
@@ -11226,7 +12326,24 @@ impl TelegramSession {
                 {
                     ui.add(egui::Label::new(egui::RichText::new(&story.caption).size(14.0)).wrap());
                 }
-                if let Some(story) = story_id.and_then(|sid| self.stories.story(chat_id, sid)) {
+                // Own-story controls: open the interaction viewers and delete the story (only
+                // when the parsed flags allow); for another user's story the Like control is
+                // shown instead. The Reply row is hidden for an own story.
+                if (show_viewers || show_delete)
+                    && let Some(sid) = story_id
+                {
+                    ui.horizontal(|ui| {
+                        if show_viewers && ui.button("Viewers").clicked() {
+                            self.open_story_viewers(sid);
+                        }
+                        if show_delete && ui.button("Delete").clicked() {
+                            self.story_delete_confirm = Some((chat_id, sid));
+                        }
+                    });
+                }
+                if show_like
+                    && let Some(story) = story_id.and_then(|sid| self.stories.story(chat_id, sid))
+                {
                     let liked = story.is_liked();
                     let like_label = if liked { "Liked" } else { "Like" };
                     if ui.button(like_label).clicked() {
@@ -22134,6 +23251,11 @@ impl TelegramSession {
         self.av_viewer_ui(ui.ctx());
         // The full-size story viewer (independent of the selected chat).
         self.story_viewer_ui(ui.ctx());
+        // D4: own-story compose, interaction viewers, archive, and delete-confirm panes.
+        self.story_compose_ui(ui.ctx());
+        self.story_viewers_ui(ui.ctx());
+        self.story_archive_ui(ui.ctx());
+        self.story_delete_confirm_ui(ui.ctx());
     }
     /// Whether the in-chat search bar is shown: toggled open from the header, or kept
     /// visible by an active search (typed query, non-default filter, or results).
@@ -28579,6 +29701,7 @@ mod tests {
             first_name: name.to_string(),
             last_name: String::new(),
             profile_photo_id: None,
+            is_premium: false,
         }
     }
     /// A fake TDLib client: records sent JSON and lets tests inject events. All
@@ -47758,12 +48881,34 @@ mod tests {
         session.open_story_viewer(42, StoryTarget::FirstUnread);
         session.drive_story_viewer(Instant::now());
         assert_eq!(session.story_viewer.as_ref().unwrap().opened_story, Some(6));
+        // Arm the D4 own-story panes too; they must be dropped along with the viewer.
+        session.story_compose = Some(StoryCompose::new());
+        session.story_post_in_flight = true;
+        session.story_viewers = Some(StoryViewers {
+            story_id: 6,
+            total: 0,
+            next_offset: String::new(),
+            rows: Vec::new(),
+            loading: false,
+        });
+        session.story_archive_open = true;
+        session.story_own_chat_id = Some(42);
+        session.story_own_chat_pending = true;
+        session.story_delete_confirm = Some((42, 6));
         // An auth transition out of Ready closes any open viewer and clears every story
         // cache, issuing a `closeStory` for the last-viewed story.
         session.apply(TgEvent::auth(AuthState::LoggingOut));
         assert!(session.story_viewer.is_none());
         assert!(!session.stories_loaded);
         assert_eq!(session.stories.active_chat_count(), 0);
+        // D4 own-story panes and the own-chat resolve flag are also reset.
+        assert!(session.story_compose.is_none());
+        assert!(!session.story_post_in_flight);
+        assert!(session.story_viewers.is_none());
+        assert!(!session.story_archive_open);
+        assert!(session.story_own_chat_id.is_none());
+        assert!(!session.story_own_chat_pending);
+        assert!(session.story_delete_confirm.is_none());
         let closes = handle.sent_bodies_of_type("closeStory");
         assert_eq!(closes.len(), 1);
         assert_eq!(closes[0]["story_poster_chat_id"], 42);
@@ -47836,6 +48981,20 @@ mod tests {
         session.open_story_viewer(42, StoryTarget::FirstUnread);
         session.drive_story_viewer(Instant::now());
         assert_eq!(session.story_viewer.as_ref().unwrap().opened_story, Some(6));
+        // Arm the D4 own-story panes too; they must be dropped along with the viewer.
+        session.story_compose = Some(StoryCompose::new());
+        session.story_post_in_flight = true;
+        session.story_viewers = Some(StoryViewers {
+            story_id: 6,
+            total: 0,
+            next_offset: String::new(),
+            rows: Vec::new(),
+            loading: false,
+        });
+        session.story_archive_open = true;
+        session.story_own_chat_id = Some(42);
+        session.story_own_chat_pending = true;
+        session.story_delete_confirm = Some((42, 6));
         // Switching to a different account re-confirms identity; the reset block that runs
         // `reset_voice`/`reset_video` must also close the story viewer and drop its caches.
         session.pending_me = Some(PendingMe {
@@ -47850,10 +49009,528 @@ mod tests {
         assert!(session.story_viewer.is_none());
         assert!(!session.stories_loaded);
         assert_eq!(session.stories.active_chat_count(), 0);
+        // D4 own-story panes and the own-chat resolve flag are also reset.
+        assert!(session.story_compose.is_none());
+        assert!(!session.story_post_in_flight);
+        assert!(session.story_viewers.is_none());
+        assert!(!session.story_archive_open);
+        assert!(session.story_own_chat_id.is_none());
+        assert!(!session.story_own_chat_pending);
+        assert!(session.story_delete_confirm.is_none());
         let closes = handle.sent_bodies_of_type("closeStory");
         assert_eq!(closes.len(), 1);
         assert_eq!(closes[0]["story_poster_chat_id"], 42);
         assert_eq!(closes[0]["story_id"], 6);
+    }
+
+    /// A full `story` object with the D4 interaction/delete flags set, for own-story tests.
+    fn own_story_raw(
+        poster_chat_id: i64,
+        story_id: i32,
+        can_get: bool,
+        can_delete: bool,
+    ) -> String {
+        serde_json::json!({
+            "@type": "story",
+            "poster_chat_id": poster_chat_id,
+            "id": story_id,
+            "date": 6,
+            "is_being_posted": false,
+            "is_being_edited": false,
+            "is_edited": false,
+            "is_posted_to_chat_page": false,
+            "is_visible_only_for_self": false,
+            "can_be_replied": false,
+            "can_be_deleted": can_delete,
+            "can_get_interactions": can_get,
+            "content": { "@type": "storyContentPhoto", "photo": { "sizes": [ { "type": "a", "width": 100, "height": 80, "photo": { "id": 9 } } ] } },
+            "caption": { "@type": "formattedText", "text": "hi", "entities": [] },
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn d4_open_compose_asks_can_post_and_opens_on_ok() {
+        let (mut session, handle) = story_session();
+        session.open_story_compose();
+        // The compose window stays closed until `canPostStory` reports Ok.
+        assert!(session.story_compose.is_none());
+        let can = handle.sent_bodies_of_type("canPostStory");
+        assert_eq!(can.len(), 1);
+        assert_eq!(can[0]["chat_id"], 7);
+        let extra = handle.last_extra_of_type("canPostStory").unwrap();
+        assert!(extra.starts_with("fzys"));
+        // An `ok` result opens the compose window.
+        apply_raw(
+            &mut session,
+            &format!(r#"{{"@type":"canPostStoryResultOk","@extra":"{extra}","story_count":4}}"#),
+        );
+        assert!(session.story_compose.is_some());
+    }
+
+    #[test]
+    fn d4_can_post_premium_needed_shows_notice_and_no_compose() {
+        let (mut session, handle) = story_session();
+        session.open_story_compose();
+        let extra = handle.last_extra_of_type("canPostStory").unwrap();
+        apply_raw(
+            &mut session,
+            &format!(r#"{{"@type":"canPostStoryResultPremiumNeeded","@extra":"{extra}"}}"#),
+        );
+        assert!(session.story_compose.is_none());
+        let (notice, _) = session.forward_notice.as_ref().expect("notice set");
+        assert_eq!(notice, "Posting stories needs Telegram Premium");
+    }
+
+    #[test]
+    fn d4_post_story_sends_request_and_settles_on_success() {
+        let (mut session, handle) = story_session();
+        session.open_story_compose();
+        let extra = handle.last_extra_of_type("canPostStory").unwrap();
+        apply_raw(
+            &mut session,
+            &format!(r#"{{"@type":"canPostStoryResultOk","@extra":"{extra}","story_count":1}}"#),
+        );
+        assert!(session.story_compose.is_some());
+        // Stage a photo and post.
+        let compose = session.story_compose.as_mut().unwrap();
+        compose.path = Some(PathBuf::from("/tmp/cat.jpg"));
+        compose.is_video = Some(false);
+        compose.caption = "hello".to_string();
+        session.post_story();
+        let posts = handle.sent_bodies_of_type("postStory");
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0]["chat_id"], 7);
+        assert_eq!(posts[0]["content"]["@type"], "inputStoryContentPhoto");
+        assert_eq!(posts[0]["content"]["photo"]["path"], "/tmp/cat.jpg");
+        assert_eq!(posts[0]["caption"]["text"], "hello");
+        assert_eq!(
+            posts[0]["privacy_settings"]["@type"],
+            "storyPrivacySettingsEveryone"
+        );
+        assert_eq!(posts[0]["active_period"], 86_400);
+        assert!(session.story_post_in_flight);
+        // The compose window closes on dispatch and a transient posting notice is shown.
+        assert!(session.story_compose.is_none());
+        let (notice, _) = session.forward_notice.as_ref().expect("notice set");
+        assert_eq!(notice, "Posting story...");
+        // The success update settles the flag and surfaces the success notice.
+        apply_raw(
+            &mut session,
+            &format!(
+                r#"{{"@type":"updateStoryPostSucceeded","story":{},"old_story_id":0}}"#,
+                own_story_raw(7, 5, true, true)
+            ),
+        );
+        assert!(!session.story_post_in_flight);
+        let (notice, _) = session.forward_notice.as_ref().expect("notice set");
+        assert_eq!(notice, "Story posted");
+    }
+
+    #[test]
+    fn d4_post_failure_shows_generic_notice() {
+        let (mut session, handle) = story_session();
+        session.open_story_compose();
+        let extra = handle.last_extra_of_type("canPostStory").unwrap();
+        apply_raw(
+            &mut session,
+            &format!(r#"{{"@type":"canPostStoryResultOk","@extra":"{extra}","story_count":1}}"#),
+        );
+        let compose = session.story_compose.as_mut().unwrap();
+        compose.path = Some(PathBuf::from("/tmp/cat.jpg"));
+        compose.is_video = Some(false);
+        session.post_story();
+        assert!(session.story_post_in_flight);
+        // The compose already closed on dispatch; a failure update surfaces a generic notice.
+        apply_raw(
+            &mut session,
+            r#"{"@type":"updateStoryPostFailed","story":{"@type":"story","poster_chat_id":"7","id":2},"error":{"@type":"error","code":5,"message":"oops"},"error_type":{"@type":"canPostStoryResultPremiumNeeded"}}"#,
+        );
+        assert!(!session.story_post_in_flight);
+        let (notice, _) = session.forward_notice.as_ref().expect("notice set");
+        assert_eq!(notice, "Couldn't post the story");
+    }
+
+    #[test]
+    fn d4_delete_own_story_sends_delete_story() {
+        let (mut session, handle) = story_session();
+        session.delete_own_story(7, 5);
+        let dels = handle.sent_bodies_of_type("deleteStory");
+        assert_eq!(dels.len(), 1);
+        assert_eq!(dels[0]["story_poster_chat_id"], 7);
+        assert_eq!(dels[0]["story_id"], 5);
+        let extra = handle.last_extra_of_type("deleteStory").unwrap();
+        // Any correlated reply removes the correlation; the server pushes the removal update.
+        apply_raw(
+            &mut session,
+            &format!(r#"{{"@type":"ok","@extra":"{extra}"}}"#),
+        );
+    }
+
+    #[test]
+    fn d4_viewers_open_pages_and_reply() {
+        let (mut session, handle) = story_session();
+        session.open_story_viewers(5);
+        let g = handle.sent_bodies_of_type("getStoryInteractions");
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0]["story_id"], 5);
+        assert_eq!(g[0]["query"], "");
+        assert_eq!(g[0]["only_contacts"], false);
+        assert_eq!(g[0]["prefer_with_reaction"], true);
+        assert_eq!(g[0]["limit"], 50);
+        assert_eq!(g[0]["offset"], "");
+        let extra = handle.last_extra_of_type("getStoryInteractions").unwrap();
+        let page = serde_json::json!({
+            "@type": "storyInteractions",
+            "@extra": extra,
+            "total_count": 3,
+            "interactions": [{
+                "@type": "storyInteraction",
+                "actor_id": { "@type": "messageSenderUser", "user_id": 11 },
+                "interaction_date": 3,
+                "type": {
+                    "@type": "storyInteractionTypeView",
+                    "chosen_reaction_type": { "@type": "reactionTypeEmoji", "emoji": "\u{2764}" },
+                },
+            }],
+            "next_offset": "page2",
+        });
+        apply_raw(&mut session, &page.to_string());
+        let viewers = session.story_viewers.as_ref().unwrap();
+        assert_eq!(viewers.rows.len(), 1);
+        assert_eq!(viewers.next_offset, "page2");
+        assert_eq!(viewers.total, 3);
+        // Requesting the next page uses the offset.
+        session.story_viewers_more();
+        let g = handle.sent_bodies_of_type("getStoryInteractions");
+        assert_eq!(g.len(), 2);
+        assert_eq!(g[1]["offset"], "page2");
+    }
+
+    #[test]
+    fn d4_archive_pages_from_newest_then_ends() {
+        let (mut session, handle) = story_session();
+        session.open_story_archive();
+        assert!(session.story_archive_open);
+        let arcs = handle.sent_bodies_of_type("getChatArchivedStories");
+        assert_eq!(arcs.len(), 1);
+        assert_eq!(arcs[0]["chat_id"], 7);
+        assert_eq!(arcs[0]["from_story_id"], 0);
+        let extra = handle.last_extra_of_type("getChatArchivedStories").unwrap();
+        let page = format!(
+            r#"{{"@type":"stories","@extra":"{extra}","total_count":12,"stories":[{},{}],"pinned_story_ids":[1]}}"#,
+            own_story_raw(7, 1, false, true),
+            own_story_raw(7, 2, false, true),
+        );
+        apply_raw(&mut session, &page);
+        assert_eq!(session.story_archive.rows.len(), 2);
+        assert_eq!(session.story_archive.next_from, 2);
+        assert!(session.story_archive.has_more);
+        // Next page asks from the last loaded id.
+        session.story_archive_more();
+        let arcs = handle.sent_bodies_of_type("getChatArchivedStories");
+        assert_eq!(arcs.len(), 2);
+        assert_eq!(arcs[1]["from_story_id"], 2);
+        let extra = handle.last_extra_of_type("getChatArchivedStories").unwrap();
+        // An empty page ends the archive.
+        apply_raw(
+            &mut session,
+            &format!(r#"{{"@type":"stories","@extra":"{extra}","total_count":12,"stories":[]}}"#),
+        );
+        assert!(!session.story_archive.has_more);
+    }
+
+    #[test]
+    fn d4_ensure_own_chat_resolves_once() {
+        let (mut session, handle) = story_session();
+        let id = session.ensure_own_chat();
+        assert_eq!(id, Some(7));
+        let creates = handle.sent_bodies_of_type("createPrivateChat");
+        assert_eq!(creates.len(), 1);
+        assert_eq!(creates[0]["user_id"], 7);
+        assert!(session.story_own_chat_pending);
+        // A second call while pending (or after) never re-issues the request.
+        assert_eq!(session.ensure_own_chat(), Some(7));
+        assert_eq!(handle.sent_bodies_of_type("createPrivateChat").len(), 1);
+        // The reply clears the pending flag (no chat object is needed).
+        let extra = handle.last_extra_of_type("createPrivateChat").unwrap();
+        apply_raw(
+            &mut session,
+            &format!(r#"{{"@type":"ok","@extra":"{extra}"}}"#),
+        );
+        assert!(!session.story_own_chat_pending);
+    }
+
+    /// Panic (never skip) when the story-video duration tests cannot find an ffmpeg/ffprobe,
+    /// naming the `FUZZYGRAM_FFMPEG` override the harness sets.
+    fn require_ffprobe() {
+        if !voice_record::ffprobe_path().is_some_and(|p| p.is_file()) {
+            panic!("story video tests need ffmpeg/ffprobe; set FUZZYGRAM_FFMPEG to that binary");
+        }
+    }
+
+    #[test]
+    fn d4_story_video_accepts_2s_and_rejects_61s() {
+        require_ffprobe();
+        let ffmpeg = voice_record::ffmpeg_path();
+        let dir = voice_record::TempDir::create("story-video").unwrap();
+        let short_path = dir.path().join("short.mp4");
+        let long_path = dir.path().join("long.mp4");
+        let ok = |p: &std::path::Path| {
+            std::process::Command::new(&ffmpeg)
+                .args([
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=red:s=64x64:d=2",
+                    "-c:v",
+                    "mpeg4",
+                    "-q:v",
+                    "5",
+                    "-pix_fmt",
+                    "yuv420p",
+                ])
+                .arg(p)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        };
+        assert!(
+            ok(&short_path),
+            "ffmpeg could not create {}",
+            short_path.display()
+        );
+        let ok_long = std::process::Command::new(&ffmpeg)
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=64x64:d=61",
+                "-c:v",
+                "mpeg4",
+                "-q:v",
+                "5",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&long_path)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(ok_long, "ffmpeg could not create {}", long_path.display());
+
+        // A 2s video is acceptable; a 61s video is rejected by the compose gate.
+        let (mut session, _handle) = story_session();
+        session.story_compose = Some(StoryCompose::new());
+        session.accept_story_pick(short_path.clone());
+        let c = session.story_compose.as_ref().unwrap();
+        assert!(c.media_error.is_none(), "2s video should be accepted");
+        assert_eq!(c.is_video, Some(true));
+        assert!(c.duration.is_some_and(|d| d <= 60.0));
+
+        session.accept_story_pick(long_path.clone());
+        let c = session.story_compose.as_ref().unwrap();
+        assert_eq!(c.is_video, Some(true));
+        assert!(c.duration.is_some_and(|d| d > 60.0));
+        assert_eq!(
+            c.media_error.as_deref(),
+            Some("Videos over 60 seconds can't be posted")
+        );
+        assert!(!c.can_post(), "an over-60s video is not postable");
+
+        // An unreadable video (no decodable duration) is not postable and shows a notice.
+        let bogus = dir.path().join("bogus.mp4");
+        std::fs::write(&bogus, b"not a video").unwrap();
+        session.accept_story_pick(bogus.clone());
+        let c = session.story_compose.as_ref().unwrap();
+        assert_eq!(c.is_video, Some(true));
+        assert_eq!(c.media_error.as_deref(), Some("Couldn't read the video"));
+        assert!(!c.can_post(), "an unreadable video is not postable");
+    }
+
+    #[test]
+    fn d4_strip_entries_pins_own_chat_first_with_your_story_label() {
+        let (mut session, _handle) = story_session();
+        session.apply(private_chat(9, 9));
+        session.apply(channel_chat(42));
+        // Seed active stories for the other chats and the own chat (id 7; it needs no
+        // ChatInfo because it is identified via the account identity).
+        apply_raw(&mut session, &active_stories_raw(9, 900, 0, &[2]));
+        apply_raw(&mut session, &active_stories_raw(42, 800, 0, &[3]));
+        apply_raw(&mut session, &active_stories_raw(7, 1000, 0, &[1]));
+        let entries = session.story_strip_entries();
+        // The own chat is pinned first, regardless of its highest order, and labelled
+        // clearly; the others keep their chat titles, never a bare id.
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].0, 7);
+        assert_eq!(entries[0].1, "Your story");
+        assert!(
+            entries[1..]
+                .iter()
+                .any(|(id, label)| *id == 9 && label == "Alex")
+        );
+        assert!(
+            entries[1..]
+                .iter()
+                .any(|(id, label)| *id == 42 && label == "Channel")
+        );
+    }
+
+    #[test]
+    fn d4_own_controls_visibility_by_ownership_and_flags() {
+        let (mut session, _handle) = story_session();
+        // Another user's story (chat 42): Like shown, Viewers/Delete hidden regardless of
+        // the parsed flags.
+        apply_raw(
+            &mut session,
+            &format!(
+                r#"{{"@type":"updateStory","story":{}}}"#,
+                own_story_raw(42, 3, true, true)
+            ),
+        );
+        let other = session.story_own_controls(42, 3);
+        assert!(other.0, "Like shown for another user's story");
+        assert!(!other.2, "Viewers hidden for another user's story");
+        assert!(!other.3, "Delete hidden for another user's story");
+        // An own story with both flags set: Like/Reply hidden, Viewers/Delete shown.
+        apply_raw(
+            &mut session,
+            &format!(
+                r#"{{"@type":"updateStory","story":{}}}"#,
+                own_story_raw(7, 5, true, true)
+            ),
+        );
+        let own = session.story_own_controls(7, 5);
+        assert_eq!(own, (false, false, true, true));
+        // An own story with both flags clear: everything hidden (fails closed).
+        apply_raw(
+            &mut session,
+            &format!(
+                r#"{{"@type":"updateStory","story":{}}}"#,
+                own_story_raw(7, 6, false, false)
+            ),
+        );
+        let own = session.story_own_controls(7, 6);
+        assert_eq!(own, (false, false, false, false));
+    }
+
+    #[test]
+    fn d4_post_selected_people_requires_a_selection() {
+        let (mut session, handle) = story_session();
+        session.story_compose = Some(StoryCompose::new());
+        {
+            let compose = session.story_compose.as_mut().unwrap();
+            compose.path = Some(PathBuf::from("/tmp/cat.jpg"));
+            compose.is_video = Some(false);
+            compose.privacy = StoryComposePrivacy::SelectedUsers;
+        }
+        // No selection: not postable; posting sends nothing and keeps the compose open.
+        assert!(!session.story_compose.as_ref().unwrap().can_post());
+        session.post_story();
+        assert_eq!(handle.sent_bodies_of_type("postStory").len(), 0);
+        assert!(session.story_compose.is_some());
+        // Picking a user makes the selection postable; posting closes the compose and sends.
+        session.story_compose.as_mut().unwrap().selected.insert(11);
+        assert!(session.story_compose.as_ref().unwrap().can_post());
+        session.post_story();
+        let posts = handle.sent_bodies_of_type("postStory");
+        assert_eq!(posts.len(), 1);
+        assert_eq!(
+            posts[0]["privacy_settings"]["@type"],
+            "storyPrivacySettingsSelectedUsers"
+        );
+        assert_eq!(
+            posts[0]["privacy_settings"]["user_ids"],
+            serde_json::json!([11])
+        );
+        assert!(
+            session.story_compose.is_none(),
+            "compose closes after a send"
+        );
+    }
+
+    #[test]
+    fn d4_delete_ok_removes_locally_and_error_notices() {
+        let (mut session, handle) = story_session();
+        // Seed an own story so an `ok` reply has something to remove.
+        apply_raw(
+            &mut session,
+            &format!(
+                r#"{{"@type":"updateStory","story":{}}}"#,
+                own_story_raw(7, 5, true, true)
+            ),
+        );
+        assert!(session.stories.story(7, 5).is_some());
+        session.delete_own_story(7, 5);
+        let extra = handle.last_extra_of_type("deleteStory").unwrap();
+        assert!(session.story_reply.contains_key(&extra));
+        // An `ok` reply removes the story locally through the deleted-stories path.
+        apply_raw(
+            &mut session,
+            &format!(r#"{{"@type":"ok","@extra":"{extra}"}}"#),
+        );
+        assert!(session.stories.story(7, 5).is_none());
+        assert!(!session.story_reply.contains_key(&extra));
+        // An `error` reply to a delete surfaces a generic notice (never raw server text).
+        session.delete_own_story(7, 6);
+        let extra = handle.last_extra_of_type("deleteStory").unwrap();
+        apply_raw(
+            &mut session,
+            &format!(r#"{{"@type":"error","@extra":"{extra}","code":5,"message":"oops"}}"#),
+        );
+        let (notice, _) = session.forward_notice.as_ref().expect("notice set");
+        assert_eq!(notice, "Couldn't delete the story");
+        assert!(!session.story_reply.contains_key(&extra));
+    }
+
+    #[test]
+    fn d4_delete_confirm_cancel_sends_nothing() {
+        let (mut session, handle) = story_session();
+        // A cancel (or a window close) clears the dialog without sending a request.
+        session.story_delete_confirm = Some((7, 5));
+        session.story_delete_confirm_resolve(false);
+        assert!(session.story_delete_confirm.is_none());
+        assert_eq!(handle.sent_bodies_of_type("deleteStory").len(), 0);
+        // Confirming sends the request and clears the dialog.
+        session.story_delete_confirm = Some((7, 6));
+        session.story_delete_confirm_resolve(true);
+        let dels = handle.sent_bodies_of_type("deleteStory");
+        assert_eq!(dels.len(), 1);
+        assert_eq!(dels[0]["story_poster_chat_id"], 7);
+        assert_eq!(dels[0]["story_id"], 6);
+        assert!(session.story_delete_confirm.is_none());
+    }
+
+    #[test]
+    fn d4_overlay_holds_auto_advance_and_releases_on_close() {
+        let (mut session, _handle) = story_session();
+        apply_raw(&mut session, &active_stories_raw(7, 1000, 0, &[1, 2]));
+        session.open_story_viewer(7, StoryTarget::FirstUnread);
+        let t = Instant::now();
+        session.story_viewer.as_mut().unwrap().started_at = t;
+        // No overlay: auto-advance is not held and the viewer is not paused.
+        session.drive_story_viewer(t);
+        assert!(!session.story_viewer.as_ref().unwrap().paused);
+        assert!(!session.story_viewer.as_ref().unwrap().overlay_paused);
+        // Opening the Delete confirm holds auto-advance via the pause seam.
+        session.story_delete_confirm = Some((7, 1));
+        session.drive_story_viewer(t);
+        assert!(session.story_viewer.as_ref().unwrap().paused);
+        assert!(session.story_viewer.as_ref().unwrap().overlay_paused);
+        // Even much later it must not advance while the overlay is open.
+        session.drive_story_viewer(t + Duration::from_secs(10));
+        assert_eq!(session.story_viewer.as_ref().unwrap().pos, 0);
+        // Closing the overlay releases the hold; a manual pause/resume was never involved.
+        session.story_delete_confirm = None;
+        session.drive_story_viewer(t + Duration::from_secs(10));
+        let viewer = session.story_viewer.as_ref().unwrap();
+        assert!(!viewer.paused);
+        assert!(!viewer.overlay_paused);
+        // Auto-advance resumes after the hold is released (6s elapsed after release).
+        session.drive_story_viewer(t + Duration::from_secs(16));
+        assert_eq!(session.story_viewer.as_ref().unwrap().pos, 1);
     }
 }
 /// Non-content sidebar affordance that lets the user pick a gated recognized

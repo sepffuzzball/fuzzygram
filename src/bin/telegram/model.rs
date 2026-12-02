@@ -673,6 +673,9 @@ pub struct UserInfo {
     /// JSON string), if a profile photo is positively identified. `None` when the user
     /// has no profile photo.
     pub profile_photo_id: Option<i64>,
+    /// Whether the user has Telegram Premium (`user.is_premium`). Gates the Premium-only
+    /// story active-period choices (6h/12h/48h) in the story compose window.
+    pub is_premium: bool,
 }
 /// A request-reply that the app correlates via `@extra`.
 #[derive(Debug, Clone)]
@@ -1087,6 +1090,10 @@ pub enum TgEvent {
     /// `setStoryReaction` `ok`/`error`, or a `getStory` `story`). Raw JSON is retained
     /// so the session can exact-correlate by `@extra` and revalidate.
     Stories(String),
+    /// A story was successfully posted (`updateStoryPostSucceeded`).
+    StoryPostSucceeded(Box<Story>),
+    /// A story failed to post (`updateStoryPostFailed`).
+    StoryPostFailed,
 }
 impl TgEvent {
     /// Build an [`TgEvent::Auth`] event from a typed state, reconstructing a minimal
@@ -1355,6 +1362,8 @@ impl fmt::Debug for TgEvent {
                 .field("is_main_list", is_main_list)
                 .finish(),
             TgEvent::Stories(_) => f.write_str("Stories(<redacted>)"),
+            TgEvent::StoryPostSucceeded(s) => f.debug_tuple("StoryPostSucceeded").field(s).finish(),
+            TgEvent::StoryPostFailed => f.write_str("StoryPostFailed(<redacted>)"),
         }
     }
 }

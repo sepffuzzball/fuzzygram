@@ -1016,6 +1016,16 @@ pub fn parse_update(raw: &str) -> Option<TgEvent> {
                 is_main_list,
             })
         }
+        // A story was successfully posted; the new full story is surfaced so the session
+        // can confirm the post without leaking server error text.
+        "updateStoryPostSucceeded" => Some(TgEvent::StoryPostSucceeded(Box::new(
+            stories::parse_story(v.get("story")?)?,
+        ))),
+        // A story failed to post. The `error` / `error_type` fields are intentionally not
+        // surfaced (the UI always shows a generic message), so only a marker is produced.
+        "updateStoryPostFailed" => {
+            stories::parse_update_story_post_failed(&v).map(|()| TgEvent::StoryPostFailed)
+        }
         _ => {
             // Any reply carrying an @extra that we do not otherwise model.
             v.get("@extra")
@@ -1058,7 +1068,7 @@ fn conn_from(state: &Value) -> ConnectionState {
         None => ConnectionState::Other("unknown connection state".to_string()),
     }
 }
-fn chat_from(v: &Value) -> Option<ChatInfo> {
+pub(crate) fn chat_from(v: &Value) -> Option<ChatInfo> {
     let id = i64_at(v, "id")?;
     let title = str_at(v, "title").unwrap_or("").to_string();
     let unread_count = i64_at(v, "unread_count").unwrap_or(0);
@@ -1772,6 +1782,7 @@ fn user_info(u: &Value) -> UserInfo {
         first_name: str_at(u, "first_name").unwrap_or("").to_string(),
         last_name: str_at(u, "last_name").unwrap_or("").to_string(),
         profile_photo_id,
+        is_premium: u["is_premium"].as_bool().unwrap_or(false),
     }
 }
 /// The user's first active `@username` (without the leading `@`), if any. Used to label
@@ -2347,6 +2358,31 @@ mod tests {
             );
         }
     }
+    /// The `updateStoryPostSucceeded` / `updateStoryPostFailed` updates route to the new
+    /// story-post marker events (the session surfaces a generic notice, never server text).
+    #[test]
+    fn d4_story_post_updates_route() {
+        let ok = r#"{"@type":"updateStoryPostSucceeded","story":{"@type":"story","poster_chat_id":"7","id":1,"date":6,"is_being_posted":false,"is_being_edited":false,"is_edited":false,"is_posted_to_chat_page":false,"is_visible_only_for_self":false,"can_be_replied":false,"can_be_deleted":true,"can_get_interactions":true,"content":{"@type":"storyContentPhoto","photo":{"sizes":[{"type":"a","width":100,"height":80,"photo":{"id":9}}]}},"caption":{"@type":"formattedText","text":"hi","entities":[]}},"old_story_id":0}"#;
+        match super::parse_update(ok) {
+            Some(super::TgEvent::StoryPostSucceeded(s)) => {
+                assert_eq!(s.id, 1);
+                assert_eq!(s.poster_chat_id, 7);
+                assert!(s.can_be_deleted);
+                assert!(s.can_get_interactions);
+            }
+            other => {
+                panic!("updateStoryPostSucceeded must route to StoryPostSucceeded, got {other:?}")
+            }
+        }
+        let failed = r#"{"@type":"updateStoryPostFailed","story":{"@type":"story","poster_chat_id":"7","id":2},"error":{"@type":"error","code":5,"message":"oops"},"error_type":{"@type":"canPostStoryResultPremiumNeeded"}}"#;
+        assert!(matches!(
+            super::parse_update(failed),
+            Some(super::TgEvent::StoryPostFailed)
+        ));
+        // A malformed succeeded update (no story) is dropped.
+        assert!(super::parse_update(r#"{"@type":"updateStoryPostSucceeded"}"#).is_none());
+    }
+
     /// The `fzau` sign-in lane must claim only its own canonical-hex tokens, and never be
     /// stolen by — or steal from — a sibling/successor prefix (resend) or a non-canonical
     /// near-miss.

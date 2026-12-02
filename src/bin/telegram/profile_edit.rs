@@ -756,6 +756,7 @@ mod tests {
             first_name: first.to_string(),
             last_name: last.to_string(),
             profile_photo_id: None,
+            is_premium: false,
         }
     }
 
