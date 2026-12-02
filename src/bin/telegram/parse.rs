@@ -41,6 +41,7 @@ use crate::telegram::reactions;
 use crate::telegram::resend::is_resend_extra;
 use crate::telegram::rich;
 use crate::telegram::search::{is_search_extra, parse_search_reply};
+use crate::telegram::stories;
 use crate::telegram::transfers::is_transfer_extra;
 use serde_json::Value;
 /// Parse one raw JSON string (update or reply) into an event. Returns `None` for
@@ -575,6 +576,23 @@ pub fn parse_update(raw: &str) -> Option<TgEvent> {
     {
         return Some(TgEvent::FolderEdit(raw.to_string()));
     }
+    // `fzys`-prefixed replies belong to the story lane (`loadActiveStories` `ok`/`error`,
+    // `openStory` / `closeStory` / `setStoryReaction` `ok`/`error`, or a `getStory`
+    // `story` payload). Raw JSON is retained so the session can exact-correlate by
+    // `@extra`. The suffix must be non-empty hex (the session's token counter), exactly
+    // like the sponsored/forum lanes, so a foreign `@extra` that merely starts with
+    // `fzys` is not mis-claimed.
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(|extra| {
+                extra
+                    .strip_prefix(stories::STORIES_EXTRA_PREFIX)
+                    .is_some_and(|id| !id.is_empty() && u64::from_str_radix(id, 16).is_ok())
+            })
+    {
+        return Some(TgEvent::Stories(raw.to_string()));
+    }
     match kind {
         "updateAuthorizationState" => {
             let state = v.get("authorization_state")?;
@@ -972,6 +990,32 @@ pub fn parse_update(raw: &str) -> Option<TgEvent> {
         // Installed regular sticker-pack changes carry no `@extra`; route them raw so
         // the installed-packs coordinator marks the cached list stale and re-requests.
         "updateInstalledStickerSets" => Some(TgEvent::InstalledPacks(raw.to_string())),
+        // A story was added / changed. Only positively-parseable stories are surfaced;
+        // a malformed story is dropped rather than leaving a placeholder.
+        "updateStory" => Some(TgEvent::Story(Box::new(stories::parse_story(
+            v.get("story")?,
+        )?))),
+        // A story became inaccessible; the chat and story id are read and forwarded so
+        // the state can evict any cached content and placeholder.
+        "updateStoryDeleted" => {
+            let (chat_id, story_id) = stories::parse_story_deleted(&v)?;
+            Some(TgEvent::StoryDeleted { chat_id, story_id })
+        }
+        // A chat's active-story list changed. Only positively-parseable packets are
+        // surfaced; the session decides whether the entry is main-list or archive.
+        "updateChatActiveStories" => {
+            let packet = stories::parse_chat_active_stories(v.get("active_stories")?)?;
+            Some(TgEvent::ActiveStories(Box::new(packet)))
+        }
+        // The number of chats with active stories in a list changed. Parsed so the
+        // update is never silently dropped as unknown; the session can ignore it.
+        "updateStoryListChatCount" => {
+            let (is_main_list, chat_count) = stories::parse_story_list_chat_count(&v)?;
+            Some(TgEvent::StoryListChatCount {
+                chat_count,
+                is_main_list,
+            })
+        }
         _ => {
             // Any reply carrying an @extra that we do not otherwise model.
             v.get("@extra")
@@ -1200,6 +1244,9 @@ pub(crate) fn message_from(v: &Value) -> Option<Message> {
     let forward_origin = forward_origin_of(v);
     // Interaction counts (`interaction_info`); all `None` when the info is absent.
     let (views, forwards, reply_count) = interaction_counts(v);
+    // A `messageStory` content carries a poster chat + story id, so the bubble can
+    // offer an "Open story" affordance. Non-story content yields `None`.
+    let story = v.get("content").and_then(stories::parse_story_ref);
     Some(Message {
         id,
         chat_id,
@@ -1229,6 +1276,7 @@ pub(crate) fn message_from(v: &Value) -> Option<Message> {
         reply_count,
         author_signature: str_at(v, "author_signature").unwrap_or("").to_string(),
         via_bot_user_id: i64_at(v, "via_bot_user_id").unwrap_or(0),
+        story,
     })
 }
 /// Parse `forward_info` into a typed [`ForwardOrigin`]. An absent `forward_info`, an
@@ -2183,7 +2231,7 @@ mod tests {
             "fzs", "fzr", "fzi", "fzf", "fzip", "fzdp", "fzds", "fzpg", "fzsv", "fzsp", "fzgp",
             "fzci", "fzli", "fzft", "fzfa", "fzme", "fzmx", "fzib", "fzkb", "fzma", "fzcl", "fzcm",
             "fzcf", "fzsq", "fzq", "fzsm", "fzfw", "fzcp", "fzw", "fzx", "fzce", "fztg", "fzra",
-            "fzbm", "fzbr", "fzbot", "fzpe", "fzfs",
+            "fzbm", "fzbr", "fzbot", "fzpe", "fzfs", "fzys",
         ];
         // The generic `fz:` prefix must never be prefixed by, nor prefix, any lane tag.
         for &tag in lane_tags {
@@ -2227,6 +2275,75 @@ mod tests {
                 std::mem::discriminant(&ev),
                 std::mem::discriminant(&expected),
                 "prefix `{extra}` must route to {name}"
+            );
+        }
+    }
+    /// Story updates and the `fzys` correlated reply lane route to the story events,
+    /// and neither a malformed story update nor a near-miss `fzys` token is mis-claimed.
+    #[test]
+    fn story_updates_route_and_fzys_is_exact() {
+        // `updateStory` routes to the typed Story event.
+        let raw = r#"{"@type":"updateStory","story":{"@type":"story","poster_chat_id":"42","id":6,"date":6,"is_being_edited":false,"is_edited":false,"is_posted_to_chat_page":false,"is_visible_only_for_self":false,"can_be_replied":true,"can_be_deleted":true,"can_be_edited":true,"can_be_forwarded":true,"can_be_replied":true,"can_set_privacy_settings":true,"can_toggle_is_posted_to_chat_page":true,"can_get_statistics":true,"can_get_interactions":true,"has_expired_viewers":false,"repost_info":{"@type":"storyRepostInfo","origin":{"@type":"storyOriginPublicChat","chat_id":1,"author_signature":""},"is_content_modified":false},"interaction_info":{"@type":"storyInteractionInfo","view_count":5,"forward_count":0,"reaction_count":0,"recent_viewer_user_ids":[]},"chosen_reaction_type":{"@type":"reactionTypeEmoji","emoji":"\u2764"},"privacy_settings":{"@type":"storyPrivacySettingsCloseFriends"},"content":{"@type":"storyContentPhoto","photo":{"sizes":[{"type":"a","width":100,"height":80,"photo":{"id":9}}]}},"caption":{"@type":"formattedText","text":"hi","entities":[]},"music":{},"album_ids":[]}}"#;
+        match super::parse_update(raw) {
+            Some(super::TgEvent::Story(s)) => {
+                assert_eq!(s.poster_chat_id, 42);
+                assert_eq!(s.id, 6);
+                assert_eq!(
+                    s.chosen_reaction_type,
+                    Some(crate::telegram::reactions::Reaction::Emoji(
+                        "\u{2764}".into()
+                    ))
+                );
+                assert_eq!(s.caption, "hi");
+            }
+            other => panic!("updateStory must route to Story, got {other:?}"),
+        }
+        // A malformed `updateStory` (no `story`) is dropped rather than panicking.
+        assert!(super::parse_update(r#"{"@type":"updateStory"}"#).is_none());
+        // `updateStoryDeleted` routes to the typed removal event.
+        assert!(matches!(
+            super::parse_update(
+                r#"{"@type":"updateStoryDeleted","story_poster_chat_id":"7","story_id":5}"#
+            ),
+            Some(super::TgEvent::StoryDeleted {
+                chat_id: 7,
+                story_id: 5
+            })
+        ));
+        // `updateChatActiveStories` routes to the typed active-stories event.
+        assert!(matches!(
+            super::parse_update(
+                r#"{"@type":"updateChatActiveStories","active_stories":{"@type":"chatActiveStories","chat_id":"9","list":{"@type":"storyListMain"},"order":1,"can_be_archived":false,"max_read_story_id":0,"stories":[{"@type":"storyInfo","story_id":3,"date":3,"is_for_close_friends":false}]}}"#
+            ),
+            Some(super::TgEvent::ActiveStories(_))
+        ));
+        // `updateStoryListChatCount` routes to the typed count event.
+        assert!(matches!(
+            super::parse_update(
+                r#"{"@type":"updateStoryListChatCount","story_list":{"@type":"storyListMain"},"chat_count":4}"#
+            ),
+            Some(super::TgEvent::StoryListChatCount {
+                chat_count: 4,
+                is_main_list: true
+            })
+        ));
+        // A genuine `fzys` + hex token routes only to the story lane.
+        assert!(matches!(
+            super::parse_update(r#"{"@type":"ok","@extra":"fzys0"}"#),
+            Some(super::TgEvent::Stories(_))
+        ));
+        // A bare base `fzys`, a non-hex tail, and a sibling prefix must NOT be claimed
+        // by the story lane, and must fall to the generic Reply lane instead.
+        for extra in ["fzys", "fzysz", "fzysx", "fzs0", "fz0"] {
+            let raw = format!(r#"{{"@type":"ok","@extra":"{extra}"}}"#);
+            let ev = super::parse_update(&raw).unwrap_or_else(|| panic!("`{extra}` must parse"));
+            assert!(
+                !matches!(ev, super::TgEvent::Stories(_)),
+                "`{extra}` must not be claimed by the story lane"
+            );
+            assert!(
+                matches!(ev, super::TgEvent::Reply { extra: ref e, .. } if e == extra),
+                "`{extra}` must route to the generic Reply lane"
             );
         }
     }
@@ -4075,6 +4192,7 @@ mod tests {
         "fzhm",
         "fzfe",
         "fzfs",
+        "fzys",
     ];
     #[test]
     fn write_lane_prefixes_never_collide_with_existing_lanes() {
@@ -4088,6 +4206,24 @@ mod tests {
                     "{cand:?} and {known:?} are not prefix-disjoint"
                 );
             }
+        }
+    }
+    #[test]
+    fn stories_prefix_is_disjoint_from_existing_lanes() {
+        // The `fzys` story lane must never be a prefix of, nor prefixed by, any other
+        // lane tag, so a story reply is never mis-claimed by a sibling lane. `fzys` is
+        // itself a member of `KNOWN_PREFIXES` (so future candidate lanes are checked
+        // against it), so the self-comparison is excluded.
+        for known in KNOWN_PREFIXES {
+            if *known == "fzys" {
+                continue;
+            }
+            let cand_prefix_of_known = known.starts_with("fzys");
+            let known_prefix_of_cand = "fzys".starts_with(known);
+            assert!(
+                !cand_prefix_of_known && !known_prefix_of_cand,
+                "fzys and {known:?} are not prefix-disjoint"
+            );
         }
     }
     #[test]

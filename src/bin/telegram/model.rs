@@ -9,6 +9,7 @@ use crate::telegram::polls;
 use crate::telegram::raster::RasterFileRef;
 use crate::telegram::reactions;
 use crate::telegram::rich_text::TextEntity;
+use crate::telegram::stories::{ActiveStoriesPacket, Story, StoryRef};
 use serde_json::Value;
 use std::fmt;
 /// Authorization state from `updateAuthorizationState`.
@@ -463,6 +464,9 @@ pub struct Message {
     pub forwards: Option<i32>,
     /// Server-reported reply count (`interaction_info.reply_info.reply_count`), if present.
     pub reply_count: Option<i32>,
+    /// The story a `messageStory` content refers to (poster chat + story id), so the
+    /// bubble can offer an "Open story" affordance. `None` for non-story content.
+    pub story: Option<StoryRef>,
     /// The optional channel/anonymous author signature (`author_signature`); empty when
     /// none or unknown.
     pub author_signature: String,
@@ -1062,6 +1066,27 @@ pub enum TgEvent {
     /// seconds). Carries the validated offset, or `None` when malformed or outside ±14h (so the
     /// host treats it as unknown rather than trusting a bad value).
     UtcTimeOffset(Option<i64>),
+    /// A story was changed (`updateStory`). Carries the full parsed story; no raw JSON.
+    Story(Box<Story>),
+    /// A story became inaccessible (`updateStoryDeleted`).
+    StoryDeleted {
+        chat_id: i64,
+        story_id: i32,
+    },
+    /// A chat's active-story list changed (`updateChatActiveStories`).
+    ActiveStories(Box<ActiveStoriesPacket>),
+    /// The number of chats with active stories in a list changed
+    /// (`updateStoryListChatCount`). Only the main list is surfaced; the count is
+    /// currently informational.
+    StoryListChatCount {
+        chat_count: i32,
+        is_main_list: bool,
+    },
+    /// A correlated story reply tagged with a `fzys` `@extra` (`loadActiveStories`
+    /// `ok`/`error`, `openStory`/`closeStory` `ok`/`error`,
+    /// `setStoryReaction` `ok`/`error`, or a `getStory` `story`). Raw JSON is retained
+    /// so the session can exact-correlate by `@extra` and revalidate.
+    Stories(String),
 }
 impl TgEvent {
     /// Build an [`TgEvent::Auth`] event from a typed state, reconstructing a minimal
@@ -1314,6 +1339,22 @@ impl fmt::Debug for TgEvent {
             TgEvent::Downloads(s) => f.debug_tuple("Downloads").field(s).finish(),
             TgEvent::YouTube(s) => f.debug_tuple("YouTube").field(s).finish(),
             TgEvent::RawUpdate(s) => f.debug_tuple("RawUpdate").field(s).finish(),
+            TgEvent::Story(s) => f.debug_tuple("Story").field(s).finish(),
+            TgEvent::StoryDeleted { chat_id, story_id } => f
+                .debug_struct("StoryDeleted")
+                .field("chat_id", chat_id)
+                .field("story_id", story_id)
+                .finish(),
+            TgEvent::ActiveStories(p) => f.debug_tuple("ActiveStories").field(p).finish(),
+            TgEvent::StoryListChatCount {
+                chat_count,
+                is_main_list,
+            } => f
+                .debug_struct("StoryListChatCount")
+                .field("chat_count", chat_count)
+                .field("is_main_list", is_main_list)
+                .finish(),
+            TgEvent::Stories(_) => f.write_str("Stories(<redacted>)"),
         }
     }
 }

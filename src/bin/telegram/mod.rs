@@ -267,6 +267,10 @@ pub mod sponsored_placement;
 pub mod sponsored_ui;
 /// Startup folder choice and last open folder/chat memory.
 pub mod startup;
+/// Pure state, request builders and parse helpers for Telegram active stories
+/// (main-list strip, story viewer, like reaction and story replies). Self-contained:
+/// no UI; the session wires it into the sidebar strip, viewer and reset paths.
+pub mod stories;
 /// Pure streamer-mode display helpers: phone masking and constant secret masks.
 /// Side-effect free; the session applies them at display time only.
 pub mod streamer;

@@ -627,6 +627,14 @@ impl AvPlayer {
         self.texture.as_ref()
     }
 
+    /// Ensure the current frame is uploaded to the GPU and return the texture handle,
+    /// if any. Used by a story viewer that renders the frame itself (rather than via
+    /// [`show_viewer`](Self::show_viewer)), so a story video reuses this player.
+    pub fn current_texture(&mut self, ctx: &egui::Context) -> Option<&egui::TextureHandle> {
+        self.ensure_texture(ctx);
+        self.texture_id()
+    }
+
     // ---------------------------------------------------------- viewer
 
     /// Render the full-size viewer. Applies control effects to the player and `prefs`

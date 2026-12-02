@@ -103,6 +103,7 @@ use crate::telegram::sponsored_ui::{
     is_fully_visible, show_sponsored_card,
 };
 use crate::telegram::startup::LastOpened;
+use crate::telegram::stories;
 use crate::ui::appearance::{AppearancePrefs, bubble_corners, control_radius, paint_tail};
 use crate::ui::media_folders;
 use crate::ui::theme::Palette;
@@ -2306,6 +2307,93 @@ struct ScreenshotResult {
     save_rx: Option<mpsc::Receiver<super::save_dialog::DialogResult>>,
 }
 
+/// The kind of a correlated story RPC request, so a raw `fzys` reply can be routed to
+/// the exact request it answers. Correlated requests are never assumed optimistic: the
+/// story state only changes in response to server push, never a local echo.
+#[derive(Clone, Copy)]
+enum StoryReplyKind {
+    LoadActiveStories,
+    Open,
+    Close,
+    SetReaction,
+    /// A `getStory` request; the tuple is the `(poster_chat_id, story_id)` it targets, so a
+    /// later reply (success or error) can be routed without storing a separate map.
+    GetStory(i64, i32),
+    /// A `downloadFile` request for the given file id, routed outside the download manager.
+    Download(i32),
+}
+
+/// The open story viewer, independent of the currently selected chat (a chat switch
+/// never closes it). The viewer only shows main-list stories once the chat's active
+/// list is known; it is driven by the session, which owns all downloads/playback.
+struct StoryViewer {
+    /// The poster chat whose stories are being viewed.
+    chat_id: i64,
+    /// Ordered story ids for the chat at the moment the viewer opened.
+    ids: Vec<i32>,
+    /// Current position into `ids`.
+    pos: usize,
+    /// Whether auto-advance is paused.
+    paused: bool,
+    /// The wall-clock instant the current story started, for the auto-advance timer.
+    started_at: Instant,
+    /// When the viewer was paused, if currently paused. Used to shift `started_at`
+    /// forward on resume so the paused span is never counted as story elapsed time.
+    paused_at: Option<Instant>,
+    /// The single-line reply buffer a write reply is typed into.
+    reply_input: String,
+    /// A transient viewer notice ("Reply sent" or a generic failure), never a raw
+    /// server text. Auto-cleared by the UI after a short interval.
+    notice: Option<(String, Instant)>,
+    /// The story id already `openStory`-marked read, so it is never re-opened while
+    /// the viewer stays on the same story.
+    opened_story: Option<i32>,
+}
+
+/// Where in a chat's active-story list the viewer should open.
+enum StoryTarget {
+    /// The first unread story in the chat (default for opening from the strip).
+    FirstUnread,
+    /// A specific story (used by the "Open story" bubble affordance).
+    Story(i32),
+    /// The last story in the chat (used by Prev crossing into a previous chat).
+    Last,
+}
+
+/// An intent the story viewer UI produced this frame, applied after the egui window
+/// closures release their borrows (egui may call the closure multiple times).
+enum StoryViewerAction {
+    Next,
+    Prev,
+    Close,
+    TogglePause,
+    Like,
+    Unlike,
+    Reply(String),
+}
+
+/// A decoded story photo, kept so it is decoded once (never texturised every frame).
+/// `rgba` is dropped after the texture upload. Bounded by the small set of stories the
+/// user has actually viewed; cleared on auth/account reset.
+struct StoryPhoto {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+    texture: Option<egui::TextureHandle>,
+}
+
+/// A story-media download requested on the `fzys` lane, tracked outside the user-visible
+/// download manager so a story never shows up in the Downloads panel. The path is set only
+/// once TDLib reports the file download complete (via `updateFile` or the correlated
+/// `downloadFile` reply); until then the story media is not yet renderable.
+#[derive(Default)]
+struct StoryMedia {
+    /// Whether a `downloadFile` has been issued for this file id.
+    requested: bool,
+    /// The local path once the download completed.
+    path: Option<std::path::PathBuf>,
+}
+
 /// A full connected session: the client plus UI-managed state.
 pub struct TelegramSession {
     pub client: Box<dyn TgClient>,
@@ -3174,6 +3262,33 @@ pub struct TelegramSession {
     /// A `(chat_id, message_id, content_file_id)` the user asked to play before its file was
     /// on disk. Reset to `None` once the exact file completes and the player is opened.
     pending_av_play: Option<(i64, i64, i64)>,
+    // ---- stories ----
+    /// Per-account active-stories state (main list only) plus the story content cache.
+    stories: stories::StoriesState,
+    /// Monotonic counter for correlated story RPC `@extra` tokens (`fzys<n>`).
+    story_extra_next: u64,
+    /// Whether `loadActiveStories` has been dispatched for this session/account. Sent
+    /// once per login after auth is ready; never re-sent while the same account stays
+    /// ready. A 404 error reply also means all stories are loaded (server "no more").
+    stories_loaded: bool,
+    /// Pending correlated story requests, keyed by their `@extra` token, so a raw reply
+    /// can be routed to the exact request it answers. A reply with no matching token is
+    /// dropped (it cannot be for a request we did not issue).
+    story_reply: HashMap<String, StoryReplyKind>,
+    /// The open story viewer, if any. `None` when closed. Persists across a chat switch.
+    story_viewer: Option<StoryViewer>,
+    /// Bounded cache of decoded story photos, keyed `(poster_chat_id, story_id)`.
+    story_photo: HashMap<(i64, i32), StoryPhoto>,
+    /// The dedicated story-video player (reuses the AV player) for the current story,
+    /// if its file is downloaded and playable. `None` while not a playable video.
+    story_video: Option<super::av_player::AvPlayer>,
+    /// The `(poster_chat_id, story_id, video_file_id)` the story-video player is bound
+    /// to, so a story change never renders a stale player.
+    story_video_source: Option<(i64, i32, i32)>,
+    /// Story-media downloads requested on the `fzys` lane, keyed by file id and tracked
+    /// outside the user-visible download manager so a story never pollutes the Downloads
+    /// panel. Cleared on auth/account reset.
+    story_media: HashMap<i32, StoryMedia>,
     /// Sender for background media-file classification; cloned per spawned batch.
     classify_tx: mpsc::Sender<MediaClassifyResult>,
     /// Receiver drained once per frame in `poll()`. Results are staged into the draft only
@@ -3568,6 +3683,15 @@ impl TelegramSession {
             open_note_rx: None,
             pending_send_caption: None,
             pending_av_play: None,
+            stories: stories::StoriesState::default(),
+            story_extra_next: 0,
+            stories_loaded: false,
+            story_reply: HashMap::new(),
+            story_viewer: None,
+            story_photo: HashMap::new(),
+            story_video: None,
+            story_video_source: None,
+            story_media: HashMap::new(),
             classify_tx,
             classify_rx,
             classify_in_flight: 0,
@@ -4663,6 +4787,8 @@ impl TelegramSession {
         // custom-emoji metadata coordinator: expire timed-out batches, build + send any
         // `getCustomEmojiStickers` batches, and poll the decode worker.
         self.drive_tgs_media(now);
+        // Drive the story viewer (media load/decode, read-on-open, auto-advance).
+        self.drive_story_viewer(now);
     }
     /// Advance TGS sticker delivery and the custom-emoji metadata coordinator each frame.
     ///
@@ -4975,6 +5101,15 @@ impl TelegramSession {
             self.clear_screenshot_state();
             self.reset_voice();
             self.reset_video();
+            // Stories are account-scoped: switching away from an existing identity must close
+            // any open viewer (issuing a `closeStory` for the last-viewed story) and drop every
+            // story cache, so a prior account's active stories never leak into the next one.
+            // On the *initial* establishment (None -> Some) there is nothing to reset, and the
+            // freshly-issued `loadActiveStories` correlation must survive, so this is gated on a
+            // prior identity being present.
+            if self.identity.is_some() {
+                self.reset_stories();
+            }
             self.forward_recent.clear();
             self.saved_chat_pending = None;
             self.forward_direct = None;
@@ -6015,6 +6150,10 @@ impl TelegramSession {
         self.delete = None;
         // The image viewer belongs to the lost session; close it.
         self.clear_viewer();
+        // Stories are account-scoped: close any open viewer (issuing a `closeStory`
+        // for the last-viewed story) and drop every story cache, so a new login never
+        // shows a prior account's active stories.
+        self.reset_stories();
         // Temporary reaction/poll state is scoped to the lost session too.
         self.clear_reaction_state();
     }
@@ -9605,6 +9744,12 @@ impl TelegramSession {
                     if self.filing.is_none() && self.pending_me.is_none() {
                         self.request_get_me();
                     }
+                    // Load the active-stories list exactly once per login. A 404 error reply
+                    // (server "no more") also counts as fully loaded, so we never re-request
+                    // every frame; the strip simply reflects whatever was last reported.
+                    if !self.stories_loaded {
+                        self.request_load_active_stories();
+                    }
                 }
                 match &auth {
                     AuthState::Failed(msg) => self.note = format!("Login failed: {msg}"),
@@ -10096,6 +10241,26 @@ impl TelegramSession {
                 let cmds = self.downloads.on_reply(&raw);
                 self.route_download_commands(cmds);
             }
+            // A story was added / edited: update the content cache and, if the viewer is
+            // on that story, let it re-read the new content on the next frame.
+            TgEvent::Story(story) => self.apply_story_update(*story),
+            // A story became inaccessible: evict it and, if it is the one being viewed,
+            // advance/close rather than showing a vanished story.
+            TgEvent::StoryDeleted { chat_id, story_id } => {
+                self.apply_story_deleted(chat_id, story_id);
+            }
+            // A chat's active-story list changed. Only main-list entries update the
+            // strip; archive entries are kept out of it.
+            TgEvent::ActiveStories(packet) => self.apply_active_stories(*packet),
+            // The number of chats with active stories in a list changed. Only the main
+            // list is surfaced; the count is informational and not tracked.
+            TgEvent::StoryListChatCount {
+                is_main_list: _,
+                chat_count: _,
+            } => {}
+            // A correlated story reply (loadActiveStories / open / close / reaction /
+            // getStory). Exact-correlated by `@extra` token; unmatched are dropped.
+            TgEvent::Stories(raw) => self.apply_stories_reply(&raw),
             // A YouTube player handoff reply (currently unused by the controller, which
             // drives the player entirely via its own process stdout; kept for symmetry).
             TgEvent::YouTube(_raw) => {}
@@ -10113,6 +10278,9 @@ impl TelegramSession {
         self.tgs_stickers.handle_update(file);
         self.emoji_media.on_file_update(file);
         self.feed_sponsored_file(file);
+        // Story media is downloaded on the `fzys` lane (never the download manager); record
+        // the local path when the file we asked for completes.
+        self.apply_story_file(file);
         let outcome =
             self.transfer
                 .handle_file_update(file, preview::AuthEpoch(self.epoch), Instant::now());
@@ -10161,6 +10329,972 @@ impl TelegramSession {
             _ => {}
         }
     }
+    // ------------------------------------------------------------- stories
+
+    /// A fresh mono-tonic `fzys<n>` correlation token for a story request, advancing the
+    /// session counter so a later reply can never collide with an earlier request.
+    fn fresh_story_extra(&mut self) -> String {
+        let seq = self.story_extra_next;
+        self.story_extra_next = self.story_extra_next.wrapping_add(1);
+        stories::stories_extra(seq)
+    }
+
+    /// Build and send a `loadActiveStories` request for the main story list. Sent exactly
+    /// once per login; a 404 error reply also means "no more stories", marking the load
+    /// complete so it is never re-requested each frame.
+    fn request_load_active_stories(&mut self) {
+        if self.stories_loaded {
+            return;
+        }
+        let extra = self.fresh_story_extra();
+        self.client
+            .send(stories::load_active_stories_request(&extra));
+        self.story_reply
+            .insert(extra, StoryReplyKind::LoadActiveStories);
+    }
+
+    /// Cache a full story reported by the server. No optimism: the chosen reaction and the
+    /// reply capability only ever reflect what the server pushed.
+    fn apply_story_update(&mut self, story: stories::Story) {
+        self.stories.apply_story(story);
+    }
+
+    /// A story became inaccessible: evict it from the content cache and the active list,
+    /// and, if it is the one being viewed, drop it from the viewer's ordered list (the
+    /// driver closes or advances if that empties the list).
+    fn apply_story_deleted(&mut self, chat_id: i64, story_id: i32) {
+        self.stories.apply_story_deleted(chat_id, story_id);
+        self.story_photo.remove(&(chat_id, story_id));
+        if self
+            .story_video_source
+            .as_ref()
+            .is_some_and(|s| s.0 == chat_id && s.1 == story_id)
+        {
+            self.story_video = None;
+            self.story_video_source = None;
+        }
+        if self
+            .story_viewer
+            .as_ref()
+            .is_some_and(|v| v.chat_id == chat_id)
+        {
+            let viewer = self.story_viewer.as_mut().unwrap();
+            let idx = viewer.ids.iter().position(|id| *id == story_id);
+            viewer.ids.retain(|id| *id != story_id);
+            if let Some(idx) = idx
+                && idx < viewer.pos
+                && viewer.pos > 0
+            {
+                viewer.pos -= 1;
+            }
+            if viewer.ids.is_empty() {
+                viewer.pos = 0;
+            } else if viewer.pos >= viewer.ids.len() {
+                viewer.pos = viewer.ids.len() - 1;
+            }
+        }
+    }
+
+    /// A chat's active-story list changed. Only the main list is surfaced; archive entries
+    /// are kept out of the strip. If the viewer is on this chat, its ordered id list is
+    /// refreshed so an added/removed story is reflected live.
+    fn apply_active_stories(&mut self, packet: stories::ActiveStoriesPacket) {
+        if packet.is_main_list {
+            self.stories.apply_active(packet.chat_id, packet.active);
+        }
+        if self
+            .story_viewer
+            .as_ref()
+            .is_some_and(|v| v.chat_id == packet.chat_id)
+            && packet.is_main_list
+        {
+            let viewer = self.story_viewer.as_mut().unwrap();
+            let ids: Vec<i32> = self
+                .stories
+                .active_of(packet.chat_id)
+                .map(|a| a.stories.iter().map(|s| s.id).collect())
+                .unwrap_or_default();
+            if ids.is_empty() {
+                viewer.ids.clear();
+                viewer.pos = 0;
+            } else {
+                viewer.ids = ids;
+                if viewer.pos >= viewer.ids.len() {
+                    viewer.pos = viewer.ids.len() - 1;
+                }
+            }
+        }
+    }
+
+    /// Route a correlated story reply by its `@extra` token. Unmatched replies (not one we
+    /// issued) are dropped. No optimistic state is assumed: the server push updates carry the
+    /// real chosen-reaction / active-list changes.
+    fn apply_stories_reply(&mut self, raw: &str) {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
+            return;
+        };
+        let Some(extra) = v.get("@extra").and_then(|e| e.as_str()).map(str::to_string) else {
+            return;
+        };
+        let Some(kind) = self.story_reply.get(&extra).copied() else {
+            return;
+        };
+        let type_str = v.get("@type").and_then(|t| t.as_str()).unwrap_or("");
+        let is_error = type_str == "error";
+        let code_is_404 = is_error && v.pointer("/code").and_then(|c| c.as_i64()) == Some(404);
+        match kind {
+            StoryReplyKind::LoadActiveStories => {
+                // A server 404 means "no more active stories", which is a fully-loaded end
+                // state, never a reason to keep re-requesting every frame.
+                if !is_error || code_is_404 {
+                    self.stories_loaded = true;
+                }
+                self.story_reply.remove(&extra);
+            }
+            StoryReplyKind::GetStory(_chat_id, _story_id) => {
+                if type_str == "story"
+                    && let Some(story) = stories::parse_story(&v)
+                {
+                    self.apply_story_update(story);
+                }
+                self.story_reply.remove(&extra);
+            }
+            StoryReplyKind::Download(_file_id) => {
+                // A correlated `downloadFile` reply carries the `file` object; record the
+                // local path if the transfer is already complete.
+                if type_str == "file"
+                    && let Some(file) = preview::TdFile::from_value(&v)
+                {
+                    self.apply_story_file(&file);
+                }
+                self.story_reply.remove(&extra);
+            }
+            StoryReplyKind::Open | StoryReplyKind::Close | StoryReplyKind::SetReaction => {
+                // The server pushes the resulting state via updateStory /
+                // updateChatActiveStories; nothing is assumed locally.
+                self.story_reply.remove(&extra);
+            }
+        }
+    }
+
+    /// Clear all story state on auth/account loss, issuing a `closeStory` for the last-viewed
+    /// story so the server stops tracking it as open for this account.
+    fn reset_stories(&mut self) {
+        self.close_open_story();
+        self.story_viewer = None;
+        self.stories.clear();
+        self.story_photo.clear();
+        self.story_video = None;
+        self.story_video_source = None;
+        self.story_media.clear();
+        self.stories_loaded = false;
+        self.story_reply.clear();
+    }
+
+    /// The `(poster_chat_id, story_id)` currently shown, if the viewer has a valid position.
+    fn story_current(&self) -> Option<(i64, i32)> {
+        let viewer = self.story_viewer.as_ref()?;
+        let story_id = viewer.ids.get(viewer.pos).copied()?;
+        Some((viewer.chat_id, story_id))
+    }
+
+    /// Whether a `getStory` request for this story is already in flight (so we never spam a
+    /// new correlated request every frame while the server is still answering).
+    fn story_has_pending_get(&self, chat_id: i64, story_id: i32) -> bool {
+        self.story_reply
+            .values()
+            .any(|k| matches!(k, StoryReplyKind::GetStory(c, s) if *c == chat_id && *s == story_id))
+    }
+
+    /// Open the story viewer on `chat_id`, positioning at the requested story (a specific
+    /// story, the first unread, or the last). Rebuilds the ordered id list from the active
+    /// data; for a lone story target with no active list it shows just that story.
+    fn open_story_viewer(&mut self, chat_id: i64, target: StoryTarget) {
+        let mut ids: Vec<i32> = self
+            .stories
+            .active_of(chat_id)
+            .map(|a| a.stories.iter().map(|s| s.id).collect())
+            .unwrap_or_default();
+        let mut pos = 0usize;
+        if ids.is_empty() {
+            let StoryTarget::Story(id) = target else {
+                return;
+            };
+            ids = vec![id];
+        } else {
+            pos = match target {
+                StoryTarget::FirstUnread => self
+                    .stories
+                    .active_of(chat_id)
+                    .and_then(|a| a.first_unread())
+                    .and_then(|id| ids.iter().position(|x| *x == id))
+                    .unwrap_or(0),
+                StoryTarget::Story(id) => ids.iter().position(|x| *x == id).unwrap_or(0),
+                StoryTarget::Last => ids.len().saturating_sub(1),
+            };
+        }
+        self.story_viewer = Some(StoryViewer {
+            chat_id,
+            ids,
+            pos,
+            paused: false,
+            started_at: Instant::now(),
+            paused_at: None,
+            reply_input: String::new(),
+            notice: None,
+            opened_story: None,
+        });
+        self.story_video = None;
+        self.story_video_source = None;
+    }
+
+    /// Tell the server the viewer is leaving the currently-open story. Only a story that was
+    /// actually `openStory`-marked is closed; if none was opened yet the current position is
+    /// used as a fallback. Clears the `opened_story` marker so leaving a story is never
+    /// reported twice. Every path that moves off a story (next/prev/close/reset) goes through
+    /// here so the server read pointer and view count stay accurate.
+    fn close_open_story(&mut self) {
+        let (chat_id, story_id) = match self.story_viewer.as_ref() {
+            Some(viewer) => match viewer
+                .opened_story
+                .or_else(|| viewer.ids.get(viewer.pos).copied())
+            {
+                Some(id) => (viewer.chat_id, id),
+                None => return,
+            },
+            None => return,
+        };
+        let extra = self.fresh_story_extra();
+        self.client
+            .send(stories::close_story_request(&extra, chat_id, story_id));
+        self.story_reply.insert(extra, StoryReplyKind::Close);
+        if let Some(viewer) = self.story_viewer.as_mut() {
+            viewer.opened_story = None;
+        }
+    }
+
+    /// Close the story viewer, issuing a `closeStory` for the currently-open story so the
+    /// server stops counting it as viewed and stays accurate about the read pointer.
+    fn close_story_viewer(&mut self) {
+        self.close_open_story();
+        self.story_viewer = None;
+        self.story_video = None;
+        self.story_video_source = None;
+    }
+
+    /// Advance to the next story in the current chat; after the last story advance to the
+    /// next chat that has an active list; after the last chat the viewer closes.
+    fn story_next(&mut self) {
+        let Some((chat_id, _)) = self.story_current() else {
+            return;
+        };
+        let ids = self.story_viewer.as_ref().unwrap().ids.clone();
+        let pos = self.story_viewer.as_ref().unwrap().pos;
+        if pos + 1 < ids.len() {
+            // Leaving the current story: close it before the viewer moves on, and never
+            // report it open again.
+            self.close_open_story();
+            let viewer = self.story_viewer.as_mut().unwrap();
+            viewer.pos += 1;
+            viewer.started_at = Instant::now();
+            viewer.paused_at = viewer.paused.then_some(viewer.started_at);
+            viewer.opened_story = None;
+            self.story_video = None;
+            self.story_video_source = None;
+        } else {
+            let ordered = self.active_story_chats();
+            let next = ordered
+                .iter()
+                .position(|c| *c == chat_id)
+                .and_then(|i| ordered.get(i + 1).copied());
+            match next {
+                Some(next_chat) => {
+                    self.close_open_story();
+                    self.open_story_viewer(next_chat, StoryTarget::FirstUnread);
+                }
+                None => self.close_story_viewer(),
+            }
+        }
+    }
+
+    /// Move to the previous story in this chat, or the last story of the previous chat.
+    fn story_prev(&mut self) {
+        let Some((chat_id, _)) = self.story_current() else {
+            return;
+        };
+        let pos = self.story_viewer.as_ref().unwrap().pos;
+        if pos > 0 {
+            self.close_open_story();
+            let viewer = self.story_viewer.as_mut().unwrap();
+            viewer.pos -= 1;
+            viewer.started_at = Instant::now();
+            viewer.paused_at = viewer.paused.then_some(viewer.started_at);
+            viewer.opened_story = None;
+            self.story_video = None;
+            self.story_video_source = None;
+        } else {
+            let ordered = self.active_story_chats();
+            let prev = ordered
+                .iter()
+                .position(|c| *c == chat_id)
+                .and_then(|i| i.checked_sub(1).and_then(|p| ordered.get(p).copied()));
+            if let Some(prev_chat) = prev {
+                self.close_open_story();
+                self.open_story_viewer(prev_chat, StoryTarget::Last);
+            }
+        }
+    }
+
+    /// Toggle the auto-advance pause. Paused stories never auto-advance; the accumulated
+    /// elapsed time is preserved so resuming continues from where it stopped.
+    fn story_toggle_pause(&mut self) {
+        self.story_toggle_pause_at(Instant::now());
+    }
+
+    /// Toggle auto-advance pause at an explicit instant (a seam for tests). Pausing records
+    /// when it happened; resuming shifts `started_at` forward by the paused span so the time
+    /// spent paused is never counted toward auto-advance.
+    fn story_toggle_pause_at(&mut self, now: Instant) {
+        let Some(viewer) = self.story_viewer.as_mut() else {
+            return;
+        };
+        if viewer.paused {
+            // Resuming: account for the paused span so it is not counted as story time.
+            if let Some(paused_at) = viewer.paused_at.take() {
+                let span = now.saturating_duration_since(paused_at);
+                // Instant has no saturating_add; checked_add never overflows for a paused
+                // span, and falls back to the original start only in an impossible case.
+                viewer.started_at = viewer
+                    .started_at
+                    .checked_add(span)
+                    .unwrap_or(viewer.started_at);
+            }
+            viewer.paused = false;
+        } else {
+            viewer.paused = true;
+            viewer.paused_at = Some(now);
+        }
+    }
+
+    /// Send a `setStoryReaction` like for the current story (heart). The chosen reaction is
+    /// reflected only once the server pushes it via `updateStory`; no optimism.
+    fn story_like(&mut self) {
+        let Some((chat_id, story_id)) = self.story_current() else {
+            return;
+        };
+        let extra = self.fresh_story_extra();
+        self.client.send(stories::set_story_reaction_request(
+            &extra,
+            chat_id,
+            story_id,
+            Some(&reactions::Reaction::Emoji("\u{2764}".into())),
+        ));
+        self.story_reply.insert(extra, StoryReplyKind::SetReaction);
+    }
+
+    /// Send a `setStoryReaction` unlike (`reaction_type: null`) for the current story.
+    fn story_unlike(&mut self) {
+        let Some((chat_id, story_id)) = self.story_current() else {
+            return;
+        };
+        let extra = self.fresh_story_extra();
+        self.client.send(stories::set_story_reaction_request(
+            &extra, chat_id, story_id, None,
+        ));
+        self.story_reply.insert(extra, StoryReplyKind::SetReaction);
+    }
+
+    /// Whether the current story may be replied to: the poster must be a private (1:1 user)
+    /// chat and the full story must be cached and explicitly allowed replies. Fails closed:
+    /// an uncached story is never considered replyable, so the control only appears once the
+    /// real `can_be_replied` is known.
+    fn story_reply_allowed(&self, chat_id: i64, story_id: i32) -> bool {
+        let private = self
+            .state
+            .chats
+            .get(&chat_id)
+            .is_some_and(|c| matches!(c.kind, ChatKind::Private));
+        if !private {
+            return false;
+        }
+        self.stories
+            .story(chat_id, story_id)
+            .is_some_and(|story| story.can_be_replied)
+    }
+
+    /// Send a text reply to the current story as an ordinary outbox `sendMessage` (via
+    /// `inputMessageReplyToStory`). The notice reflects the optimistic dispatch; the outbox
+    /// reports success/failure through the normal pipeline.
+    fn story_reply_send(&mut self, text: &str) {
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let Some((chat_id, story_id)) = self.story_current() else {
+            return;
+        };
+        if !self.story_reply_allowed(chat_id, story_id) {
+            return;
+        }
+        let extra = self.client.fresh_extra();
+        let request = stories::story_reply_request(&extra, chat_id, chat_id, story_id, &text);
+        self.outbox.push(OutboxEntry {
+            extra,
+            chat_id,
+            text: text.clone(),
+            status: SendStatus::Sending,
+            tdlib_id: None,
+            error: None,
+            temp_dir: None,
+        });
+        self.client.send(request);
+        let now = Instant::now();
+        if let Some(viewer) = self.story_viewer.as_mut() {
+            viewer.reply_input.clear();
+            viewer.notice = Some(("Reply sent".to_string(), now));
+        }
+    }
+
+    /// Apply a recorded viewer intent after the egui windows release their borrows.
+    fn apply_story_viewer_action(&mut self, action: StoryViewerAction) {
+        match action {
+            StoryViewerAction::Next => self.story_next(),
+            StoryViewerAction::Prev => self.story_prev(),
+            StoryViewerAction::Close => self.close_story_viewer(),
+            StoryViewerAction::TogglePause => self.story_toggle_pause(),
+            StoryViewerAction::Like => self.story_like(),
+            StoryViewerAction::Unlike => self.story_unlike(),
+            StoryViewerAction::Reply(text) => self.story_reply_send(&text),
+        }
+    }
+
+    /// Chats with a non-empty main-list active-story strip, ordered (highest `order` first).
+    fn active_story_chats(&self) -> Vec<i64> {
+        self.stories
+            .active_chats_ordered()
+            .into_iter()
+            .filter(|cid| {
+                self.stories
+                    .active_of(*cid)
+                    .is_some_and(|a| !a.stories.is_empty())
+            })
+            .collect()
+    }
+
+    /// The fully-downloaded local path for a story's media file, if TDLib reports it complete.
+    /// Tracked in the story-local media map, never the user-visible download manager.
+    fn story_media_path(&self, file_id: i32) -> Option<std::path::PathBuf> {
+        self.story_media.get(&file_id).and_then(|m| m.path.clone())
+    }
+
+    /// Record a completed story-media download from an `updateFile`/`downloadFile` reply.
+    /// Only files this session asked for on the story lane are accepted, and only when the
+    /// transfer is fully complete and has a real local path.
+    fn apply_story_file(&mut self, file: &preview::TdFile) {
+        if !self.story_media.contains_key(&file.id) {
+            return;
+        }
+        if file.download_completed
+            && let Some(path) = &file.local_path
+            && let Some(entry) = self.story_media.get_mut(&file.id)
+        {
+            entry.path = Some(std::path::PathBuf::from(path));
+        }
+    }
+
+    /// Issue a `downloadFile` for a story media file on the `fzys` lane (never the download
+    /// manager, so the Downloads panel is not polluted by a fake story message id). No-op if
+    /// already requested. The local path is recorded once TDLib reports completion via
+    /// `updateFile` or the correlated `downloadFile` reply.
+    fn story_request_media(&mut self, file_id: i32) {
+        if self.story_media.get(&file_id).is_some_and(|m| m.requested) {
+            return;
+        }
+        let extra = self.fresh_story_extra();
+        let json = serde_json::json!({
+            "@type": "downloadFile",
+            "file_id": file_id,
+            "priority": 1,
+            "offset": 0,
+            "limit": 0,
+            "synchronous": false,
+            "@extra": extra,
+        });
+        self.client.send(json.to_string());
+        self.story_reply
+            .insert(extra, StoryReplyKind::Download(file_id));
+        self.story_media.entry(file_id).or_default().requested = true;
+    }
+
+    /// Drive the story viewer each frame: clamp the position, mark the current story read
+    /// (`openStory`), request full content and media, advance playback, and auto-advance.
+    fn drive_story_viewer(&mut self, now: Instant) {
+        if self.story_viewer.is_none() {
+            return;
+        }
+        let Some((chat_id, story_id)) = self.story_current() else {
+            // Out of range (empty list or past the end): the server should not be told to
+            // keep a story open; close the viewer.
+            self.close_story_viewer();
+            return;
+        };
+        // Read-on-open: mark this story read exactly once while it is displayed.
+        if self.story_viewer.as_ref().unwrap().opened_story != Some(story_id) {
+            let extra = self.fresh_story_extra();
+            self.client
+                .send(stories::open_story_request(&extra, chat_id, story_id));
+            self.story_reply.insert(extra, StoryReplyKind::Open);
+            self.story_viewer.as_mut().unwrap().opened_story = Some(story_id);
+        }
+        // Request/download/decode/play the story media.
+        self.story_prepare_media(chat_id, story_id);
+        // Advance any live story-video playback.
+        if let Some(player) = &mut self.story_video {
+            player.advance();
+        }
+        // Auto-advance on elapsed time (photos 5 s, videos their duration), never while
+        // paused. The timer is the wall-clock since the story started, not a playback pos.
+        let paused = self.story_viewer.as_ref().unwrap().paused;
+        if !paused {
+            let started = self.story_viewer.as_ref().unwrap().started_at;
+            let dur = self.story_auto_advance_secs(chat_id, story_id);
+            if now.saturating_duration_since(started) >= Duration::from_secs(dur) {
+                self.story_next();
+            }
+        }
+    }
+
+    /// The auto-advance duration for a story: its video duration for videos, otherwise 5 s.
+    fn story_auto_advance_secs(&self, chat_id: i64, story_id: i32) -> u64 {
+        match self.stories.story(chat_id, story_id).map(|s| &s.content) {
+            Some(stories::StoryContent::Video { duration_secs, .. }) if *duration_secs > 0 => {
+                *duration_secs
+            }
+            _ => 5,
+        }
+    }
+
+    /// The story `date` (Unix seconds) for a viewer header, preferring the cached full story
+    /// and falling back to the active-list placeholder for the same story id.
+    fn story_date(&self, chat_id: i64, story_id: i32) -> Option<i32> {
+        self.stories
+            .story(chat_id, story_id)
+            .map(|s| s.date)
+            .or_else(|| {
+                self.stories
+                    .active_of(chat_id)?
+                    .stories
+                    .iter()
+                    .find(|s| s.id == story_id)
+                    .map(|s| s.date)
+            })
+    }
+
+    /// Request the full story content (if not cached) and drive the media download/decode /
+    /// playback for the currently displayed story.
+    fn story_prepare_media(&mut self, chat_id: i64, story_id: i32) {
+        let Some(story) = self.stories.story(chat_id, story_id).cloned() else {
+            if !self.story_has_pending_get(chat_id, story_id) {
+                let extra = self.fresh_story_extra();
+                self.client
+                    .send(stories::get_story_request(&extra, chat_id, story_id));
+                self.story_reply
+                    .insert(extra, StoryReplyKind::GetStory(chat_id, story_id));
+            }
+            return;
+        };
+        match &story.content {
+            stories::StoryContent::Photo { file_id, .. } => {
+                self.story_request_media(*file_id);
+                if !self.story_photo.contains_key(&(chat_id, story_id))
+                    && let Some(path) = self.story_media_path(*file_id)
+                {
+                    let root = self.files_root.clone();
+                    if let Ok(raster) = raster::decode_path(&path, &root) {
+                        self.story_photo.insert(
+                            (chat_id, story_id),
+                            StoryPhoto {
+                                width: raster.width,
+                                height: raster.height,
+                                rgba: raster.rgba,
+                                texture: None,
+                            },
+                        );
+                        self.evict_story_photo_cap();
+                    }
+                }
+            }
+            stories::StoryContent::Video { file_id, .. } => {
+                self.story_request_media(*file_id);
+                if self.story_video_source != Some((chat_id, story_id, *file_id))
+                    && let Some(path) = self.story_media_path(*file_id)
+                {
+                    let cfg = self.autoplay.cfg();
+                    let opts = super::av_player::OpenOpts {
+                        allowed: true,
+                        muted: self.viewer_prefs.muted,
+                        volume: self.viewer_prefs.volume,
+                    };
+                    let player = super::av_player::AvPlayer::open(
+                        &cfg,
+                        &path,
+                        super::av_player::MediaKind::Video,
+                        opts,
+                    );
+                    self.story_video = Some(player);
+                    self.story_video_source = Some((chat_id, story_id, *file_id));
+                }
+            }
+            stories::StoryContent::Unsupported => {}
+        }
+    }
+
+    /// Bound the decoded story-photo cache so it never grows unbounded as the user advances
+    /// through many stories.
+    fn evict_story_photo_cap(&mut self) {
+        const STORY_PHOTO_CAP: usize = 32;
+        while self.story_photo.len() > STORY_PHOTO_CAP {
+            if let Some(key) = self.story_photo.keys().next().copied() {
+                self.story_photo.remove(&key);
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// The main-list active-stories strip, drawn above the chat list. Each entry is an
+    /// avatar ringed by its read/unread state; clicking opens the viewer at the first unread
+    /// story. Only rendered for the main list (never archive/hidden/search/discovery).
+    fn story_strip_ui(&mut self, ui: &mut egui::Ui) {
+        let chats = self.active_story_chats();
+        if chats.is_empty() {
+            return;
+        }
+        let palette = self.palette;
+        let mut open_chat: Option<i64> = None;
+        ui.horizontal(|ui| {
+            let size = 44.0;
+            for chat_id in &chats {
+                let unread = self
+                    .stories
+                    .active_of(*chat_id)
+                    .is_some_and(|a| a.has_unread());
+                if !self.privacy().sfw_mode {
+                    let file_id = self
+                        .state
+                        .chats
+                        .get(chat_id)
+                        .and_then(|c| c.avatar.as_ref().map(|a| a.file_id));
+                    self.ensure_avatar(
+                        AvatarTarget::Chat(*chat_id),
+                        file_id,
+                        raster::AUTO_PRIORITY,
+                    );
+                }
+                self.visible_sidebar_avatars
+                    .insert(AvatarTarget::Chat(*chat_id));
+                let title = self
+                    .state
+                    .chats
+                    .get(chat_id)
+                    .map(|c| c.title.clone())
+                    .unwrap_or_else(|| format!("#{chat_id}"));
+                let label = story_strip_label(&title);
+                ui.vertical(|ui| {
+                    let (rect, resp) =
+                        ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
+                    let center = rect.center();
+                    let ring = if unread {
+                        palette.accent
+                    } else {
+                        palette.muted
+                    };
+                    ui.painter().circle_stroke(
+                        center,
+                        size * 0.46,
+                        egui::Stroke::new(2.0_f32, ring),
+                    );
+                    self.paint_avatar(ui, AvatarTarget::Chat(*chat_id), center, size * 0.38);
+                    if resp.clicked() {
+                        open_chat = Some(*chat_id);
+                    }
+                    ui.add_space(2.0);
+                    ui.label(egui::RichText::new(&label).weak().size(11.0));
+                });
+                ui.add_space(8.0);
+            }
+        });
+        if let Some(chat_id) = open_chat {
+            self.open_story_viewer(chat_id, StoryTarget::FirstUnread);
+        }
+    }
+
+    /// The segmented progress bar over a chat's stories. Completed segments are filled; the
+    /// current is highlighted proportionally to `fill` (0..=1) when known, otherwise kept
+    /// filled; future segments are muted. The bar is allocated from the cursor, never drawn at
+    /// an absolute screen position, so it respects the window layout.
+    fn story_progress_bar(&self, ui: &mut egui::Ui, ids: &[i32], pos: usize, fill: Option<f32>) {
+        if ids.is_empty() {
+            return;
+        }
+        let palette = self.palette;
+        let n = ids.len();
+        let spacing = 3.0;
+        let (bar_rect, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 3.0), egui::Sense::hover());
+        let total_w = bar_rect.width();
+        let seg_w = ((total_w - spacing * (n as f32 - 1.0)) / n as f32).max(4.0);
+        let seg_h = bar_rect.height();
+        let mut x = bar_rect.min.x;
+        let y = bar_rect.center().y;
+        for i in 0..n {
+            let seg = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(seg_w, seg_h));
+            let color = if i < pos {
+                palette.accent
+            } else {
+                palette.muted
+            };
+            ui.painter().rect_filled(seg, 1.5, color);
+            if i == pos {
+                if let Some(f) = fill {
+                    let frac = f.clamp(0.0, 1.0);
+                    let filled = egui::Rect::from_min_size(
+                        egui::pos2(x, y),
+                        egui::vec2(seg_w * frac, seg_h),
+                    );
+                    ui.painter().rect_filled(filled, 1.5, palette.accent);
+                } else {
+                    ui.painter().rect_filled(seg, 1.5, palette.accent);
+                }
+            }
+            x += seg_w + spacing;
+        }
+    }
+
+    /// Render the current story's media in the viewer, decoding/uploading photo textures and
+    /// reusing the AV player for video. Falls back to a label for a not-yet-ready video or an
+    /// unsupported content type.
+    fn story_media_ui(&mut self, ui: &mut egui::Ui, chat_id: i64, story_id: Option<i32>) {
+        let Some(story_id) = story_id else {
+            return;
+        };
+        let avail = ui.available_size();
+        let max_h = (avail.y - 84.0).max(120.0);
+        let pause_placeholder = |ui: &mut egui::Ui| {
+            ui.allocate_exact_size(egui::vec2(avail.x.min(360.0), max_h), egui::Sense::hover());
+            ui.centered_and_justified(|ui| {
+                ui.label(egui::RichText::new("...").weak().size(32.0));
+            });
+        };
+        let Some(story) = self.stories.story(chat_id, story_id).cloned() else {
+            pause_placeholder(ui);
+            return;
+        };
+        match &story.content {
+            stories::StoryContent::Photo { .. } => {
+                if let Some(photo) = self.story_photo.get_mut(&(chat_id, story_id)) {
+                    if photo.texture.is_none() && !photo.rgba.is_empty() {
+                        let size = [photo.width as usize, photo.height as usize];
+                        let image = egui::ColorImage::from_rgba_unmultiplied(size, &photo.rgba);
+                        photo.rgba = Vec::new();
+                        photo.texture = Some(ui.ctx().load_texture(
+                            "story-photo",
+                            image,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
+                    if let Some(tex) = &photo.texture {
+                        let img_size = tex.size_vec2();
+                        let fit = (avail.x / img_size.x).min(max_h / img_size.y).min(1.0);
+                        let draw = img_size * fit.max(0.05);
+                        ui.add(
+                            egui::Image::new((tex.id(), draw))
+                                .sense(egui::Sense::hover())
+                                .fit_to_exact_size(draw),
+                        );
+                        return;
+                    }
+                }
+                pause_placeholder(ui);
+            }
+            stories::StoryContent::Video {
+                duration_secs,
+                width,
+                height,
+                ..
+            } => {
+                if let Some(player) = self.story_video.as_mut()
+                    && let Some(tex) = player.current_texture(ui.ctx())
+                {
+                    let img_size = tex.size_vec2();
+                    let fit = (avail.x / img_size.x).min(max_h / img_size.y).min(1.0);
+                    let draw = img_size * fit.max(0.05);
+                    ui.add(
+                        egui::Image::new((tex.id(), draw))
+                            .sense(egui::Sense::hover())
+                            .fit_to_exact_size(draw),
+                    );
+                    return;
+                }
+                let label = format!(
+                    "Video story ({}:{:02})",
+                    duration_secs / 60,
+                    duration_secs % 60
+                );
+                let _ = (width, height);
+                ui.allocate_exact_size(egui::vec2(avail.x.min(360.0), max_h), egui::Sense::hover());
+                ui.centered_and_justified(|ui| {
+                    ui.label(egui::RichText::new(label).weak().size(16.0));
+                });
+            }
+            stories::StoryContent::Unsupported => {
+                ui.allocate_exact_size(egui::vec2(avail.x.min(360.0), max_h), egui::Sense::hover());
+                ui.centered_and_justified(|ui| {
+                    ui.label("This story can't be shown");
+                });
+            }
+        }
+    }
+
+    /// The full-size story viewer window. Rendered independently of the selected chat (a chat
+    /// switch never closes it), collecting intents that are applied after the window closes.
+    fn story_viewer_ui(&mut self, ctx: &egui::Context) {
+        if self.story_viewer.is_none() {
+            return;
+        }
+        let (left, right, esc) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::ArrowLeft),
+                i.key_pressed(egui::Key::ArrowRight),
+                i.key_pressed(egui::Key::Escape),
+            )
+        });
+        let mut open = true;
+        let mut actions: Vec<StoryViewerAction> = Vec::new();
+        egui::Window::new("Story")
+            .id(egui::Id::new("story-viewer"))
+            .open(&mut open)
+            .resizable(true)
+            .default_width(420.0)
+            .default_height(600.0)
+            .show(ctx, |ui| {
+                let Some(viewer) = self.story_viewer.as_ref() else {
+                    return;
+                };
+                let chat_id = viewer.chat_id;
+                let pos = viewer.pos;
+                let ids = viewer.ids.clone();
+                let paused = viewer.paused;
+                let notice = viewer.notice.clone();
+                let story_id = ids.get(pos).copied();
+                let reply_allowed =
+                    story_id.is_some_and(|sid| self.story_reply_allowed(chat_id, sid));
+                // Viewer header: the poster chat title plus a relative time from the story
+                // date (UI only; never logged). The title comes from the loaded chat, or the
+                // id as a fallback, and the time from the full story (or its active-list
+                // placeholder) when known.
+                if let Some(sid) = story_id {
+                    let title = self
+                        .state
+                        .chats
+                        .get(&chat_id)
+                        .map(|c| c.title.clone())
+                        .unwrap_or_else(|| format!("#{chat_id}"));
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(&title).strong());
+                        if let Some(date) = self.story_date(chat_id, sid) {
+                            ui.label(egui::RichText::new(story_relative_time(date)).weak());
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+                let fill = if let Some(sid) = story_id {
+                    let started = self.story_viewer.as_ref().unwrap().started_at;
+                    let dur = self.story_auto_advance_secs(chat_id, sid);
+                    let elapsed = Instant::now()
+                        .saturating_duration_since(started)
+                        .as_secs_f32();
+                    Some((elapsed / dur.max(1) as f32).clamp(0.0, 1.0))
+                } else {
+                    None
+                };
+                self.story_progress_bar(ui, &ids, pos, fill);
+                ui.add_space(6.0);
+                self.story_media_ui(ui, chat_id, story_id);
+                if let Some(story) = story_id.and_then(|sid| self.stories.story(chat_id, sid))
+                    && !story.caption.is_empty()
+                {
+                    ui.add(egui::Label::new(egui::RichText::new(&story.caption).size(14.0)).wrap());
+                }
+                if let Some(story) = story_id.and_then(|sid| self.stories.story(chat_id, sid)) {
+                    let liked = story.is_liked();
+                    let like_label = if liked { "Liked" } else { "Like" };
+                    if ui.button(like_label).clicked() {
+                        actions.push(if liked {
+                            StoryViewerAction::Unlike
+                        } else {
+                            StoryViewerAction::Like
+                        });
+                    }
+                }
+                ui.horizontal(|ui| {
+                    let pause_label = if paused { "Resume" } else { "Pause" };
+                    if ui.button(pause_label).clicked() {
+                        actions.push(StoryViewerAction::TogglePause);
+                    }
+                    if ui.button("Prev").clicked() {
+                        actions.push(StoryViewerAction::Prev);
+                    }
+                    if ui.button("Next").clicked() {
+                        actions.push(StoryViewerAction::Next);
+                    }
+                    if ui.button("Close").clicked() {
+                        actions.push(StoryViewerAction::Close);
+                    }
+                });
+                if reply_allowed {
+                    ui.horizontal(|ui| {
+                        let width = (ui.available_width() - 64.0).max(80.0);
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(
+                                &mut self.story_viewer.as_mut().unwrap().reply_input,
+                            )
+                            .hint_text("Write a reply...")
+                            .desired_width(width),
+                        );
+                        let enter =
+                            ui.input(|i| i.key_pressed(egui::Key::Enter)) && resp.lost_focus();
+                        let send = ui.button("Send").clicked();
+                        if send || enter {
+                            let text = self.story_viewer.as_ref().unwrap().reply_input.clone();
+                            actions.push(StoryViewerAction::Reply(text));
+                        }
+                    });
+                }
+                if let Some((text, at)) = notice
+                    && at.elapsed() < Duration::from_secs(3)
+                {
+                    ui.colored_label(self.palette.accent, text);
+                }
+                // A live story video needs continuous repaints to keep frames flowing.
+                if self.story_video.is_some() {
+                    ui.ctx().request_repaint();
+                }
+            });
+        if left {
+            actions.push(StoryViewerAction::Prev);
+        }
+        if right {
+            actions.push(StoryViewerAction::Next);
+        }
+        if esc || !open {
+            actions.push(StoryViewerAction::Close);
+        }
+        for action in actions {
+            self.apply_story_viewer_action(action);
+        }
+    }
+
     fn route_compose_commands(&mut self, cmds: Vec<super::compose_media::Command>) {
         for cmd in cmds {
             match cmd {
@@ -13623,6 +14757,7 @@ impl TelegramSession {
                         reply_count: None,
                         author_signature: String::new(),
                         via_bot_user_id: 0,
+                        story: None,
                     },
                 );
             }
@@ -19405,6 +20540,12 @@ impl TelegramSession {
             self.global_search_ui(ui);
             return;
         }
+        // The active-stories strip sits above the chat list on the main list only
+        // (never the archive list, hidden chats, global search or discovery).
+        if self.current_list == ChatListId::Main && !self.show_hidden_chats {
+            self.story_strip_ui(ui);
+            ui.add_space(6.0);
+        }
         ui.add_space(6.0);
         let query = self.sidebar_query.trim().to_lowercase();
         let mut chats = if self.show_hidden_chats {
@@ -20991,6 +22132,8 @@ impl TelegramSession {
         self.folder_delete_confirm_ui(ui.ctx());
         // The full-size AV media viewer (video/audio/voice/video-note).
         self.av_viewer_ui(ui.ctx());
+        // The full-size story viewer (independent of the selected chat).
+        self.story_viewer_ui(ui.ctx());
     }
     /// Whether the in-chat search bar is shown: toggled open from the header, or kept
     /// visible by an active search (typed query, non-default filter, or results).
@@ -23668,6 +24811,16 @@ impl TelegramSession {
                 // Compact AV row / Play button for voice, audio and video-note messages
                 // (no inline media), opening the full viewer on demand.
                 self.render_av_affordance(ui, m);
+                // A `messageStory` bubble gets an explicit "Open story" affordance so the
+                // user can jump straight into the story it references.
+                if let Some(story) = m.story
+                    && ui.button("Open story").clicked()
+                {
+                    self.open_story_viewer(
+                        story.poster_chat_id,
+                        StoryTarget::Story(story.story_id),
+                    );
+                }
                 if let Some(reactions) = &m.reactions {
                     self.render_reactions_ui(ui, m, reactions);
                 }
@@ -26694,6 +27847,35 @@ fn bubble_grouped(a: &DisplayMsg, b: &DisplayMsg) -> bool {
         _ => false,
     }
 }
+/// A compact relative age ("5s", "3m", "2h", "1d") for a story header, based on the
+/// story's Unix date and the wall clock. UI-only; never logged.
+fn story_relative_time(date: i32) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let delta = now.saturating_sub(date as i64).max(0);
+    if delta < 60 {
+        format!("{delta}s")
+    } else if delta < 3_600 {
+        format!("{}m", delta / 60)
+    } else if delta < 86_400 {
+        format!("{}h", delta / 3_600)
+    } else {
+        format!("{}d", delta / 86_400)
+    }
+}
+
+/// A short ASCII label for a story-strip entry: the chat title truncated to ~10 chars with a
+/// trailing "...", so a long title never overflows the small strip cell. UI-only; never logged.
+fn story_strip_label(title: &str) -> String {
+    let mut out: String = title.chars().take(10).collect();
+    if title.chars().count() > 10 {
+        out.push_str("...");
+    }
+    out
+}
+
 fn truncate_snippet(text: &str, max_chars: usize) -> String {
     let trimmed = text.trim();
     if trimmed.chars().count() <= max_chars {
@@ -27515,6 +28697,29 @@ mod tests {
                 })
                 .collect()
         }
+
+        /// The chronological `(kind, poster_chat_id, story_id)` for every `openStory`/
+        /// `closeStory` request, in absolute send order. Used to assert that leaving a story
+        /// is always reported before the next story is opened.
+        fn story_open_close_events(&self) -> Vec<(String, i64, i64)> {
+            self.sent
+                .borrow()
+                .iter()
+                .filter_map(|raw| {
+                    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+                    let t = v.get("@type")?.as_str()?;
+                    if t == "openStory" || t == "closeStory" {
+                        Some((
+                            t.to_string(),
+                            v.get("story_poster_chat_id")?.as_i64()?,
+                            v.get("story_id")?.as_i64()?,
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        }
     }
     impl TgClient for FakeClient {
         fn send(&self, json: String) {
@@ -27621,6 +28826,7 @@ mod tests {
             reply_count: None,
             author_signature: String::new(),
             via_bot_user_id: 0,
+            story: None,
         }
     }
     /// A minimal verified folder set for tests: one folder with id 5.
@@ -29990,6 +31196,7 @@ mod tests {
                 reply_count: None,
                 author_signature: String::new(),
                 via_bot_user_id: 0,
+                story: None,
             })
             .collect();
         SearchReply {
@@ -38433,6 +39640,7 @@ mod tests {
             reply_count: None,
             author_signature: String::new(),
             via_bot_user_id: 0,
+            story: None,
         };
         handle.push(TgEvent::Reply {
             extra: extra.clone(),
@@ -46266,6 +47474,386 @@ mod tests {
         assert_eq!(session.outbox[0].status, SendStatus::Failed);
         assert!(session.outbox[0].temp_dir.is_none());
         assert!(!path.exists(), "failed settle must remove the temp dir");
+    }
+
+    // ------------------------------------------------------- stories (session)
+
+    /// A session brought through a full Ready login (authorization + getMe identity),
+    /// which arms the story lane and sends the single `loadActiveStories` request. The
+    /// `establish_identity` helper is shared with the rest of the suite so the story
+    /// lane is exercised on top of the normal identity establishment.
+    fn story_session() -> (TelegramSession, FakeClient) {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        establish_identity(&mut session, &handle);
+        (session, handle)
+    }
+
+    /// A raw `updateChatActiveStories` update for the main story list, used to seed the
+    /// active-stories strip with the given placeholders and read pointer.
+    fn active_stories_raw(chat_id: i64, order: i64, max_read: i32, ids: &[i32]) -> String {
+        serde_json::json!({
+            "@type": "updateChatActiveStories",
+            "active_stories": {
+                "@type": "chatActiveStories",
+                "chat_id": chat_id,
+                "list": { "@type": "storyListMain" },
+                "order": order,
+                "max_read_story_id": max_read,
+                "stories": ids.iter().map(|id| serde_json::json!({
+                    "@type": "storyInfo",
+                    "story_id": id,
+                    "date": id,
+                    "is_for_close_friends": false,
+                })).collect::<Vec<_>>(),
+            },
+        })
+        .to_string()
+    }
+
+    /// A raw `updateStory` update carrying a full photo story, used to seed the content cache
+    /// with a chosen `can_be_replied` value so a reply gate can be tested.
+    fn story_update_raw(chat_id: i64, story_id: i32, can_be_replied: bool) -> String {
+        serde_json::json!({
+            "@type": "updateStory",
+            "story": {
+                "@type": "story",
+                "poster_chat_id": chat_id,
+                "id": story_id,
+                "date": 6,
+                "is_being_edited": false,
+                "is_edited": false,
+                "is_posted_to_chat_page": false,
+                "is_visible_only_for_self": false,
+                "can_be_replied": can_be_replied,
+                "content": {
+                    "@type": "storyContentPhoto",
+                    "photo": { "sizes": [ { "type": "a", "width": 100, "height": 80, "photo": { "id": 9 } } ] },
+                },
+                "caption": { "@type": "formattedText", "text": "hi", "entities": [] },
+            },
+        })
+        .to_string()
+    }
+
+    /// A channel (supergroup `is_channel`) chat event, used to prove the reply control is
+    /// hidden for a non-private poster. Reuses the suite's existing `channel_chat` helper.
+
+    #[test]
+    fn story_load_active_requested_once_after_ready_and_never_again() {
+        let (mut session, handle) = story_session();
+        // Ready arms exactly one main-list load; it is never re-requested while pending.
+        let bodies = handle.sent_bodies_of_type("loadActiveStories");
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["story_list"]["@type"], "storyListMain");
+        let extra = handle.last_extra_of_type("loadActiveStories").unwrap();
+        assert!(extra.starts_with("fzys"));
+        // An `ok` reply for that exact token marks the list loaded (404 also does).
+        apply_raw(
+            &mut session,
+            &format!(r#"{{"@type":"ok","@extra":"{extra}"}}"#),
+        );
+        assert!(session.stories_loaded);
+        // Re-entering Ready must not send another load: the list is already loaded.
+        session.apply(TgEvent::auth(AuthState::Ready));
+        assert_eq!(handle.sent_bodies_of_type("loadActiveStories").len(), 1);
+    }
+
+    #[test]
+    fn story_404_reply_marks_load_complete() {
+        let (mut session, handle) = story_session();
+        let extra = handle.last_extra_of_type("loadActiveStories").unwrap();
+        apply_raw(
+            &mut session,
+            &format!(r#"{{"@type":"error","@extra":"{extra}","code":404,"message":"no more"}}"#),
+        );
+        assert!(session.stories_loaded);
+        // A second Ready does not re-request.
+        session.apply(TgEvent::auth(AuthState::Ready));
+        assert_eq!(handle.sent_bodies_of_type("loadActiveStories").len(), 1);
+    }
+
+    #[test]
+    fn story_open_next_close_lifecycle() {
+        let (mut session, handle) = story_session();
+        apply_raw(&mut session, &active_stories_raw(42, 77, 5, &[6, 7]));
+        session.open_story_viewer(42, StoryTarget::FirstUnread);
+        let now = Instant::now();
+        // Read-on-open marks story 6 read exactly once.
+        session.drive_story_viewer(now);
+        let opens = handle.sent_bodies_of_type("openStory");
+        assert_eq!(opens.len(), 1);
+        assert_eq!(opens[0]["story_poster_chat_id"], 42);
+        assert_eq!(opens[0]["story_id"], 6);
+        assert_eq!(session.story_viewer.as_ref().unwrap().opened_story, Some(6));
+        // Advancing within the chat closes story 6, moves to story 7 and re-arms read-on-open.
+        session.apply_story_viewer_action(StoryViewerAction::Next);
+        session.drive_story_viewer(now);
+        let opens = handle.sent_bodies_of_type("openStory");
+        assert_eq!(opens.len(), 2);
+        assert_eq!(opens[1]["story_id"], 7);
+        // After the last story in the only chat, next closes the viewer, sending a
+        // `closeStory` for the currently-open story.
+        session.apply_story_viewer_action(StoryViewerAction::Next);
+        assert!(session.story_viewer.is_none());
+        let closes = handle.sent_bodies_of_type("closeStory");
+        assert_eq!(closes.len(), 2);
+        assert_eq!(closes[0]["story_poster_chat_id"], 42);
+        assert_eq!(closes[0]["story_id"], 6);
+        assert_eq!(closes[1]["story_poster_chat_id"], 42);
+        assert_eq!(closes[1]["story_id"], 7);
+        // Each closeStory precedes the next openStory in absolute send order. The full
+        // interleaving proves leaving a story is always reported before the next is opened.
+        let events = handle.story_open_close_events();
+        assert_eq!(
+            events,
+            vec![
+                ("openStory".to_string(), 42, 6),
+                ("closeStory".to_string(), 42, 6),
+                ("openStory".to_string(), 42, 7),
+                ("closeStory".to_string(), 42, 7),
+            ]
+        );
+    }
+
+    #[test]
+    fn story_advance_crosses_chats_then_closes_after_last() {
+        let (mut session, handle) = story_session();
+        apply_raw(&mut session, &active_stories_raw(42, 77, 5, &[6, 7]));
+        apply_raw(&mut session, &active_stories_raw(9, 66, 19, &[20, 21]));
+        session.open_story_viewer(42, StoryTarget::FirstUnread);
+        let now = Instant::now();
+        // Walk chat 42 to the end, closing each visited story as we leave it.
+        session.drive_story_viewer(now);
+        session.apply_story_viewer_action(StoryViewerAction::Next);
+        session.drive_story_viewer(now);
+        // The next advance crosses into the following chat (9), opening at its first unread.
+        session.apply_story_viewer_action(StoryViewerAction::Next);
+        assert_eq!(session.story_viewer.as_ref().unwrap().chat_id, 9);
+        assert_eq!(session.story_viewer.as_ref().unwrap().ids[0], 20);
+        session.drive_story_viewer(now);
+        session.apply_story_viewer_action(StoryViewerAction::Next);
+        session.drive_story_viewer(now);
+        // After the last story of the last chat, the viewer closes.
+        session.apply_story_viewer_action(StoryViewerAction::Next);
+        assert!(session.story_viewer.is_none());
+        let opens = handle.sent_bodies_of_type("openStory");
+        let opened: Vec<(i64, i64)> = opens
+            .iter()
+            .map(|b| {
+                (
+                    b["story_poster_chat_id"].as_i64().unwrap(),
+                    b["story_id"].as_i64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(opened, vec![(42, 6), (42, 7), (9, 20), (9, 21)]);
+        // Every visited story is closed, in the exact order it was visited, and each
+        // closeStory precedes the next openStory in absolute send order.
+        let closes = handle.sent_bodies_of_type("closeStory");
+        let closed: Vec<(i64, i64)> = closes
+            .iter()
+            .map(|b| {
+                (
+                    b["story_poster_chat_id"].as_i64().unwrap(),
+                    b["story_id"].as_i64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(closed, vec![(42, 6), (42, 7), (9, 20), (9, 21)]);
+        let events = handle.story_open_close_events();
+        assert_eq!(
+            events,
+            vec![
+                ("openStory".to_string(), 42, 6),
+                ("closeStory".to_string(), 42, 6),
+                ("openStory".to_string(), 42, 7),
+                ("closeStory".to_string(), 42, 7),
+                ("openStory".to_string(), 9, 20),
+                ("closeStory".to_string(), 9, 20),
+                ("openStory".to_string(), 9, 21),
+                ("closeStory".to_string(), 9, 21),
+            ]
+        );
+    }
+
+    #[test]
+    fn story_auto_advance_uses_elapsed_not_playback() {
+        let (mut session, handle) = story_session();
+        apply_raw(&mut session, &active_stories_raw(42, 77, 5, &[6, 7]));
+        session.open_story_viewer(42, StoryTarget::FirstUnread);
+        let now = Instant::now();
+        // A stale `started_at` (11 s ago) exceeds the 5 s photo default, so a single drive
+        // both marks story 6 read and auto-advances to story 7.
+        session.story_viewer.as_mut().unwrap().started_at = now - Duration::from_secs(11);
+        session.drive_story_viewer(now);
+        assert_eq!(session.story_viewer.as_ref().unwrap().pos, 1);
+        assert_eq!(session.story_viewer.as_ref().unwrap().ids[1], 7);
+        assert!(
+            session
+                .story_viewer
+                .as_ref()
+                .unwrap()
+                .opened_story
+                .is_none()
+        );
+        // The read-on-open fired for the starting story before advancing.
+        let opens = handle.sent_bodies_of_type("openStory");
+        assert_eq!(opens.len(), 1);
+        assert_eq!(opens[0]["story_id"], 6);
+    }
+
+    #[test]
+    fn story_reply_hidden_for_channels_but_allowed_for_private() {
+        let (mut session, _handle) = story_session();
+        session.apply(channel_chat(50));
+        session.apply(private_chat_position(42, 7, 100));
+        // A channel poster cannot be replied to, even with a story that allows replies.
+        assert!(!session.story_reply_allowed(50, 6));
+        // Fail closed: an uncached private story is not yet known to allow replies.
+        assert!(!session.story_reply_allowed(42, 6));
+        // A cached private story that explicitly allows replies is replyable.
+        apply_raw(&mut session, &story_update_raw(42, 6, true));
+        assert!(session.story_reply_allowed(42, 6));
+        // A cached private story that forbids replies is not replyable.
+        apply_raw(&mut session, &story_update_raw(42, 7, false));
+        assert!(!session.story_reply_allowed(42, 7));
+    }
+
+    #[test]
+    fn story_reply_sends_outbox_message_with_reply_to_story() {
+        let (mut session, handle) = story_session();
+        session.apply(private_chat_position(42, 7, 100));
+        apply_raw(&mut session, &active_stories_raw(42, 77, 0, &[6]));
+        // Seed a cached story that explicitly allows replies (the gate fails closed).
+        apply_raw(&mut session, &story_update_raw(42, 6, true));
+        session.open_story_viewer(42, StoryTarget::FirstUnread);
+        session.story_reply_send("hello");
+        assert_eq!(session.outbox.len(), 1);
+        assert_eq!(session.outbox[0].chat_id, 42);
+        assert_eq!(session.outbox[0].text, "hello");
+        assert!(
+            session
+                .story_viewer
+                .as_ref()
+                .unwrap()
+                .reply_input
+                .is_empty()
+        );
+        let bodies = handle.sent_bodies_of_type("sendMessage");
+        assert_eq!(bodies.len(), 1);
+        let b = &bodies[0];
+        assert_eq!(b["chat_id"], 42);
+        assert_eq!(b["reply_to"]["@type"], "inputMessageReplyToStory");
+        assert_eq!(b["reply_to"]["story_poster_chat_id"], 42);
+        assert_eq!(b["reply_to"]["story_id"], 6);
+        assert_eq!(b["input_message_content"]["text"]["text"], "hello");
+    }
+
+    #[test]
+    fn story_auth_loss_closes_viewer_and_clears_state() {
+        let (mut session, handle) = story_session();
+        apply_raw(&mut session, &active_stories_raw(42, 77, 5, &[6, 7]));
+        session.open_story_viewer(42, StoryTarget::FirstUnread);
+        session.drive_story_viewer(Instant::now());
+        assert_eq!(session.story_viewer.as_ref().unwrap().opened_story, Some(6));
+        // An auth transition out of Ready closes any open viewer and clears every story
+        // cache, issuing a `closeStory` for the last-viewed story.
+        session.apply(TgEvent::auth(AuthState::LoggingOut));
+        assert!(session.story_viewer.is_none());
+        assert!(!session.stories_loaded);
+        assert_eq!(session.stories.active_chat_count(), 0);
+        let closes = handle.sent_bodies_of_type("closeStory");
+        assert_eq!(closes.len(), 1);
+        assert_eq!(closes[0]["story_poster_chat_id"], 42);
+        assert_eq!(closes[0]["story_id"], 6);
+    }
+
+    #[test]
+    fn story_lone_target_without_active_list_opens_one_story() {
+        let (mut session, _handle) = story_session();
+        // No active list: opening a specific story value shows just that story.
+        session.open_story_viewer(42, StoryTarget::Story(6));
+        let viewer = session.story_viewer.as_ref().unwrap();
+        assert_eq!(viewer.chat_id, 42);
+        assert_eq!(viewer.ids, vec![6]);
+        assert_eq!(viewer.pos, 0);
+    }
+
+    #[test]
+    fn story_pause_resume_preserves_elapsed() {
+        let (mut session, _handle) = story_session();
+        apply_raw(&mut session, &active_stories_raw(42, 77, 5, &[6, 7]));
+        session.open_story_viewer(42, StoryTarget::FirstUnread);
+        let t = Instant::now();
+        session.story_viewer.as_mut().unwrap().started_at = t;
+        // Pause at t: the story must never auto-advance while paused.
+        session.story_toggle_pause_at(t);
+        assert!(session.story_viewer.as_ref().unwrap().paused);
+        session.drive_story_viewer(t);
+        assert_eq!(session.story_viewer.as_ref().unwrap().pos, 0);
+        // Resume 20 s later: the paused span is not counted toward auto-advance.
+        session.story_toggle_pause_at(t + Duration::from_secs(20));
+        assert!(!session.story_viewer.as_ref().unwrap().paused);
+        // 1 s after resume (elapsed 1 s < 5 s): still on the same story.
+        session.drive_story_viewer(t + Duration::from_secs(21));
+        assert_eq!(session.story_viewer.as_ref().unwrap().pos, 0);
+        // 6 s after resume (elapsed 6 s >= 5 s): auto-advance fires.
+        session.drive_story_viewer(t + Duration::from_secs(26));
+        assert_eq!(session.story_viewer.as_ref().unwrap().pos, 1);
+        assert_eq!(session.story_viewer.as_ref().unwrap().ids[1], 7);
+    }
+
+    #[test]
+    fn story_media_does_not_create_downloads_row() {
+        let (mut session, handle) = story_session();
+        // Seed a cached photo story whose media file id is 9 (from the update raw).
+        apply_raw(&mut session, &story_update_raw(42, 6, true));
+        session.open_story_viewer(42, StoryTarget::Story(6));
+        session.drive_story_viewer(Instant::now());
+        // A `downloadFile` is issued on the story lane (like other viewer downloads)...
+        let dls = handle.sent_bodies_of_type("downloadFile");
+        assert_eq!(dls.len(), 1);
+        assert_eq!(dls[0]["file_id"], 9);
+        assert_eq!(dls[0]["priority"], 1);
+        assert_eq!(dls[0]["synchronous"], false);
+        // ...and the visible Downloads panel gets no row (no fake story message id).
+        assert!(session.downloads.rows().is_empty());
+        // Feeding the completed file records the local path; still no Downloads row.
+        session.apply(TgEvent::FileUpdate(file_update(9, "/tmp/story.jpg", 10)));
+        assert_eq!(
+            session.story_media.get(&9).and_then(|m| m.path.clone()),
+            Some(std::path::PathBuf::from("/tmp/story.jpg"))
+        );
+        assert!(session.downloads.rows().is_empty());
+    }
+
+    #[test]
+    fn story_account_switch_closes_viewer_and_clears_state() {
+        let (mut session, handle) = story_session();
+        apply_raw(&mut session, &active_stories_raw(42, 77, 5, &[6, 7]));
+        session.open_story_viewer(42, StoryTarget::FirstUnread);
+        session.drive_story_viewer(Instant::now());
+        assert_eq!(session.story_viewer.as_ref().unwrap().opened_story, Some(6));
+        // Switching to a different account re-confirms identity; the reset block that runs
+        // `reset_voice`/`reset_video` must also close the story viewer and drop its caches.
+        session.pending_me = Some(PendingMe {
+            extra: "fz:99".to_string(),
+            started_at: Instant::now(),
+        });
+        session.apply_me(
+            AccountId::new(8).unwrap(),
+            "fz:99".to_string(),
+            me_user("B"),
+        );
+        assert!(session.story_viewer.is_none());
+        assert!(!session.stories_loaded);
+        assert_eq!(session.stories.active_chat_count(), 0);
+        let closes = handle.sent_bodies_of_type("closeStory");
+        assert_eq!(closes.len(), 1);
+        assert_eq!(closes[0]["story_poster_chat_id"], 42);
+        assert_eq!(closes[0]["story_id"], 6);
     }
 }
 /// Non-content sidebar affordance that lets the user pick a gated recognized
