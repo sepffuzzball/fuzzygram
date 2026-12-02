@@ -179,6 +179,11 @@ pub mod msg_time;
 pub mod network_stats;
 /// Per-account desktop notifications: mute and sound.
 pub mod notifications;
+/// Runtime-loaded NTgCalls media engine (v3.0.7, LGPL-3.0) for 1:1 and group
+/// calls. Loaded from `FUZZYGRAM_NTGCALLS` via libloading like `raw` loads
+/// libtdjson; not wired into the UI yet - the spike only proves it loads and
+/// can produce a group-call join payload.
+pub mod ntgcalls;
 /// Fail-closed safety check + launch for the Downloads "Open file" action.
 mod open_file;
 /// Bounded, typed **write** coordinator for the account's installed regular sticker
