@@ -1,0 +1,1153 @@
+//! Runtime 1:1 voice call engine and lifecycle state machine.
+//!
+//! TDLib only carries call signalling (the `createCall`/`acceptCall`/
+//! `discardCall`/`sendCallSignalingData` requests and the `updateCall`/
+//! `updateNewCallSignalingData` updates); the actual media flows through the
+//! NTgCalls WebRTC engine. This module owns the bridge between the two:
+//!
+//! * a [`CallEngine`] trait that abstracts the engine (real NTgCalls vs the fake
+//!   test double),
+//! * a real implementation that drives **every** blocking NTgCalls call on one
+//!   dedicated worker thread, so the egui thread never runs C code. Commands go
+//!   in on a channel and events come out on another; each dispatched call is
+//!   bounded by a 10 s guard (a hung C call fails the call instead of freezing
+//!   the UI).
+//! * a pure [`CallSession`] state machine (idle / dialing / incoming /
+//!   connecting / live) plus the request builders for the `fzvc` lane.
+//!
+//! NTgCalls callbacks fire on its own C++ threads; they only enqueue a typed
+//! [`CallEngineEvent`] onto an mpsc channel (never touch egui). The session's
+//! poll loop drains that channel and owns all UI state.
+
+use std::ffi::{CString, c_char, c_void};
+use std::fmt;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use super::ntgcalls::{self, AudioDescription, MediaDescription, Ntgcalls, RtcServer};
+
+/// `@extra` prefix for correlated call requests.
+pub const EXTRA_PREFIX: &str = "fzvc";
+
+/// Whether an `@extra` belongs to this module's correlated call requests.
+pub fn is_calls_extra(extra: &str) -> bool {
+    extra.starts_with(EXTRA_PREFIX)
+}
+
+/// Build a fresh `@extra` token for a call request.
+pub fn calls_extra(seq: u64) -> String {
+    format!("{EXTRA_PREFIX}{seq}")
+}
+
+/// WebRTC library versions advertised in `callProtocol` when the engine is not
+/// loaded yet. The real NTgCalls reported exactly these on the v3.0.7 spike;
+/// they are the fallback only because a lazy engine may not be loaded at the
+/// moment the first request is built, so the version list must be stable before
+/// we can query `ntg_get_protocol`.
+pub const DEFAULT_LIBRARY_VERSIONS: &[&str] = &["8.0.0", "9.0.0", "12.0.0", "13.0.0"];
+
+/// Every dispatched NTgCalls command is bounded by this guard. The session records
+/// a deadline when it enqueues a command and fails the call if the worker has not
+/// reported an outcome within this window, so a genuinely hung C call can never
+/// freeze the UI (the UI thread never blocks; it just notices the deadline passing).
+pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A call-engine error (never logs ids/secrets; a short human-readable message).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallError {
+    message: String,
+}
+
+impl CallError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for CallError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for CallError {}
+
+impl From<String> for CallError {
+    fn from(message: String) -> Self {
+        Self::new(message)
+    }
+}
+
+/// The NTgCalls-reported connection state, mapped off the C enum.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectionKind {
+    Connected,
+    Failed,
+    Timeout,
+    Closed,
+}
+
+/// One engine command op, matched back to the [`CallEngineEvent::CommandDone`] /
+/// [`CallEngineEvent::CommandFailed`] the worker emits for it. The session uses it
+/// to gate state changes (e.g. mute only applies on `CommandDone`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallOp {
+    CreateP2p,
+    SkipExchange,
+    ConnectP2p,
+    SendSignaling,
+    SetMute { muted: bool },
+    Stop,
+}
+
+impl CallOp {
+    /// Whether `self` is the same logical command as `other`. For `SetMute` the exact
+    /// requested state is not part of identity: the worker reports the *actual* mic state
+    /// (which may already be what was requested), so the tie-in ack can carry a different
+    /// `muted` value than was enqueued. The session only needs to match the command kind
+    /// when clearing the command guard, so `SetMute` ops match each other regardless of
+    /// the booleans.
+    pub fn same_kind(&self, other: &CallOp) -> bool {
+        match (self, other) {
+            (CallOp::SetMute { .. }, CallOp::SetMute { .. }) => true,
+            _ => self == other,
+        }
+    }
+}
+
+/// A typed event emitted by a [`CallEngine`] to the session. NTgCalls callbacks
+/// (which fire on its own threads) only ever build one of these and enqueue it;
+/// they never touch UI state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CallEngineEvent {
+    /// NTgCalls produced signaling bytes for `chat_id` that must be relayed to
+    /// the peer via `sendCallSignalingData`.
+    SignalingOut { chat_id: i64, data: Vec<u8> },
+    /// The NTgCalls connection state changed for `chat_id`.
+    Connection { chat_id: i64, state: ConnectionKind },
+    /// An engine command completed successfully on the worker thread.
+    CommandDone { op: CallOp },
+    /// An engine command failed on the worker thread. The UI always fails the call.
+    CommandFailed { op: CallOp },
+}
+
+/// A TDLib `callServer` relay server, translated into the engine input. Never
+/// logged (no servers/ids in Debug is deliberate - see `CallSession`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallServer {
+    pub id: u64,
+    pub ipv4: String,
+    pub ipv6: String,
+    pub port: u16,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub turn: bool,
+    pub stun: bool,
+    pub tcp: bool,
+    pub peer_tag: Vec<u8>,
+}
+
+/// The engine abstraction. The real [`NtgcallsEngine`] runs every method on a
+/// dedicated worker thread; the fake records calls for headless tests. Every
+/// command method is **enqueue-only**: it hands the command to the worker and
+/// returns immediately (the only error is a worker that has gone away). The
+/// worker reports the outcome asynchronously through a
+/// [`CallEngineEvent::CommandDone`] / [`CallEngineEvent::CommandFailed`], so the
+/// egui thread never waits on a C call.
+pub trait CallEngine: Send {
+    /// Open the p2p transport to `user_id` (the NTgCalls counterpart of
+    /// `createCall`/`acceptCall`; no network is dialled yet).
+    fn create_p2p(&self, user_id: i64) -> Result<(), CallError>;
+    /// Hand the derived DH encryption key to NTgCalls, skipping key exchange.
+    fn skip_exchange(&self, user_id: i64, key: &[u8], is_outgoing: bool) -> Result<(), CallError>;
+    /// Connect the p2p transport using the negotiated relay servers.
+    fn connect_p2p(
+        &self,
+        user_id: i64,
+        servers: &[CallServer],
+        versions: &[String],
+        allow_p2p: bool,
+        custom_parameters: &str,
+    ) -> Result<(), CallError>;
+    /// Send peer-to-peer signaling bytes to the peer.
+    fn send_signaling(&self, user_id: i64, data: &[u8]) -> Result<(), CallError>;
+    /// Mute/unmute the microphone. The resulting state is reported asynchronously
+    /// via `CommandDone(SetMute { muted })`, so it carries no return value.
+    fn set_mute(&self, user_id: i64, muted: bool) -> Result<(), CallError>;
+    /// Stop the call transport (fire-and-forget; never fails the call).
+    fn stop(&self, user_id: i64) -> Result<(), CallError>;
+    /// Pop the next pending engine event, or `None` when nothing is pending.
+    fn try_next_event(&self) -> Option<CallEngineEvent>;
+    /// The WebRTC library versions to advertise in `callProtocol`, when the
+    /// engine is loaded and has reported them (via `ntg_get_protocol`).
+    fn library_versions(&self) -> Option<Vec<String>> {
+        None
+    }
+}
+
+// ---------------------------------------------------------------- request builders
+
+/// Build a `callProtocol` object with the application's supported protocol:
+/// UDP p2p + reflectors enabled, API layer 65..92, and the given WebRTC library
+/// versions. `min_layer`/`max_layer` follow the TDLib schema comment.
+pub fn call_protocol_value(library_versions: &[String]) -> serde_json::Value {
+    serde_json::json!({
+        "@type": "callProtocol",
+        "udp_p2p": true,
+        "udp_reflector": true,
+        "min_layer": 65,
+        "max_layer": 92,
+        "library_versions": library_versions,
+    })
+}
+
+/// Build a `createCall` request for `user_id`.
+pub fn create_call_request(
+    user_id: i64,
+    library_versions: &[String],
+    is_video: bool,
+    extra: &str,
+) -> String {
+    let protocol = call_protocol_value(library_versions);
+    serde_json::json!({
+        "@type": "createCall",
+        "user_id": user_id,
+        "protocol": protocol,
+        "is_video": is_video,
+        "@extra": extra,
+    })
+    .to_string()
+}
+
+/// Build an `acceptCall` request for `call_id`.
+pub fn accept_call_request(call_id: i32, library_versions: &[String], extra: &str) -> String {
+    let protocol = call_protocol_value(library_versions);
+    serde_json::json!({
+        "@type": "acceptCall",
+        "call_id": call_id,
+        "protocol": protocol,
+        "@extra": extra,
+    })
+    .to_string()
+}
+
+/// Build a `discardCall` request. `is_video` is always false for this 1:1 voice
+/// lane; `connection_id` is `0` because NTgCalls does not surface one.
+#[allow(clippy::too_many_arguments)]
+pub fn discard_call_request(
+    call_id: i32,
+    is_disconnected: bool,
+    duration: i64,
+    is_video: bool,
+    connection_id: i64,
+    invite_link: &str,
+    extra: &str,
+) -> String {
+    serde_json::json!({
+        "@type": "discardCall",
+        "call_id": call_id,
+        "is_disconnected": is_disconnected,
+        "invite_link": invite_link,
+        "duration": duration,
+        "is_video": is_video,
+        "connection_id": connection_id,
+        "@extra": extra,
+    })
+    .to_string()
+}
+
+/// Build a `sendCallSignalingData` request; `data` is base64-encoded (TDLib
+/// `bytes` fields are base64 strings in JSON).
+pub fn send_call_signaling_request(call_id: i32, data: &[u8], extra: &str) -> String {
+    let encoded = super::base64::encode(data);
+    serde_json::json!({
+        "@type": "sendCallSignalingData",
+        "call_id": call_id,
+        "data": encoded,
+        "@extra": extra,
+    })
+    .to_string()
+}
+
+// ---------------------------------------------------------------- call lifecycle
+
+/// The lifecycle of the current 1:1 call. Pure state - the session drives the
+/// transitions and renders the corresponding windows.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Lifecycle {
+    /// No call known.
+    Idle,
+    /// Outgoing dialing, waiting for the peer to accept.
+    Dialing { peer: i64, call_id: i32 },
+    /// Incoming, awaiting the user's accept/decline.
+    Incoming { peer: i64, call_id: i32 },
+    /// Exchanging keys / connecting before the transport is established. The ready
+    /// emojis are already known and shown while connecting.
+    Connecting {
+        peer: i64,
+        call_id: i32,
+        is_outgoing: bool,
+        started: Instant,
+        emojis: Vec<String>,
+    },
+    /// An established, in-progress call.
+    Live {
+        peer: i64,
+        call_id: i32,
+        is_outgoing: bool,
+        started: Instant,
+        muted: bool,
+        emojis: Vec<String>,
+    },
+}
+
+impl Lifecycle {
+    pub fn peer(&self) -> Option<i64> {
+        match self {
+            Lifecycle::Idle => None,
+            Lifecycle::Dialing { peer, .. }
+            | Lifecycle::Incoming { peer, .. }
+            | Lifecycle::Connecting { peer, .. }
+            | Lifecycle::Live { peer, .. } => Some(*peer),
+        }
+    }
+    pub fn call_id(&self) -> Option<i32> {
+        match self {
+            Lifecycle::Idle => None,
+            Lifecycle::Dialing { call_id, .. }
+            | Lifecycle::Incoming { call_id, .. }
+            | Lifecycle::Connecting { call_id, .. }
+            | Lifecycle::Live { call_id, .. } => Some(*call_id),
+        }
+    }
+    pub fn is_active(&self) -> bool {
+        !matches!(self, Lifecycle::Idle)
+    }
+    /// The elapsed call duration in whole seconds, counted only once the call is
+    /// actually established (`Live`); `None` while dialing/connecting, so a discard
+    /// before the transport connects reports 0.
+    pub fn duration_secs(&self, now: Instant) -> Option<u64> {
+        match self {
+            Lifecycle::Live { started, .. } => {
+                Some(now.saturating_duration_since(*started).as_secs())
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The 1:1 call state machine plus the lazy engine. The session holds exactly one
+/// of these; it never creates a second. `available` is set at startup from
+/// `ntgcalls::resolve_library_path()` (the path file exists); if it is false the
+/// UI hides call affordances. The library itself is loaded lazily on the first
+/// call; a load failure latches `failed_loaded` so calls stay hidden for the
+/// rest of the session.
+pub struct CallSession {
+    engine: Option<Box<dyn CallEngine>>,
+    lifecycle: Lifecycle,
+    extra_next: u64,
+    available: bool,
+    failed_loaded: bool,
+    /// Test-only: when set, `ensure_engine` treats the next lazy load as failing (the
+    /// load never touches the filesystem), latching `failed_loaded` exactly like a real
+    /// load error. Never toggled in production, so it has no behaviour effect there.
+    load_failure: bool,
+}
+
+impl CallSession {
+    pub fn new(available: bool) -> Self {
+        Self {
+            engine: None,
+            lifecycle: Lifecycle::Idle,
+            extra_next: 0,
+            available,
+            failed_loaded: false,
+            load_failure: false,
+        }
+    }
+
+    /// Whether call affordances may be shown (startup path OK and no load
+    /// failure has latched).
+    pub fn available(&self) -> bool {
+        self.available && !self.failed_loaded
+    }
+
+    /// Override the startup availability flag (used by tests to force calls on regardless
+    /// of whether the library path exists on the host).
+    #[cfg(test)]
+    pub fn set_available(&mut self, available: bool) {
+        self.available = available;
+    }
+
+    /// Test only: simulate a lazy engine load failure. No engine is injected, so the next
+    /// `ensure_engine` attempt fails (without touching the filesystem) and latches the
+    /// session unavailable, exactly as a real load error would.
+    #[cfg(test)]
+    pub fn set_engine_load_failure(&mut self) {
+        self.load_failure = true;
+    }
+
+    /// Whether a call is currently known (dialing/incoming/connecting/live).
+    pub fn is_active(&self) -> bool {
+        self.lifecycle.is_active()
+    }
+
+    pub fn lifecycle(&self) -> &Lifecycle {
+        &self.lifecycle
+    }
+
+    pub fn set_lifecycle(&mut self, lifecycle: Lifecycle) {
+        self.lifecycle = lifecycle;
+    }
+
+    /// Update only the mute flag of a live call (no-op for any other lifecycle). Used by the
+    /// session after a successful `set_mute` so the UI reflects the engine-confirmed state.
+    pub fn set_muted(&mut self, muted: bool) {
+        if let Lifecycle::Live { muted: m, .. } = &mut self.lifecycle {
+            *m = muted;
+        }
+    }
+
+    pub fn engine(&self) -> Option<&dyn CallEngine> {
+        self.engine.as_deref()
+    }
+
+    /// Replace the engine (used by tests to inject a fake).
+    #[cfg(test)]
+    pub fn set_engine(&mut self, engine: Box<dyn CallEngine>) {
+        self.engine = Some(engine);
+    }
+
+    /// Lazy-load the NTgCalls library on the first call. Returns `true` when an
+    /// engine is available. On a load failure it latches `failed_loaded` so the
+    /// UI hides calls for the rest of the session (never panics).
+    pub fn ensure_engine(&mut self) -> bool {
+        if self.engine.is_some() {
+            return true;
+        }
+        if self.failed_loaded {
+            return false;
+        }
+        // A test seam may force the lazy load to fail without touching the filesystem,
+        // exercising the same "load failed -> latch unavailable" path the session uses.
+        let load_result = if self.load_failure {
+            Err("forced test load failure".to_string())
+        } else {
+            ntgcalls::resolve_library_path().and_then(|path| Ntgcalls::load(&path))
+        };
+        match load_result {
+            Ok(calls) => {
+                self.engine = Some(Box::new(NtgcallsEngine::new(calls)));
+                true
+            }
+            Err(_) => {
+                self.failed_loaded = true;
+                false
+            }
+        }
+    }
+
+    /// The WebRTC library versions to advertise. When an engine is loaded and
+    /// reports them via `ntg_get_protocol`, use those; otherwise fall back to the
+    /// stable default list (only ever used before the first call loads).
+    pub fn library_versions(&self) -> Vec<String> {
+        if let Some(versions) = self
+            .engine
+            .as_ref()
+            .and_then(|engine| engine.library_versions())
+        {
+            return versions;
+        }
+        DEFAULT_LIBRARY_VERSIONS
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+    }
+
+    /// A fresh monotonic `fzvc<n>` correlation token for a call request.
+    pub fn fresh_extra(&mut self) -> String {
+        let seq = self.extra_next;
+        self.extra_next = self.extra_next.wrapping_add(1);
+        calls_extra(seq)
+    }
+
+    /// Discard the active call: best-effort engine stop and clear to Idle.
+    pub fn teardown(&mut self) {
+        if let Some(engine) = self.engine.as_ref()
+            && let Some(peer) = self.lifecycle.peer()
+        {
+            let _ = engine.stop(peer);
+        }
+        self.lifecycle = Lifecycle::Idle;
+    }
+}
+
+// ---------------------------------------------------------------- real engine
+
+/// A command dispatched from the session thread to the NTgCalls worker thread.
+/// No reply channel: the worker reports the outcome as a
+/// [`CallEngineEvent::CommandDone`] / [`CallEngineEvent::CommandFailed`].
+enum Command {
+    CreateP2p {
+        user_id: i64,
+    },
+    SkipExchange {
+        user_id: i64,
+        key: Vec<u8>,
+        is_outgoing: bool,
+    },
+    ConnectP2p {
+        user_id: i64,
+        servers: Vec<CallServer>,
+        versions: Vec<String>,
+        allow_p2p: bool,
+        custom_parameters: String,
+    },
+    SendSignaling {
+        user_id: i64,
+        data: Vec<u8>,
+    },
+    SetMute {
+        user_id: i64,
+        muted: bool,
+    },
+    Stop {
+        user_id: i64,
+    },
+}
+
+/// The context handed to NTgCalls callbacks as `user_data`. It only carries an
+/// mpsc sender; callbacks (which fire on NTgCalls C++ threads) enqueue a typed
+/// event and never touch UI state. It is leaked for the process lifetime so a
+/// late callback never dereferences a freed pointer. `pub(crate)` because the C
+/// callback trampolines live in [`super::ntgcalls`] (keeping every `unsafe` block
+/// in that module) and must reach the sender through this context.
+pub(crate) struct CallbackCtx {
+    pub(crate) tx: Sender<CallEngineEvent>,
+}
+
+/// The real call engine. Commands are sent to one dedicated worker thread (the
+/// thread that owns the NTgCalls instance and runs every blocking C call), and
+/// events are returned through a separate channel. Each dispatched call waits
+/// for its reply under a 10 s guard so a hung C call fails instead of stalling
+/// the UI.
+pub struct NtgcallsEngine {
+    commands: Sender<Command>,
+    events: Receiver<CallEngineEvent>,
+    worker: Option<JoinHandle<()>>,
+    /// The WebRTC library versions reported by `ntg_get_protocol`, cached at
+    /// construction. The session reads this to build `callProtocol` before a call;
+    /// the worker never re-queries it (the value is stable for the process).
+    worker_versions: Option<Vec<String>>,
+}
+
+impl NtgcallsEngine {
+    pub fn new(calls: Ntgcalls) -> Self {
+        // Snapshot the protocol (ntg_get_protocol) once, before the instance is
+        // moved to the worker thread. A tiny synchronous C call at engine setup is
+        // fine - it is not on a per-frame path.
+        let worker_versions = calls
+            .protocol()
+            .ok()
+            .map(|protocol| protocol.library_versions.clone());
+        let (events_tx, events_rx) = mpsc::channel();
+        let (commands_tx, commands_rx) = mpsc::channel();
+        // Leak the callback context: it must outlive the NTgCalls instance (and any of
+        // its worker threads). Since NTgCalls threads may outlive a call, a leaked
+        // (process-lifetime) context guarantees the user_data pointer handed to the C
+        // callbacks never dangles. The sender stays valid for as long as the context
+        // is leaked; the receiver is the engine's `events` channel.
+        let ctx = Arc::new(CallbackCtx {
+            tx: events_tx.clone(),
+        });
+        let worker = std::thread::Builder::new()
+            .name("fzvc".to_string())
+            .spawn(move || worker_loop(calls, commands_rx, events_tx, ctx))
+            .expect("spawn the call engine worker thread");
+        Self {
+            commands: commands_tx,
+            events: events_rx,
+            worker: Some(worker),
+            worker_versions,
+        }
+    }
+
+    /// Enqueue a `Command` for the worker and return immediately. The worker owns
+    /// every blocking C call; this thread only hands the command over. The only error
+    /// is a worker that has already gone away (drop of the engine).
+    fn dispatch(&self, command: Command) -> Result<(), CallError> {
+        if self.commands.send(command).is_err() {
+            return Err(CallError::new("call engine worker stopped"));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for NtgcallsEngine {
+    fn drop(&mut self) {
+        // The command sender is dropped after this method returns, which makes the
+        // worker's `commands.recv()` return `Err`, ending its loop. Dropping the
+        // `JoinHandle` detaches the thread; it exits on its own (never blocks us).
+        if let Some(worker) = self.worker.take() {
+            drop(worker);
+        }
+    }
+}
+
+impl CallEngine for NtgcallsEngine {
+    fn create_p2p(&self, user_id: i64) -> Result<(), CallError> {
+        self.dispatch(Command::CreateP2p { user_id })
+    }
+    fn skip_exchange(&self, user_id: i64, key: &[u8], is_outgoing: bool) -> Result<(), CallError> {
+        self.dispatch(Command::SkipExchange {
+            user_id,
+            key: key.to_vec(),
+            is_outgoing,
+        })
+    }
+    fn connect_p2p(
+        &self,
+        user_id: i64,
+        servers: &[CallServer],
+        versions: &[String],
+        allow_p2p: bool,
+        custom_parameters: &str,
+    ) -> Result<(), CallError> {
+        self.dispatch(Command::ConnectP2p {
+            user_id,
+            servers: servers.to_vec(),
+            versions: versions.to_vec(),
+            allow_p2p,
+            custom_parameters: custom_parameters.to_string(),
+        })
+    }
+    fn send_signaling(&self, user_id: i64, data: &[u8]) -> Result<(), CallError> {
+        self.dispatch(Command::SendSignaling {
+            user_id,
+            data: data.to_vec(),
+        })
+    }
+    fn set_mute(&self, user_id: i64, muted: bool) -> Result<(), CallError> {
+        self.dispatch(Command::SetMute { user_id, muted })
+    }
+    fn stop(&self, user_id: i64) -> Result<(), CallError> {
+        self.dispatch(Command::Stop { user_id })
+    }
+    fn try_next_event(&self) -> Option<CallEngineEvent> {
+        self.events.try_recv().ok()
+    }
+    fn library_versions(&self) -> Option<Vec<String>> {
+        self.worker_versions.as_ref().cloned()
+    }
+}
+
+// ---------------------------------------------------------------- worker thread
+
+/// Send a `CommandDone`/`CommandFailed` outcome for `op` on the events channel.
+fn emit_cmd_result(events_tx: &Sender<CallEngineEvent>, op: CallOp, result: Result<(), CallError>) {
+    match result {
+        Ok(()) => {
+            let _ = events_tx.send(CallEngineEvent::CommandDone { op });
+        }
+        Err(_) => {
+            let _ = events_tx.send(CallEngineEvent::CommandFailed { op });
+        }
+    }
+}
+
+/// The NTgCalls worker thread. Owns the instance, enumerates the default audio
+/// devices once, registers the callbacks, and processes every command in order.
+/// All blocking `ntg_*` calls happen here, never on the UI thread. Each command's
+/// outcome is reported back asynchronously (a `CommandDone`/`CommandFailed`), so the
+/// UI thread never waits.
+fn worker_loop(
+    calls: Ntgcalls,
+    commands: Receiver<Command>,
+    events_tx: Sender<CallEngineEvent>,
+    ctx: Arc<CallbackCtx>,
+) {
+    // Leak one Arc for the C callbacks: they must stay valid for the process lifetime
+    // (NTgCalls worker threads may fire long after the engine is dropped). The worker's
+    // own `ctx` Arc is dropped on exit, leaving only this leaked reference, so the
+    // context is never freed.
+    let callback_ctx = Arc::into_raw(Arc::clone(&ctx)) as *mut c_void;
+    // Register the signaling-data and connection-change callbacks. Errors here
+    // are non-fatal (a missing callback means we just don't receive events).
+    let _ = calls.on_signaling_data_callback(ntgcalls::signaling_cb, callback_ctx);
+    let _ = calls.on_connection_change_callback(ntgcalls::connection_cb, callback_ctx);
+
+    // Enumerate the default audio devices once (microphone + speaker). No device
+    // on a headless host yields None, and the all-NULL media description is used.
+    let (mic_name, speaker_name) = calls.default_audio_devices().unwrap_or((None, None));
+    let mic_c = mic_name
+        .as_deref()
+        .map(|name| CString::new(name).unwrap_or_default());
+    let speaker_c = speaker_name
+        .as_deref()
+        .map(|name| CString::new(name).unwrap_or_default());
+
+    while let Ok(command) = commands.recv() {
+        match command {
+            Command::CreateP2p { user_id } => {
+                let result = calls
+                    .create_p2p_call(user_id)
+                    .and_then(|()| {
+                        // Attach the default microphone/speaker sources. The
+                        // descriptions and device-name CStrings are local and stay
+                        // alive for the (synchronous) set_stream_sources call.
+                        let mic = mic_c
+                            .as_ref()
+                            .map(|name| AudioDescription::device(name.as_ptr() as *mut c_char));
+                        let speaker = speaker_c
+                            .as_ref()
+                            .map(|name| AudioDescription::device(name.as_ptr() as *mut c_char));
+                        let media = MediaDescription::with_devices(
+                            mic.as_ref().map(|a| a as *const _ as *mut AudioDescription),
+                            speaker
+                                .as_ref()
+                                .map(|a| a as *const _ as *mut AudioDescription),
+                        );
+                        calls.set_stream_sources(user_id, media)
+                    })
+                    .map_err(CallError::new);
+                emit_cmd_result(&events_tx, CallOp::CreateP2p, result);
+            }
+            Command::SkipExchange {
+                user_id,
+                key,
+                is_outgoing,
+            } => {
+                let result = calls
+                    .skip_exchange(user_id, &key, is_outgoing)
+                    .map_err(CallError::new);
+                emit_cmd_result(&events_tx, CallOp::SkipExchange, result);
+            }
+            Command::ConnectP2p {
+                user_id,
+                servers,
+                versions,
+                allow_p2p,
+                custom_parameters,
+            } => {
+                let result: Result<(), CallError> = {
+                    let mut rtc_servers = Vec::with_capacity(servers.len());
+                    // Keep every CString/tag alive across the connect call.
+                    let mut keep: Vec<CString> = Vec::new();
+                    let mut keep_tags: Vec<Vec<u8>> = Vec::new();
+                    for server in &servers {
+                        let ipv4 = CString::new(server.ipv4.clone()).unwrap_or_default();
+                        let ipv6 = CString::new(server.ipv6.clone()).unwrap_or_default();
+                        let username = server
+                            .username
+                            .as_deref()
+                            .map(|u| CString::new(u).unwrap_or_default());
+                        let password = server
+                            .password
+                            .as_deref()
+                            .map(|p| CString::new(p).unwrap_or_default());
+                        let mut tag = server.peer_tag.clone();
+                        let tag_ptr = if tag.is_empty() {
+                            std::ptr::null_mut()
+                        } else {
+                            tag.as_mut_ptr()
+                        };
+                        let tag_len = tag.len();
+                        rtc_servers.push(RtcServer {
+                            id: server.id,
+                            ipv4: ipv4.as_ptr() as *mut c_char,
+                            ipv6: ipv6.as_ptr() as *mut c_char,
+                            port: server.port,
+                            username: username
+                                .as_ref()
+                                .map(|c| c.as_ptr() as *mut c_char)
+                                .unwrap_or(std::ptr::null_mut()),
+                            password: password
+                                .as_ref()
+                                .map(|c| c.as_ptr() as *mut c_char)
+                                .unwrap_or(std::ptr::null_mut()),
+                            turn: server.turn,
+                            stun: server.stun,
+                            tcp: server.tcp,
+                            peer_tag: tag_ptr,
+                            peer_tag_len: tag_len,
+                        });
+                        keep.push(ipv4);
+                        keep.push(ipv6);
+                        if let Some(u) = username {
+                            keep.push(u);
+                        }
+                        if let Some(p) = password {
+                            keep.push(p);
+                        }
+                        keep_tags.push(tag);
+                    }
+                    let version_cstrings: Vec<CString> = versions
+                        .iter()
+                        .map(|v| CString::new(v.as_str()).unwrap_or_default())
+                        .collect();
+                    calls
+                        .connect_p2p(
+                            user_id,
+                            &rtc_servers,
+                            &version_cstrings,
+                            allow_p2p,
+                            &custom_parameters,
+                        )
+                        .map_err(CallError::new)
+                };
+                emit_cmd_result(&events_tx, CallOp::ConnectP2p, result);
+            }
+            Command::SendSignaling { user_id, data } => {
+                let result = calls
+                    .send_signaling_data(user_id, &data)
+                    .map_err(CallError::new);
+                emit_cmd_result(&events_tx, CallOp::SendSignaling, result);
+            }
+            Command::SetMute { user_id, muted } => {
+                let result: Result<bool, CallError> = if muted {
+                    calls.mute(user_id).map_err(CallError::new)
+                } else {
+                    calls.unmute(user_id).map_err(CallError::new)
+                };
+                match result {
+                    Ok(actual) => {
+                        let _ = events_tx.send(CallEngineEvent::CommandDone {
+                            op: CallOp::SetMute { muted: actual },
+                        });
+                    }
+                    Err(_) => {
+                        let _ = events_tx.send(CallEngineEvent::CommandFailed {
+                            op: CallOp::SetMute { muted },
+                        });
+                    }
+                }
+            }
+            Command::Stop { user_id } => {
+                let result = calls.stop(user_id).map_err(CallError::new);
+                emit_cmd_result(&events_tx, CallOp::Stop, result);
+            }
+        }
+    }
+    // All send commands were dropped (engine dropped): the worker exits, dropping
+    // the NTgCalls instance (its Drop destroys the handle).
+}
+
+// ---------------------------------------------------------------- fake engine
+
+#[cfg(test)]
+use std::collections::VecDeque;
+#[cfg(test)]
+use std::sync::Mutex;
+
+/// A headless [`CallEngine`] for tests. It records every dispatched call and can
+/// inject events. No NTgCalls/TDLib involved. Set a failure to have every command
+/// return `Err` (for the "call failed" paths). Uses `Arc<Mutex<...>>` internally so a
+/// test can keep a handle to inspect the recorded ops after the engine is moved into
+/// a `Box<dyn CallEngine>` (the trait is `Send`, so `Rc`/`RefCell` would not fit).
+#[cfg(test)]
+pub struct FakeCallEngine {
+    records: Arc<Mutex<Vec<FakeOp>>>,
+    events: Arc<Mutex<VecDeque<CallEngineEvent>>>,
+    fail: Option<String>,
+    /// Whether command methods auto-emit a `CommandDone`/`CommandFailed` outcome. A
+    /// test may hold back acks to assert that no state changes before the worker
+    /// reports back; it then injects the outcome itself via [`FakeCallEngine::push_event`].
+    ack: bool,
+    library_versions: Vec<String>,
+}
+
+/// A recorded fake-engine operation and its arguments (for assertions).
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq)]
+pub enum FakeOp {
+    CreateP2p(i64),
+    SkipExchange {
+        user_id: i64,
+        is_outgoing: bool,
+    },
+    ConnectP2p {
+        user_id: i64,
+        servers: usize,
+        versions: usize,
+        allow_p2p: bool,
+        custom_parameters: String,
+    },
+    SendSignaling(i64),
+    SetMute {
+        user_id: i64,
+        muted: bool,
+    },
+    Stop(i64),
+}
+
+#[cfg(test)]
+impl FakeCallEngine {
+    pub fn new() -> Self {
+        Self {
+            records: Arc::new(Mutex::new(Vec::new())),
+            events: Arc::new(Mutex::new(VecDeque::new())),
+            fail: None,
+            ack: true,
+            library_versions: DEFAULT_LIBRARY_VERSIONS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        }
+    }
+    /// A shared handle to the recorded ops, kept before the engine is boxed so a test can
+    /// assert on the sequence even though the engine itself is moved into the session.
+    pub fn records_handle(&self) -> Arc<Mutex<Vec<FakeOp>>> {
+        Arc::clone(&self.records)
+    }
+    /// A shared handle to the injectable event queue.
+    pub fn events_handle(&self) -> Arc<Mutex<VecDeque<CallEngineEvent>>> {
+        Arc::clone(&self.events)
+    }
+    pub fn records(&self) -> Vec<FakeOp> {
+        self.records.lock().unwrap().clone()
+    }
+    pub fn push_event(&self, event: CallEngineEvent) {
+        self.events.lock().unwrap().push_back(event);
+    }
+    pub fn set_fail(&mut self, fail: Option<String>) {
+        self.fail = fail;
+    }
+    /// Set whether command methods auto-emit an outcome event (`true`, the default) or
+    /// hold their ack back so a test can inject the outcome manually.
+    pub fn set_ack(&mut self, ack: bool) {
+        self.ack = ack;
+    }
+    /// Record a fake engine op and return its configured outcome.
+    fn record(&self, op: FakeOp) -> Result<(), CallError> {
+        self.records.lock().unwrap().push(op);
+        match &self.fail {
+            Some(msg) => Err(CallError::new(msg.clone())),
+            None => Ok(()),
+        }
+    }
+    /// Emit the command outcome when acks are enabled.
+    fn ack_outcome(&self, op: CallOp, result: &Result<(), CallError>) {
+        if !self.ack {
+            return;
+        }
+        let event = match result {
+            Ok(()) => CallEngineEvent::CommandDone { op },
+            Err(_) => CallEngineEvent::CommandFailed { op },
+        };
+        self.events.lock().unwrap().push_back(event);
+    }
+    /// Record an op, then (when acks are enabled) push the matching outcome.
+    fn run(&self, op: CallOp, record: FakeOp) -> Result<(), CallError> {
+        let result = self.record(record);
+        self.ack_outcome(op, &result);
+        result
+    }
+}
+
+#[cfg(test)]
+impl CallEngine for FakeCallEngine {
+    fn create_p2p(&self, user_id: i64) -> Result<(), CallError> {
+        self.run(CallOp::CreateP2p, FakeOp::CreateP2p(user_id))
+    }
+    fn skip_exchange(&self, user_id: i64, _key: &[u8], is_outgoing: bool) -> Result<(), CallError> {
+        self.run(
+            CallOp::SkipExchange,
+            FakeOp::SkipExchange {
+                user_id,
+                is_outgoing,
+            },
+        )
+    }
+    fn connect_p2p(
+        &self,
+        user_id: i64,
+        servers: &[CallServer],
+        versions: &[String],
+        allow_p2p: bool,
+        custom_parameters: &str,
+    ) -> Result<(), CallError> {
+        self.run(
+            CallOp::ConnectP2p,
+            FakeOp::ConnectP2p {
+                user_id,
+                servers: servers.len(),
+                versions: versions.len(),
+                allow_p2p,
+                custom_parameters: custom_parameters.to_string(),
+            },
+        )
+    }
+    fn send_signaling(&self, user_id: i64, _data: &[u8]) -> Result<(), CallError> {
+        self.run(CallOp::SendSignaling, FakeOp::SendSignaling(user_id))
+    }
+    fn set_mute(&self, user_id: i64, muted: bool) -> Result<(), CallError> {
+        let result = self.record(FakeOp::SetMute { user_id, muted });
+        if self.ack {
+            let event = match &result {
+                Ok(()) => CallEngineEvent::CommandDone {
+                    op: CallOp::SetMute { muted },
+                },
+                Err(_) => CallEngineEvent::CommandFailed {
+                    op: CallOp::SetMute { muted },
+                },
+            };
+            self.events.lock().unwrap().push_back(event);
+        }
+        result
+    }
+    fn stop(&self, user_id: i64) -> Result<(), CallError> {
+        self.run(CallOp::Stop, FakeOp::Stop(user_id))
+    }
+    fn try_next_event(&self) -> Option<CallEngineEvent> {
+        self.events.lock().unwrap().pop_front()
+    }
+    fn library_versions(&self) -> Option<Vec<String>> {
+        Some(self.library_versions.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn call_protocol_advertises_udp_p2p_and_layers() {
+        let versions: Vec<String> = vec!["8.0.0".to_string(), "13.0.0".to_string()];
+        let v = call_protocol_value(&versions);
+        assert_eq!(v["udp_p2p"], true);
+        assert_eq!(v["udp_reflector"], true);
+        assert_eq!(v["min_layer"], 65);
+        assert_eq!(v["max_layer"], 92);
+        assert_eq!(
+            v["library_versions"],
+            serde_json::json!(["8.0.0", "13.0.0"])
+        );
+    }
+
+    #[test]
+    fn request_builders_carry_exact_fields_and_extra() {
+        // createCall
+        let versions: Vec<String> = vec!["8.0.0".to_string()];
+        let req = create_call_request(123, &versions, false, "fzvc0");
+        let v: serde_json::Value = serde_json::from_str(&req).unwrap();
+        assert_eq!(v["@type"], "createCall");
+        assert_eq!(v["user_id"], 123);
+        assert_eq!(v["is_video"], false);
+        assert_eq!(v["@extra"], "fzvc0");
+        assert_eq!(v["protocol"]["library_versions"][0], "8.0.0");
+        assert_eq!(v["protocol"]["min_layer"], 65);
+
+        // acceptCall
+        let req = accept_call_request(7, &versions, "fzvc1");
+        let v: serde_json::Value = serde_json::from_str(&req).unwrap();
+        assert_eq!(v["@type"], "acceptCall");
+        assert_eq!(v["call_id"], 7);
+        assert_eq!(v["@extra"], "fzvc1");
+
+        // discardCall: 1:1 voice -> is_video false, connection_id 0.
+        let req = discard_call_request(7, false, 42, false, 0, "", "fzvc2");
+        let v: serde_json::Value = serde_json::from_str(&req).unwrap();
+        assert_eq!(v["@type"], "discardCall");
+        assert_eq!(v["call_id"], 7);
+        assert_eq!(v["is_disconnected"], false);
+        assert_eq!(v["duration"], 42);
+        assert_eq!(v["is_video"], false);
+        assert_eq!(v["connection_id"], 0);
+        assert_eq!(v["@extra"], "fzvc2");
+
+        // sendCallSignalingData: data must be base64 (TDLib `bytes`).
+        let req = send_call_signaling_request(7, b"hello", "fzvc3");
+        let v: serde_json::Value = serde_json::from_str(&req).unwrap();
+        assert_eq!(v["@type"], "sendCallSignalingData");
+        assert_eq!(v["call_id"], 7);
+        assert_eq!(v["data"], super::super::base64::encode(b"hello"));
+        assert_eq!(v["@extra"], "fzvc3");
+    }
+
+    #[test]
+    fn lifecycle_duration_seconds_and_peers() {
+        let now = Instant::now();
+        let live = Lifecycle::Live {
+            peer: 9,
+            call_id: 1,
+            is_outgoing: true,
+            started: now - Duration::from_secs(65),
+            muted: false,
+            emojis: vec![],
+        };
+        assert_eq!(live.peer(), Some(9));
+        assert_eq!(live.call_id(), Some(1));
+        assert!(live.is_active());
+        assert_eq!(live.duration_secs(now), Some(65));
+        assert_eq!(Lifecycle::Idle.duration_secs(now), None);
+        assert_eq!(Lifecycle::Idle.peer(), None);
+        assert!(!Lifecycle::Idle.is_active());
+    }
+
+    #[test]
+    fn call_session_extra_tokens_monotonic_and_prefixed() {
+        let mut session = CallSession::new(true);
+        let a = session.fresh_extra();
+        let b = session.fresh_extra();
+        assert!(a.starts_with("fzvc"));
+        assert_eq!(a, "fzvc0");
+        assert_eq!(b, "fzvc1");
+    }
+
+    #[test]
+    fn call_session_falls_back_to_default_versions_before_engine_loads() {
+        let session = CallSession::new(true);
+        assert_eq!(session.library_versions(), DEFAULT_LIBRARY_VERSIONS);
+    }
+
+    #[test]
+    fn call_session_unavailable_when_startup_path_missing() {
+        let session = CallSession::new(false);
+        assert!(!session.available());
+        assert!(!session.is_active());
+    }
+
+    #[test]
+    fn fake_engine_records_and_reports_library_versions() {
+        let engine = FakeCallEngine::new();
+        engine.create_p2p(11).unwrap();
+        assert_eq!(engine.records(), vec![FakeOp::CreateP2p(11)]);
+        assert_eq!(
+            engine.library_versions(),
+            Some(
+                DEFAULT_LIBRARY_VERSIONS
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect()
+            )
+        );
+    }
+
+    #[test]
+    fn fake_engine_injects_events_and_can_be_set_to_fail() {
+        let mut engine = FakeCallEngine::new();
+        // Hold back auto-acks so the injected event below is the first drained event (a
+        // failed command under default ack would otherwise emit a CommandFailed).
+        engine.set_ack(false);
+        engine.set_fail(Some("boom".to_string()));
+        assert_eq!(engine.create_p2p(1), Err(CallError::new("boom")));
+        // Clearing the failure restores normal behaviour; injected events are drained.
+        engine.set_fail(None);
+        engine.push_event(CallEngineEvent::SignalingOut {
+            chat_id: 3,
+            data: b"x".to_vec(),
+        });
+        assert_eq!(
+            engine.try_next_event(),
+            Some(CallEngineEvent::SignalingOut {
+                chat_id: 3,
+                data: b"x".to_vec()
+            })
+        );
+        assert_eq!(engine.try_next_event(), None);
+    }
+}

@@ -692,9 +692,139 @@ pub enum ReplyResult {
     /// shows a generic, retryable message instead of leaking raw TDLib text).
     #[allow(dead_code)]
     Error { code: i64, message: String },
+    /// A `callId` reply to `createCall`/`acceptCall` (the server-assigned call id).
+    CallId { id: i32 },
     /// No payload of interest.
     Empty,
 }
+/// A TDLib `callProtocol`: the call protocols the local app supports. No secrets.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CallProtocol {
+    pub udp_p2p: bool,
+    pub udp_reflector: bool,
+    pub min_layer: i32,
+    pub max_layer: i32,
+    pub library_versions: Vec<String>,
+}
+
+/// A TDLib `callServer` relay server. No secrets in the fields themselves (an IPv4
+/// address is not a secret), but the whole server list is redacted in Debug so a
+/// relay/server never appears in a log line.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CallServerInfo {
+    pub id: i64,
+    pub ipv4: String,
+    pub ipv6: String,
+    pub port: u16,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub turn: bool,
+    pub stun: bool,
+    pub tcp: bool,
+    pub peer_tag: Vec<u8>,
+}
+
+impl fmt::Debug for CallServerInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CallServerInfo")
+            .field("id", &self.id)
+            .field("port", &self.port)
+            .finish()
+    }
+}
+
+/// A TDLib `callStateReady` payload: the negotiated keys/servers handed to the
+/// media engine. The encryption key, config and server list are redacted in
+/// `Debug`; only the protocol fingerprint, emoji count and `allow_p2p` show.
+#[derive(Clone, Default, PartialEq)]
+pub struct CallReady {
+    pub protocol: CallProtocol,
+    pub servers: Vec<CallServerInfo>,
+    pub config: String,
+    pub encryption_key: Vec<u8>,
+    pub emojis: Vec<String>,
+    pub allow_p2p: bool,
+    pub custom_parameters: String,
+}
+
+impl fmt::Debug for CallReady {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CallReady")
+            .field("protocol", &self.protocol)
+            .field("servers", &self.servers.len())
+            .field("config", &"<redacted>")
+            .field("encryption_key", &self.encryption_key.len())
+            .field("emojis", &self.emojis)
+            .field("allow_p2p", &self.allow_p2p)
+            .field("custom_parameters", &"<redacted>")
+            .finish()
+    }
+}
+
+/// A TDLib `callDiscardReason`. Shown only as a generic notice, never as raw text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallDiscardReason {
+    Empty,
+    Missed,
+    Declined,
+    Disconnected,
+    HungUp,
+    UpgradeToGroupCall,
+}
+
+/// The parsed `callState` of a `call`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CallState {
+    Pending { is_created: bool, is_received: bool },
+    ExchangingKeys,
+    Ready(CallReady),
+    HangingUp,
+    Discarded { reason: CallDiscardReason },
+    Error,
+}
+
+/// A parsed `updateCall`. Keys/servers/config are nested in `CallState`; the outer
+/// `Debug` impl redacts them via `CallState`'s own impl.
+#[derive(Clone, PartialEq)]
+pub struct CallInfo {
+    pub id: i32,
+    pub unique_id: i64,
+    pub user_id: i64,
+    pub is_outgoing: bool,
+    pub is_video: bool,
+    pub state: CallState,
+}
+
+impl fmt::Debug for CallInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CallInfo")
+            .field("id", &self.id)
+            .field("user_id", &self.user_id)
+            .field("is_outgoing", &self.is_outgoing)
+            .field("is_video", &self.is_video)
+            .field("state", &self.state)
+            .field("unique_id", &self.unique_id)
+            .finish()
+    }
+}
+
+/// A TDLib `updateNewCallSignalingData`: base64-decoded signaling bytes from the
+/// peer that must be fed to the media engine.
+#[derive(Clone, PartialEq)]
+pub struct CallSignaling {
+    pub call_id: i32,
+    pub data: Vec<u8>,
+}
+
+impl fmt::Debug for CallSignaling {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CallSignaling")
+            .field("call_id", &self.call_id)
+            .field("data", &self.data.len())
+            .finish()
+    }
+}
+
 /// Events forwarded from the TDLib worker thread to the UI.
 #[derive(Clone)]
 pub enum TgEvent {
@@ -1113,6 +1243,12 @@ pub enum TgEvent {
     StoryPostSucceeded(Box<Story>),
     /// A story failed to post (`updateStoryPostFailed`).
     StoryPostFailed,
+    /// A parsed `updateCall` carrying the TDLib call state. Keys, data and server
+    /// lists are redacted in `Debug`.
+    Call(Box<CallInfo>),
+    /// A parsed `updateNewCallSignalingData`: signaling bytes from the peer that
+    /// must be fed to the media engine.
+    CallSignaling(CallSignaling),
 }
 impl TgEvent {
     /// Build an [`TgEvent::Auth`] event from a typed state, reconstructing a minimal
@@ -1392,6 +1528,8 @@ impl fmt::Debug for TgEvent {
             TgEvent::Stories(_) => f.write_str("Stories(<redacted>)"),
             TgEvent::StoryPostSucceeded(s) => f.debug_tuple("StoryPostSucceeded").field(s).finish(),
             TgEvent::StoryPostFailed => f.write_str("StoryPostFailed(<redacted>)"),
+            TgEvent::Call(info) => f.debug_tuple("Call").field(info).finish(),
+            TgEvent::CallSignaling(s) => f.debug_tuple("CallSignaling").field(s).finish(),
         }
     }
 }
@@ -1442,5 +1580,56 @@ mod tests {
             "Other(<redacted>)"
         );
         assert_eq!(format!("{:?}", AuthState::Ready), "Ready");
+    }
+    #[test]
+    fn call_debug_redacts_keys_config_and_servers() {
+        let ready = CallReady {
+            protocol: CallProtocol {
+                udp_p2p: true,
+                udp_reflector: true,
+                min_layer: 65,
+                max_layer: 92,
+                library_versions: vec!["8.0.0".to_string()],
+            },
+            servers: vec![CallServerInfo {
+                id: 7,
+                ipv4: "10.0.0.7".to_string(),
+                ipv6: "::1".to_string(),
+                port: 3478,
+                username: Some("user".to_string()),
+                password: Some("pass".to_string()),
+                turn: true,
+                stun: false,
+                tcp: false,
+                peer_tag: vec![1, 2, 3],
+            }],
+            config: r#"{"secret":"cx"}"#.to_string(),
+            encryption_key: vec![9, 8, 7, 6],
+            emojis: vec!["\u{1F600}".to_string(), "\u{1F604}".to_string()],
+            allow_p2p: true,
+            custom_parameters: r#"{"k":"v"}"#.to_string(),
+        };
+        let info = CallInfo {
+            id: 5,
+            unique_id: 55,
+            user_id: 77,
+            is_outgoing: true,
+            is_video: false,
+            state: CallState::Ready(ready),
+        };
+        let debug = format!("{:?}", TgEvent::Call(Box::new(info)));
+        assert!(
+            debug.contains("<redacted>"),
+            "call ready must redact config/custom params: {debug}"
+        );
+        // Keys and config never leak bytes/text.
+        assert!(!debug.contains("secret"), "config leaked: {debug}");
+        assert!(!debug.contains("10.0.0.7"), "server leaked: {debug}");
+        assert!(
+            !debug.contains("\"pass\""),
+            "server password leaked: {debug}"
+        );
+        // The emoji fingerprint and protocol layer are still visible.
+        assert!(debug.contains("allow_p2p"), "{debug}");
     }
 }

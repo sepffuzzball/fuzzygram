@@ -40,6 +40,11 @@ pub mod bot_keyboard_ui;
 /// never opens an ordinary bot command menu. Self-contained; not wired into the session
 /// or parse dispatch — the lead owns the gate.
 pub mod bot_menu;
+/// Runtime 1:1 voice call engine and lifecycle state machine. The real engine runs
+/// every blocking NTgCalls call on one dedicated worker thread (commands in, events
+/// out) so the egui thread never runs C code; the session wires the UI and TDLib.
+/// Has a `CallEngine` trait with a fake impl for headless tests.
+pub mod calls;
 mod chat_discovery;
 /// Chat-history export: tdesktop-compatible `result.json`/`messages.html` mappers, an
 /// offline HTML renderer, and the paging + bounded-download export state machine.

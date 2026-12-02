@@ -1053,6 +1053,27 @@ pub fn parse_update(raw: &str) -> Option<TgEvent> {
         "updateStoryPostFailed" => {
             stories::parse_update_story_post_failed(&v).map(|()| TgEvent::StoryPostFailed)
         }
+        // A call state change (`updateCall`). The payload is parsed; a malformed
+        // `call`/`state` object is dropped rather than left half-applied.
+        "updateCall" => parse_call_update(&v).map(TgEvent::Call),
+        // New peer-to-peer signaling bytes for a call.
+        "updateNewCallSignalingData" => {
+            let call_id = i32_at(&v, "call_id")?;
+            let data = bytes_at(&v, "data")?;
+            Some(TgEvent::CallSignaling(super::model::CallSignaling {
+                call_id,
+                data,
+            }))
+        }
+        // A `callId` reply to `createCall`/`acceptCall`: the server-assigned call id,
+        // needed only on the `fzvc` call lane (to defer a hang-up discard until the id
+        // is known). No other lane consumes it, so it routes as a generic `Reply`.
+        "callId" => Some(TgEvent::Reply {
+            extra: v.get("@extra")?.as_str()?.to_string(),
+            result: ReplyResult::CallId {
+                id: i32_at(&v, "id").unwrap_or(0),
+            },
+        }),
         _ => {
             // Any reply carrying an @extra that we do not otherwise model.
             v.get("@extra")
@@ -2101,6 +2122,145 @@ fn type_str(v: &Value) -> Option<&str> {
 }
 fn bool_at(v: &Value, key: &str) -> Option<bool> {
     v.get(key)?.as_bool()
+}
+/// TDLib `bytes` fields are base64-encoded JSON strings; decode them. Fails
+/// closed (None) on any malformed payload.
+fn bytes_at(v: &Value, key: &str) -> Option<Vec<u8>> {
+    let encoded = v.get(key)?.as_str()?;
+    super::base64::decode(encoded)
+}
+fn string_list(v: Option<&Value>) -> Option<Vec<String>> {
+    let arr = v?.as_array()?;
+    Some(
+        arr.iter()
+            .filter_map(|x| x.as_str().map(String::from))
+            .collect(),
+    )
+}
+fn str_or_empty(v: &Value, key: &str) -> String {
+    str_at(v, key).unwrap_or("").to_string()
+}
+/// Parse a `call` payload out of an `updateCall`. Fails closed (drops the update)
+/// if the `call`/`state` object is malformed, so a bad update never panics.
+fn parse_call_update(v: &Value) -> Option<Box<super::model::CallInfo>> {
+    let call = v.get("call")?;
+    let id = i32_at(call, "id")?;
+    let user_id = i64_at(call, "user_id")?;
+    let state = parse_call_state(call.get("state")?)?;
+    Some(Box::new(super::model::CallInfo {
+        id,
+        unique_id: i64_at(call, "unique_id").unwrap_or(0),
+        user_id,
+        is_outgoing: bool_at(call, "is_outgoing").unwrap_or(false),
+        is_video: bool_at(call, "is_video").unwrap_or(false),
+        state,
+    }))
+}
+fn parse_call_state(state: &Value) -> Option<super::model::CallState> {
+    match type_str(state)? {
+        "callStatePending" => Some(super::model::CallState::Pending {
+            is_created: bool_at(state, "is_created").unwrap_or(false),
+            is_received: bool_at(state, "is_received").unwrap_or(false),
+        }),
+        "callStateExchangingKeys" => Some(super::model::CallState::ExchangingKeys),
+        "callStateReady" => Some(super::model::CallState::Ready(parse_call_ready(state))),
+        "callStateHangingUp" => Some(super::model::CallState::HangingUp),
+        "callStateDiscarded" => Some(super::model::CallState::Discarded {
+            reason: parse_discard_reason(state.get("reason")),
+        }),
+        "callStateError" => Some(super::model::CallState::Error),
+        _ => None,
+    }
+}
+/// Parse the `callStateReady` payload. Fields are read leniently (missing
+/// numerics default, missing lists default empty) so a legitimate ready state is
+/// never dropped over an absent optional field.
+fn parse_call_ready(state: &Value) -> super::model::CallReady {
+    super::model::CallReady {
+        protocol: parse_call_protocol(state.get("protocol")).unwrap_or_default(),
+        servers: parse_call_servers(state.get("servers")).unwrap_or_default(),
+        config: str_or_empty(state, "config"),
+        encryption_key: bytes_at(state, "encryption_key").unwrap_or_default(),
+        emojis: string_list(state.get("emojis")).unwrap_or_default(),
+        allow_p2p: bool_at(state, "allow_p2p").unwrap_or(false),
+        custom_parameters: str_or_empty(state, "custom_parameters"),
+    }
+}
+fn parse_call_protocol(protocol: Option<&Value>) -> Option<super::model::CallProtocol> {
+    let protocol = protocol?;
+    Some(super::model::CallProtocol {
+        udp_p2p: bool_at(protocol, "udp_p2p").unwrap_or(false),
+        udp_reflector: bool_at(protocol, "udp_reflector").unwrap_or(false),
+        min_layer: i32_at(protocol, "min_layer").unwrap_or(65),
+        max_layer: i32_at(protocol, "max_layer").unwrap_or(92),
+        library_versions: string_list(protocol.get("library_versions")).unwrap_or_default(),
+    })
+}
+fn parse_call_servers(servers: Option<&Value>) -> Option<Vec<super::model::CallServerInfo>> {
+    let arr = servers?.as_array()?;
+    Some(arr.iter().filter_map(parse_call_server).collect())
+}
+fn parse_call_server(server: &Value) -> Option<super::model::CallServerInfo> {
+    let server_type = server.get("type");
+    let (username, password, turn, stun, tcp, peer_tag) = parse_call_server_type(server_type)
+        .unwrap_or((None, None, false, false, false, Vec::new()));
+    Some(super::model::CallServerInfo {
+        id: i64_at(server, "id").unwrap_or(0),
+        ipv4: str_or_empty(server, "ip_address"),
+        ipv6: str_or_empty(server, "ipv6_address"),
+        port: i32_at(server, "port").unwrap_or(0) as u16,
+        username,
+        password,
+        turn,
+        stun,
+        tcp,
+        peer_tag,
+    })
+}
+/// The `(username, password, turn, stun, tcp, peer_tag)` parts decoded from a TDLib
+/// `callServerType*` object. Factored into an alias because the tuple is long and
+/// appears in a return type (keeps `clippy::type_complexity` quiet).
+type CallServerTypeParts = (Option<String>, Option<String>, bool, bool, bool, Vec<u8>);
+
+fn parse_call_server_type(server_type: Option<&Value>) -> Option<CallServerTypeParts> {
+    match server_type.and_then(type_str) {
+        Some("callServerTypeWebrtc") => {
+            let t = server_type?;
+            Some((
+                str_at(t, "username").map(String::from),
+                str_at(t, "password").map(String::from),
+                bool_at(t, "supports_turn").unwrap_or(false),
+                bool_at(t, "supports_stun").unwrap_or(false),
+                false,
+                Vec::new(),
+            ))
+        }
+        Some("callServerTypeTelegramReflector") => {
+            let t = server_type?;
+            let is_tcp = bool_at(t, "is_tcp").unwrap_or(false);
+            Some((
+                None,
+                None,
+                true,
+                false,
+                is_tcp,
+                bytes_at(t, "peer_tag").unwrap_or_default(),
+            ))
+        }
+        _ => Some((None, None, false, false, false, Vec::new())),
+    }
+}
+fn parse_discard_reason(reason: Option<&Value>) -> super::model::CallDiscardReason {
+    match reason.and_then(type_str) {
+        Some("callDiscardReasonMissed") => super::model::CallDiscardReason::Missed,
+        Some("callDiscardReasonDeclined") => super::model::CallDiscardReason::Declined,
+        Some("callDiscardReasonDisconnected") => super::model::CallDiscardReason::Disconnected,
+        Some("callDiscardReasonHungUp") => super::model::CallDiscardReason::HungUp,
+        Some("callDiscardReasonUpgradeToGroupCall") => {
+            super::model::CallDiscardReason::UpgradeToGroupCall
+        }
+        _ => super::model::CallDiscardReason::Empty,
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -4267,6 +4427,7 @@ mod tests {
         "fzfs",
         "fzys",
         "fzyx",
+        "fzvc",
     ];
     #[test]
     fn write_lane_prefixes_never_collide_with_existing_lanes() {
@@ -4469,5 +4630,111 @@ mod tests {
         let p = super::chat_permissions(Some(&bad));
         assert!(!p.can_send_video_notes);
         assert!(p.can_send_messages);
+    }
+
+    #[test]
+    fn fzvc_lane_is_disjoint_from_existing_lanes() {
+        // The `fzvc` call-request lane must never be a prefix of, nor prefixed by, any other
+        // lane token, so a call reply is never mis-claimed by a sibling lane and never steals
+        // a sibling's reply. `fzvc` is itself a member of `KNOWN_PREFIXES`, so the
+        // self-comparison is excluded.
+        for known in KNOWN_PREFIXES {
+            if *known == "fzvc" {
+                continue;
+            }
+            let cand_prefix_of_known = known.starts_with("fzvc");
+            let known_prefix_of_cand = "fzvc".starts_with(known);
+            assert!(
+                !cand_prefix_of_known && !known_prefix_of_cand,
+                "fzvc and {known:?} are not prefix-disjoint"
+            );
+        }
+        assert!(crate::telegram::calls::is_calls_extra("fzvc0"));
+        assert!(crate::telegram::calls::is_calls_extra("fzvc"));
+        assert!(!crate::telegram::calls::is_calls_extra("fzys0"));
+        assert!(!crate::telegram::calls::is_calls_extra("fzf0"));
+    }
+
+    #[test]
+    fn call_update_and_signaling_parse() {
+        // A full `updateCall` (ready state with servers/key/config) parses into `Call`, and the
+        // Debug impl redacts the key/config/server bytes.
+        let update = r#"{
+            "@type":"updateCall",
+            "call":{
+                "id":5,
+                "unique_id":55,
+                "user_id":77,
+                "is_outgoing":true,
+                "is_video":false,
+                "state":{
+                    "@type":"callStateReady",
+                    "protocol":{"@type":"callProtocol","udp_p2p":true,"udp_reflector":true,"min_layer":65,"max_layer":92,"library_versions":["8.0.0"]},
+                    "servers":[{"@type":"callServer","id":7,"ip_address":"10.0.0.7","ipv6_address":"::1","port":3478,"type":{"@type":"callServerTypeTelegramReflector","is_tcp":false,"peer_tag":"AQID"}}],
+                    "config":"{\"secret\":\"cx\"}",
+                    "encryption_key":"CQgHBg==",
+                    "emojis":["\uD83D\uDE00","\uD83D\uDE04"],
+                    "allow_p2p":true,
+                    "custom_parameters":"{\"k\":\"v\"}"
+                }
+            }
+        }"#;
+        let parsed = super::parse_update(update).expect("updateCall must parse");
+        match &parsed {
+            super::TgEvent::Call(info) => {
+                assert_eq!(info.id, 5);
+                assert_eq!(info.user_id, 77);
+                assert!(info.is_outgoing);
+                assert!(!info.is_video);
+                match &info.state {
+                    crate::telegram::model::CallState::Ready(ready) => {
+                        assert!(ready.allow_p2p);
+                        assert!(ready.protocol.udp_p2p);
+                        assert_eq!(ready.emojis.len(), 2);
+                        assert_eq!(ready.servers.len(), 1);
+                        assert_eq!(ready.servers[0].id, 7);
+                        assert_eq!(ready.encryption_key, vec![9, 8, 7, 6]);
+                    }
+                    other => panic!("expected ready, got {other:?}"),
+                }
+                let debug = format!("{:?}", info);
+                assert!(debug.contains("<redacted>"), "must redact: {debug}");
+                assert!(!debug.contains("10.0.0.7"), "server leaked: {debug}");
+                assert!(!debug.contains("secret"), "config leaked: {debug}");
+            }
+            other => panic!("expected Call, got {other:?}"),
+        }
+        // A malformed updateCall (no state) is dropped, not half-applied.
+        let bad = r#"{"@type":"updateCall","call":{"id":5,"user_id":77}}"#;
+        assert!(super::parse_update(bad).is_none());
+        // `updateNewCallSignalingData` parses into `CallSignaling`; the data decodes from base64.
+        let sig = r#"{"@type":"updateNewCallSignalingData","call_id":5,"data":"aGVsbG8="}"#;
+        match super::parse_update(sig) {
+            Some(super::TgEvent::CallSignaling(s)) => {
+                assert_eq!(s.call_id, 5);
+                assert_eq!(s.data, b"hello");
+            }
+            other => panic!("expected CallSignaling, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn call_request_replies_route_to_generic_reply() {
+        // A `callId` reply (createCall/acceptCall success) and an `ok` reply (discard /
+        // sendCallSignalingData success) carry a `fzvc` extra and are routed to the generic
+        // `Reply` lane, where the session intercepts them by prefix. They are never claimed
+        // by a sibling lane.
+        let id_reply = r#"{"@type":"callId","@extra":"fzvc3","id":9}"#;
+        assert!(matches!(
+            super::parse_update(id_reply),
+            Some(super::TgEvent::Reply { extra, result: super::ReplyResult::CallId { id: 9 } })
+                if extra == "fzvc3"
+        ));
+        let ok_reply = r#"{"@type":"ok","@extra":"fzvc4"}"#;
+        assert!(matches!(
+            super::parse_update(ok_reply),
+            Some(super::TgEvent::Reply { extra, result: super::ReplyResult::Empty })
+                if extra == "fzvc4"
+        ));
     }
 }

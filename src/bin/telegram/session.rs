@@ -10,6 +10,7 @@ use crate::telegram::auth_flow::{self, AuthFlow, AuthUiState, Command as AuthCom
 use crate::telegram::bot_keyboard::{BotKeyboard, Command as BotKeyboardCommand};
 use crate::telegram::bot_keyboard_ui::{self, Intent as KeyboardIntent};
 use crate::telegram::bot_menu::{self, BotMenu};
+use crate::telegram::calls;
 use crate::telegram::chat_folders::{
     ChatListId, FolderIndex, FolderSet, RailEntry, load_chats_extra, load_chats_request,
     rail_entries,
@@ -57,11 +58,13 @@ use crate::telegram::mini_app_bridge::{self, HostCommand, MiniAppBridge, RenderS
 use crate::telegram::mini_app_runtime::{self, MiniAppRuntime, RuntimeEvent, RuntimeState};
 use crate::telegram::mini_apps::{self, MiniApps};
 use crate::telegram::model::{
-    ActionPhase, AuthState, ChatInfo, ChatKind, ChatPermissions, ChatUpdate, ConnectionState,
-    ContentKind, DeleteState, EditState, Message, MessageAction, RasterPreviewRef, ReplyResult,
-    ReplyTarget, SearchReply, TgEvent, TimelineMedia, UserInfo, UserKind,
+    ActionPhase, AuthState, CallDiscardReason, CallInfo, CallReady, CallState, ChatInfo, ChatKind,
+    ChatPermissions, ChatUpdate, ConnectionState, ContentKind, DeleteState, EditState, Message,
+    MessageAction, RasterPreviewRef, ReplyResult, ReplyTarget, SearchReply, TgEvent, TimelineMedia,
+    UserInfo, UserKind,
 };
 use crate::telegram::msg_time;
+use crate::telegram::ntgcalls;
 use crate::telegram::pack_transfer::{self, PackTransferCoordinator};
 use crate::telegram::packs_write::{self, PacksWriteCoordinator};
 use crate::telegram::photo_pick::{PhotoPick, PhotoPickResult, PhotoStatus};
@@ -3606,6 +3609,35 @@ pub struct TelegramSession {
     attach_open: bool,
     /// The path the user typed in the manual attach modal.
     attach_input: String,
+    /// The 1:1 voice-call engine and lifecycle state machine. The real NTgCalls
+    /// library is loaded lazily on the first call; availability is gated at
+    /// startup by whether the library path exists (the UI hides call affordances
+    /// when unavailable or after a load failure).
+    calls: calls::CallSession,
+    /// The call id currently tracked. `None` until an id is known (an outgoing call
+    /// dials with id 0); set on the first known id, cleared on teardown. Used to
+    /// ignore stale `updateCall` events for superseded calls.
+    call_active_id: Option<i32>,
+    /// `Some((is_disconnected, extra, peer))` when an outgoing call was ended before its id
+    /// was known (hang-up or auth loss while dialing with call id 0) and we still owe a
+    /// `discardCall`. The `extra` is the createCall `@extra`, used to correlate the late
+    /// `callId` reply; `peer` gates the outgoing-pending fallback, so a superseded discard
+    /// can never disturb a newer call. Cleared once the discard is sent.
+    call_pending_discard: Option<(bool, String, i64)>,
+    /// The `@extra` of the current outgoing `createCall` request, so its `callId` reply can
+    /// be matched to this call (a late reply from a superseded call is ignored).
+    call_outgoing_extra: Option<String>,
+    /// The call id whose `callStateReady` has already driven the engine transport, so a
+    /// duplicate `ready` for the same id never re-enqueues the p2p sequence.
+    call_ready_driven: Option<i32>,
+    /// Engine commands enqueued but not yet acked by the worker (the 10 s deadline
+    /// guard tracks these; empty means no command is outstanding).
+    call_cmd_pending: Vec<calls::CallOp>,
+    /// The deadline past which an unacknowledged engine command fails the call.
+    call_cmd_deadline: Option<Instant>,
+    /// `@extra` tokens issued for the current call, so a stale reply/error is only
+    /// acted on when it belongs to a live call. Cleared on teardown.
+    call_extras: HashSet<String>,
 }
 /// Whether the session can currently accept media into the composer drop target
 /// (authenticated + a writable chat is selected).
@@ -4017,6 +4049,14 @@ impl TelegramSession {
             drop_overlay: false,
             attach_open: false,
             attach_input: String::new(),
+            calls: calls::CallSession::new(ntgcalls::resolve_library_path().is_ok()),
+            call_active_id: None,
+            call_pending_discard: None,
+            call_outgoing_extra: None,
+            call_ready_driven: None,
+            call_cmd_pending: Vec::new(),
+            call_cmd_deadline: None,
+            call_extras: HashSet::new(),
         }
     }
     /// Set the resolved visual palette used by the chat UI (called each frame by the shell).
@@ -5109,6 +5149,11 @@ impl TelegramSession {
         self.drive_tgs_media(now);
         // Drive the story viewer (media load/decode, read-on-open, auto-advance).
         self.drive_story_viewer(now);
+        // Drain any pending NTgCalls engine events (signaling-out / connection-change /
+        // command outcomes) and relay them to TDLib or advance the call state machine, and
+        // enforce the 10 s command guard. Runs on the UI thread but never blocks on C: the
+        // engine worker owns the blocking calls.
+        self.poll_calls_at(now);
     }
     /// Advance TGS sticker delivery and the custom-emoji metadata coordinator each frame.
     ///
@@ -5431,6 +5476,9 @@ impl TelegramSession {
             // prior identity being present.
             if self.identity.is_some() {
                 self.reset_stories();
+                // An active 1:1 call belongs to the lost account: discard it best-effort
+                // and stop the engine so no transport leaks into the next account.
+                self.discard_active_call();
             }
             self.forward_recent.clear();
             self.saved_chat_pending = None;
@@ -9894,6 +9942,9 @@ impl TelegramSession {
                     self.youtube_player = None;
                     self.player_note = None;
                     self.clear_connected_state();
+                    // An active 1:1 call belongs to the lost session: discard it and stop
+                    // the engine (best effort) so nothing leaks into the next epoch.
+                    self.discard_active_call();
                     // Sign-in / proxy / active-sessions are account-scoped: reset the
                     // controllers' auth flags (via set_auth_not_ready above) and drop any
                     // ephemeral UI state (a half-typed proxy form or custom TTL) and a stale
@@ -10624,6 +10675,11 @@ impl TelegramSession {
             // A story we posted failed (`updateStoryPostFailed`); settle the compose window
             // with a generic notice (the server error text is never surfaced).
             TgEvent::StoryPostFailed => self.apply_story_post_failed(),
+            // A call state change (`updateCall`): advance the 1:1 voice call state machine.
+            TgEvent::Call(info) => self.apply_call(*info),
+            // Peer-to-peer signaling bytes from the peer (`updateNewCallSignalingData`):
+            // feed them to the media engine so it can negotiate the transport.
+            TgEvent::CallSignaling(sig) => self.apply_call_signaling(sig),
             // A YouTube player handoff reply (currently unused by the controller, which
             // drives the player entirely via its own process stdout; kept for symmetry).
             TgEvent::YouTube(_raw) => {}
@@ -11010,6 +11066,697 @@ impl TelegramSession {
     fn apply_story_post_failed(&mut self) {
         self.story_post_in_flight = false;
         self.set_forward_notice("Couldn't post the story");
+    }
+
+    // ------------------------------------------------------------- calls
+
+    /// A fresh monotonic `fzvc<n>` correlation token for a correlated call request. It is
+    /// recorded in [`Self::call_extras`] so a late reply/error is only ever acted on while
+    /// the call it belongs to is still live (never a stray "Call failed").
+    fn fresh_call_extra(&mut self) -> String {
+        let extra = self.calls.fresh_extra();
+        self.call_extras.insert(extra.clone());
+        extra
+    }
+
+    /// Whether `chat_id` is eligible for the 1:1 voice-call button: calls available, no
+    /// call already active, a private (non-secret) chat, not Saved Messages, and a peer
+    /// that is a real user (not a bot).
+    fn call_button_eligible(&self, chat_id: i64) -> bool {
+        if !self.calls.available() || self.calls.is_active() {
+            return false;
+        }
+        let Some(chat) = self.state.chats.get(&chat_id) else {
+            return false;
+        };
+        if !matches!(chat.kind, ChatKind::Private) {
+            return false;
+        }
+        if self.self_user_id() == Some(chat_id) {
+            return false;
+        }
+        let Some(user_id) = chat.user_id else {
+            return false;
+        };
+        !matches!(
+            self.state.users.get(&user_id).map(|u| u.kind),
+            Some(UserKind::Bot) | Some(UserKind::RestrictedBot)
+        )
+    }
+
+    /// The peer's display name for a call window. Never logs the id.
+    fn call_peer_name(&self, peer: i64) -> String {
+        self.state
+            .users
+            .get(&peer)
+            .map(|u| u.name.clone())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "Peer".to_string())
+    }
+
+    /// Enqueue an engine command for the current call and record it under the 10 s guard.
+    /// The worker runs every blocking NTgCalls call, so this never blocks the UI thread.
+    /// Returns `false` only when the worker is gone (the command could not be handed over),
+    /// in which case the op is removed from the pending set immediately.
+    fn engine_enqueue_call_cmd(
+        &mut self,
+        op: calls::CallOp,
+        run: impl FnOnce(&dyn calls::CallEngine) -> Result<(), calls::CallError>,
+    ) -> bool {
+        let Some(engine) = self.calls.engine() else {
+            return false;
+        };
+        self.call_cmd_pending.push(op);
+        self.call_cmd_deadline = Some(Instant::now() + calls::COMMAND_TIMEOUT);
+        match run(engine) {
+            Ok(()) => true,
+            Err(_) => {
+                // The worker is gone: the command will never be acked; untrack it now.
+                if let Some(pos) = self.call_cmd_pending.iter().position(|p| *p == op) {
+                    self.call_cmd_pending.remove(pos);
+                }
+                if self.call_cmd_pending.is_empty() {
+                    self.call_cmd_deadline = None;
+                }
+                false
+            }
+        }
+    }
+
+    /// Surface that calls are unavailable (lazy engine load failed). Latches the session
+    /// unavailable (the button hides), and for an incoming call sends a `discardCall`
+    /// (is_disconnected false) so it stops ringing. Never shows a spurious "Call failed".
+    fn calls_unavailable_notice(&mut self, discard_id: Option<i32>) {
+        if let Some(call_id) = discard_id {
+            self.send_discard(call_id, false, 0);
+        }
+        self.end_call_notice("Calls unavailable");
+    }
+
+    /// Send a `discardCall` for `call_id`. `is_disconnected` matches the caller's intent
+    /// (true on auth loss/account switch, false on a plain hang-up); `duration` is the
+    /// established call time (0 when the transport never came up). `is_video` is always
+    /// false for this 1:1 voice lane and `connection_id` is 0 (NTgCalls does not surface one).
+    fn send_discard(&mut self, call_id: i32, is_disconnected: bool, duration: i64) {
+        let extra = self.fresh_call_extra();
+        let request =
+            calls::discard_call_request(call_id, is_disconnected, duration, false, 0, "", &extra);
+        self.client.send(request);
+    }
+
+    /// Take the server-assigned call id (from a `callId` reply or an outgoing `updateCall`).
+    /// `extra` is the `@extra` of the request that produced the id, used to correlate a late
+    /// `callId` reply to the right call. If a deferred discard is owed for this exact request
+    /// (the call was hung up or the account reset while the id was still 0), send that
+    /// `discardCall` now; otherwise, if the id belongs to the current outgoing call (we are
+    /// still dialing with id 0 and this is its own reply), adopt it. A stale id from a
+    /// superseded call is left alone.
+    fn capture_call_id(&mut self, id: i32, extra: &str) {
+        if let Some((is_disconnected, pending_extra, peer)) = self.call_pending_discard.take() {
+            if pending_extra == extra {
+                // Send the owed discardCall for the ended call. Do not touch `call_active_id`:
+                // a newer call may be active and must keep its own tracking.
+                self.send_discard(id, is_disconnected, 0);
+                let _ = peer;
+                return;
+            }
+            // Not our deferred call's id (a newer request): put the discard back.
+            self.call_pending_discard = Some((is_disconnected, pending_extra, peer));
+        }
+        if self.call_outgoing_extra.as_deref() == Some(extra)
+            && let calls::Lifecycle::Dialing { peer, call_id: 0 } = self.calls.lifecycle().clone()
+        {
+            self.calls
+                .set_lifecycle(calls::Lifecycle::Dialing { peer, call_id: id });
+            self.call_active_id = Some(id);
+        }
+    }
+
+    /// A call ended (notice shown): stop the engine, reset to Idle, and clear all per-call
+    /// command tracking so a stale engine event/reply cannot affect a future call. Note the
+    /// deferred-discard tuple is intentionally *not* cleared here: it is taken once its id is
+    /// learned, and clearing it here would lose a still-owed `discardCall`.
+    fn clear_call_cmd_state(&mut self) {
+        self.call_active_id = None;
+        self.call_ready_driven = None;
+        self.call_outgoing_extra = None;
+        self.call_cmd_pending.clear();
+        self.call_cmd_deadline = None;
+        self.call_extras.clear();
+    }
+
+    /// Remove `op` from the outstanding-command set, clearing the guard when none remain.
+    /// Matching uses [`calls::CallOp::same_kind`] so a `SetMute` ack (which may report an
+    /// actual mic state differing from the requested one) still clears the right command.
+    fn clear_call_cmd(&mut self, op: calls::CallOp) {
+        if let Some(pos) = self.call_cmd_pending.iter().position(|p| op.same_kind(p)) {
+            self.call_cmd_pending.remove(pos);
+        }
+        if self.call_cmd_pending.is_empty() {
+            self.call_cmd_deadline = None;
+        }
+    }
+
+    /// A worker confirmed an engine command. Mute state is only applied on the confirmed
+    /// outcome, never optimistically.
+    fn on_call_command_done(&mut self, op: calls::CallOp) {
+        self.clear_call_cmd(op);
+        if let calls::CallOp::SetMute { muted } = op
+            && matches!(self.calls.lifecycle(), calls::Lifecycle::Live { .. })
+        {
+            self.calls.set_muted(muted);
+        }
+    }
+
+    /// A worker reported an engine command failure: fail the call (never leaves it stuck).
+    fn on_call_command_failed(&mut self, op: calls::CallOp) {
+        self.clear_call_cmd(op);
+        if self.calls.is_active() {
+            self.fail_call();
+        }
+    }
+
+    /// Start an outgoing call to `peer` (a private non-bot chat). Loads the engine lazily,
+    /// builds+ sends `createCall`, and enters the Dialing lifecycle. Never blocks the UI
+    /// thread (the engine runs on its own worker). Does nothing when unavailable or when a
+    /// call is already active.
+    fn start_call(&mut self, peer: i64) {
+        if !self.calls.available() || self.calls.is_active() {
+            return;
+        }
+        if !self.calls.ensure_engine() {
+            // A failed lazy load latches the session unavailable (the button hides) and
+            // never raises a spurious "Call failed"; surface the real condition instead.
+            self.calls_unavailable_notice(None);
+            return;
+        }
+        let versions = self.calls.library_versions();
+        let extra = self.fresh_call_extra();
+        self.call_outgoing_extra = Some(extra.clone());
+        let request = calls::create_call_request(peer, &versions, false, &extra);
+        self.client.send(request);
+        self.calls
+            .set_lifecycle(calls::Lifecycle::Dialing { peer, call_id: 0 });
+    }
+
+    /// The user accepted an incoming call: send `acceptCall` and enter the Connecting
+    /// lifecycle. The engine transport is driven on `callStateReady`.
+    fn accept_call(&mut self, peer: i64, call_id: i32) {
+        if !self.calls.ensure_engine() {
+            // An incoming call cannot run without media: discard it so it stops ringing,
+            // latch unavailable, and tell the user.
+            self.calls_unavailable_notice(Some(call_id));
+            return;
+        }
+        let versions = self.calls.library_versions();
+        let extra = self.fresh_call_extra();
+        let request = calls::accept_call_request(call_id, &versions, &extra);
+        self.client.send(request);
+        self.call_active_id = Some(call_id);
+        self.calls.set_lifecycle(calls::Lifecycle::Connecting {
+            peer,
+            call_id,
+            is_outgoing: false,
+            started: Instant::now(),
+            emojis: Vec::new(),
+        });
+    }
+
+    /// The user declined an incoming call: send `discardCall` (is_disconnected false) and
+    /// show the "Call declined" notice.
+    fn decline_call(&mut self, call_id: i32) {
+        self.send_discard(call_id, false, 0);
+        self.end_call_notice("Call declined");
+    }
+
+    /// The user hung up the active/ringing call: send `discardCall` with the elapsed duration
+    /// and show the "Call ended" notice. If the id is not yet known (still Dialing with id 0)
+    /// the UI ends immediately and a deferred `discardCall` is sent as soon as the id arrives
+    /// (from the `callId` reply or the outgoing `updateCall`), so the server never keeps the
+    /// call ringing.
+    fn hang_up_call(&mut self) {
+        let call_id = self.calls.lifecycle().call_id().unwrap_or(0);
+        if call_id == 0 {
+            // The id is not known yet: end the UI immediately and defer the discardCall. The
+            // createCall reply (`callId`) or the outgoing pending update supplies the id.
+            let peer = self.calls.lifecycle().peer().unwrap_or(0);
+            let extra = self.call_outgoing_extra.take().unwrap_or_default();
+            self.call_pending_discard = Some((false, extra, peer));
+            self.end_call_notice("Call ended");
+            return;
+        }
+        let duration = self
+            .calls
+            .lifecycle()
+            .duration_secs(Instant::now())
+            .unwrap_or(0) as i64;
+        self.send_discard(call_id, false, duration);
+        self.end_call_notice("Call ended");
+    }
+
+    /// Toggle the microphone mute state for the live call. The engine command is enqueued;
+    /// the UI state only changes when the worker reports `CommandDone(SetMute)`, so a mute
+    /// never blocks the UI thread.
+    fn toggle_call_mute(&mut self) {
+        let (peer, current) = match self.calls.lifecycle() {
+            calls::Lifecycle::Live { peer, muted, .. } => (*peer, *muted),
+            _ => return,
+        };
+        let new_muted = !current;
+        let ok = self
+            .engine_enqueue_call_cmd(calls::CallOp::SetMute { muted: new_muted }, |engine| {
+                engine.set_mute(peer, new_muted)
+            });
+        if !ok {
+            // The worker is gone; fail the call rather than leave the button dead.
+            self.fail_call();
+        }
+    }
+
+    /// Handle an `updateCall` event: advance the call state machine, drive the engine's
+    /// p2p transport when the call becomes ready, and surface the end notice on discard.
+    ///
+    /// Call-id matching: once a call id is known we only act on `updateCall`s for that id.
+    /// The sole exception is a *new* incoming call that rings while we are already busy,
+    /// which is auto-discarded silently (is_disconnected false) so it never disturbs the
+    /// active call. A repeated `pending` for the same id does not reset the lifecycle.
+    fn apply_call(&mut self, info: CallInfo) {
+        // A deferred discard for an outgoing call we ended before its id was known. If the
+        // server reveals the id through the outgoing `pending` for that same peer while no
+        // call is currently active, send the discardCall now and clear the deferral. Any
+        // other update falls through, so a newer active call is never blocked (the deferred
+        // discard is then left for its own correlated `callId` reply).
+        if let Some((is_disconnected, _, peer)) = self.call_pending_discard
+            && !self.calls.is_active()
+            && info.is_outgoing
+            && matches!(info.state, CallState::Pending { .. })
+            && info.user_id == peer
+        {
+            self.call_pending_discard = None;
+            self.send_discard(info.id, is_disconnected, 0);
+            self.call_active_id = None;
+            return;
+        }
+        // Once we track a call, ignore updates for any other id, except a new incoming
+        // pending while busy, which is auto-discarded (and its later `discarded` update is
+        // ignored by this same guard, so the active call is never ended by it).
+        if let Some(active) = self.call_active_id
+            && info.id != active
+        {
+            if !info.is_outgoing && matches!(info.state, CallState::Pending { .. }) {
+                self.auto_discard_new_incoming(info.id);
+            }
+            return;
+        }
+        match info.state {
+            CallState::Pending { .. } => self.apply_call_pending(&info),
+            CallState::ExchangingKeys => self.apply_call_exchanging(&info),
+            CallState::Ready(ref ready) => self.drive_ready(&info, ready),
+            CallState::HangingUp => {
+                // The window stays until the discard reason arrives (kept for symmetry).
+            }
+            CallState::Discarded { reason } => self.finish_call(reason),
+            CallState::Error => self.fail_call(),
+        }
+    }
+
+    /// Auto-discard a second, simultaneous incoming call (is_disconnected false, duration 0).
+    /// It never touches the active call, and its own later `discarded` update is ignored.
+    fn auto_discard_new_incoming(&mut self, call_id: i32) {
+        self.send_discard(call_id, false, 0);
+    }
+
+    /// Handle a `pending` update. Outgoing calls adopt the id on the first pending for the
+    /// same peer (an outgoing Dialing starts with the id unknown); a repeated pending for an
+    /// already-known id leaves the lifecycle alone. Incoming calls open the accept/decline
+    /// window only on the first pending (a repeat does not reset it).
+    fn apply_call_pending(&mut self, info: &CallInfo) {
+        if info.is_outgoing {
+            if let calls::Lifecycle::Dialing { peer, call_id } = self.calls.lifecycle().clone()
+                && call_id == 0
+                && peer == info.user_id
+            {
+                self.calls.set_lifecycle(calls::Lifecycle::Dialing {
+                    peer,
+                    call_id: info.id,
+                });
+                self.call_active_id = Some(info.id);
+            }
+        } else if matches!(self.calls.lifecycle(), calls::Lifecycle::Idle) {
+            self.calls.set_lifecycle(calls::Lifecycle::Incoming {
+                peer: info.user_id,
+                call_id: info.id,
+            });
+            self.call_active_id = Some(info.id);
+        }
+        // Otherwise the lifecycle already reflects this call (a repeated pending) - leave it.
+    }
+
+    /// Handle an `exchangingKeys` update: enter Connecting. The engine transport is still
+    /// driven on `ready`; Connecting just marks the signalling phase.
+    fn apply_call_exchanging(&mut self, info: &CallInfo) {
+        self.call_active_id = Some(info.id);
+        self.calls.set_lifecycle(calls::Lifecycle::Connecting {
+            peer: info.user_id,
+            call_id: info.id,
+            is_outgoing: info.is_outgoing,
+            started: Instant::now(),
+            emojis: Vec::new(),
+        });
+    }
+
+    /// Drive the media engine p2p transport for a `callStateReady`: enqueue the
+    /// create-p2p / skip-exchange / connect sequence (each enqueue-only, tracked under the
+    /// 10 s guard) and keep the Connecting lifecycle. `Live` is entered only when the engine
+    /// later reports a `Connected` connection for this peer, so the duration and "In call"
+    /// timer count from the moment the transport is actually up.
+    fn drive_ready(&mut self, info: &CallInfo, ready: &CallReady) {
+        // A duplicate `ready` for the same call id must not re-enqueue the transport.
+        if self.call_ready_driven == Some(info.id) {
+            return;
+        }
+        if !self.calls.ensure_engine() {
+            // The engine is required to carry media; discard (or end) the call cleanly.
+            self.calls_unavailable_notice(Some(info.id));
+            return;
+        }
+        self.call_ready_driven = Some(info.id);
+        self.call_active_id = Some(info.id);
+        let peer = info.user_id;
+        let is_outgoing = info.is_outgoing;
+        let servers: Vec<calls::CallServer> = ready
+            .servers
+            .iter()
+            .map(|s| calls::CallServer {
+                id: s.id as u64,
+                ipv4: s.ipv4.clone(),
+                ipv6: s.ipv6.clone(),
+                port: s.port,
+                username: s.username.clone(),
+                password: s.password.clone(),
+                turn: s.turn,
+                stun: s.stun,
+                tcp: s.tcp,
+                peer_tag: s.peer_tag.clone(),
+            })
+            .collect();
+        // Show "Connecting..." with the ready emojis while the transport is brought up.
+        self.calls.set_lifecycle(calls::Lifecycle::Connecting {
+            peer,
+            call_id: info.id,
+            is_outgoing,
+            started: Instant::now(),
+            emojis: ready.emojis.clone(),
+        });
+        let versions = self.calls.library_versions();
+        // Enqueue the three transport steps in order. Each is enqueue-only (the worker owns
+        // the blocking C calls); a send failure stops the sequence and fails the call.
+        let ok = self
+            .engine_enqueue_call_cmd(calls::CallOp::CreateP2p, |engine| engine.create_p2p(peer))
+            && self.engine_enqueue_call_cmd(calls::CallOp::SkipExchange, |engine| {
+                engine.skip_exchange(peer, &ready.encryption_key, is_outgoing)
+            })
+            && self.engine_enqueue_call_cmd(calls::CallOp::ConnectP2p, |engine| {
+                engine.connect_p2p(
+                    peer,
+                    &servers,
+                    &versions,
+                    ready.allow_p2p,
+                    &ready.custom_parameters,
+                )
+            });
+        if !ok {
+            self.fail_call();
+        }
+    }
+
+    /// Feed peer signaling bytes to the media engine (`updateNewCallSignalingData`).
+    fn apply_call_signaling(&mut self, sig: super::model::CallSignaling) {
+        if self.calls.lifecycle().call_id() != Some(sig.call_id) {
+            // Stale signaling from a superseded call: drop it.
+            return;
+        }
+        let Some(peer) = self.calls.lifecycle().peer() else {
+            return;
+        };
+        let ok = self.engine_enqueue_call_cmd(calls::CallOp::SendSignaling, |engine| {
+            engine.send_signaling(peer, &sig.data)
+        });
+        if !ok {
+            self.fail_call();
+        }
+    }
+
+    /// Drain pending engine events (never blocks: the worker owns the blocking C calls) and
+    /// enforce the 10 s command guard. `now` is injectable so tests can advance time without
+    /// sleeping; `poll()` passes the frame instant.
+    fn poll_calls_at(&mut self, now: Instant) {
+        let mut events = Vec::new();
+        if let Some(engine) = self.calls.engine() {
+            while let Some(event) = engine.try_next_event() {
+                events.push(event);
+            }
+        }
+        for event in events {
+            self.apply_call_engine_event(event);
+        }
+        // A command the worker never acknowledged within the guard: fail the call so a hung
+        // C call can never leave the window stuck (the UI thread still never blocked).
+        if let Some(deadline) = self.call_cmd_deadline
+            && now >= deadline
+            && self.calls.is_active()
+        {
+            self.fail_call();
+        }
+    }
+
+    /// Apply one engine event: relay outgoing signaling, advance the connection state, and
+    /// record command outcomes. Only events for the current peer are acted on, so a stale
+    /// event from a previous call cannot disturb a new one.
+    fn apply_call_engine_event(&mut self, event: calls::CallEngineEvent) {
+        match event {
+            calls::CallEngineEvent::SignalingOut { chat_id, data } => {
+                if self.calls.lifecycle().peer() != Some(chat_id) {
+                    return;
+                }
+                let Some(call_id) = self.calls.lifecycle().call_id() else {
+                    return;
+                };
+                let extra = self.fresh_call_extra();
+                let request = calls::send_call_signaling_request(call_id, &data, &extra);
+                self.client.send(request);
+            }
+            calls::CallEngineEvent::Connection { chat_id, state } => {
+                if self.calls.lifecycle().peer() != Some(chat_id) {
+                    return;
+                }
+                match state {
+                    calls::ConnectionKind::Connected => {
+                        // The transport is actually up for this peer: enter Live and start the
+                        // duration timer from now, so "In call MM:SS" counts the connected time.
+                        if let calls::Lifecycle::Connecting {
+                            peer,
+                            call_id,
+                            is_outgoing,
+                            emojis,
+                            ..
+                        } = self.calls.lifecycle().clone()
+                        {
+                            self.calls.set_lifecycle(calls::Lifecycle::Live {
+                                peer,
+                                call_id,
+                                is_outgoing,
+                                started: Instant::now(),
+                                muted: false,
+                                emojis,
+                            });
+                        }
+                    }
+                    calls::ConnectionKind::Failed | calls::ConnectionKind::Timeout => {
+                        self.fail_call();
+                    }
+                    calls::ConnectionKind::Closed => self.end_call_notice("Call ended"),
+                }
+            }
+            calls::CallEngineEvent::CommandDone { op } => self.on_call_command_done(op),
+            calls::CallEngineEvent::CommandFailed { op } => self.on_call_command_failed(op),
+        }
+    }
+
+    /// A correlated `fzvc` request reply. Only an error matters for the live call (the
+    /// success path is driven entirely by `updateCall`), and only when the error belongs to
+    /// the current call's extras and the call is still active - a late error after the call
+    /// ended never raises a stray "Call failed". A `callId` reply supplies the server id.
+    fn apply_call_reply(&mut self, extra: &str, result: &ReplyResult) {
+        match result {
+            ReplyResult::CallId { id } => self.capture_call_id(*id, extra),
+            ReplyResult::Error { .. }
+                if self.calls.is_active() && self.call_extras.contains(extra) =>
+            {
+                self.fail_call();
+            }
+            _ => {}
+        }
+    }
+
+    /// Finish a call after a discard: stop the engine, clear state, and show the notice
+    /// matching the reason (never the raw TDLib reason text).
+    fn finish_call(&mut self, reason: CallDiscardReason) {
+        let notice = match reason {
+            CallDiscardReason::Missed => "Missed call",
+            CallDiscardReason::Declined => "Call declined",
+            CallDiscardReason::Disconnected => "Call ended",
+            CallDiscardReason::UpgradeToGroupCall => "Call ended",
+            CallDiscardReason::HungUp | CallDiscardReason::Empty => "Call ended",
+        };
+        self.end_call_notice(notice);
+    }
+
+    /// Stop the engine for the active call and clear to Idle, then show `notice`. Clears all
+    /// per-call tracking so a stale engine event or reply cannot affect a future call.
+    fn end_call_notice(&mut self, notice: &str) {
+        if let Some(peer) = self.calls.lifecycle().peer()
+            && let Some(engine) = self.calls.engine()
+        {
+            let _ = engine.stop(peer);
+        }
+        self.calls.set_lifecycle(calls::Lifecycle::Idle);
+        self.clear_call_cmd_state();
+        self.set_forward_notice(notice);
+    }
+
+    /// Fail the active call with the generic "Call failed" notice (no raw engine text).
+    fn fail_call(&mut self) {
+        self.end_call_notice("Call failed");
+    }
+
+    /// Discard the active call best-effort (auth loss / account switch) and stop the engine.
+    /// If the id is not yet known (still dialing with id 0), the disconnect discard is
+    /// deferred until the id arrives, so the server call is still closed out.
+    fn discard_active_call(&mut self) {
+        if let Some(call_id) = self.calls.lifecycle().call_id() {
+            if call_id == 0 {
+                // Id still unknown: defer the disconnect discardCall until the id arrives.
+                let peer = self.calls.lifecycle().peer().unwrap_or(0);
+                let extra = self.call_outgoing_extra.take().unwrap_or_default();
+                self.call_pending_discard = Some((true, extra, peer));
+            } else {
+                let duration = self
+                    .calls
+                    .lifecycle()
+                    .duration_secs(Instant::now())
+                    .unwrap_or(0) as i64;
+                self.send_discard(call_id, true, duration);
+            }
+        }
+        self.calls.teardown();
+        self.clear_call_cmd_state();
+    }
+
+    /// Render the incoming-call and active-call windows. Called once per frame while the
+    /// session is Ready; draws nothing when no call is pending.
+    fn call_windows_ui(&mut self, ctx: &egui::Context) {
+        let palette = self.palette;
+        // Incoming call: accept/decline window. Closing the window declines the call.
+        if let calls::Lifecycle::Incoming { peer, call_id } = self.calls.lifecycle().clone() {
+            let mut open = true;
+            let peer_name = self.call_peer_name(peer);
+            let mut accept = false;
+            let mut decline = false;
+            egui::Window::new("Incoming call")
+                .id(egui::Id::new("fzvc-incoming"))
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Incoming call from").color(palette.muted));
+                        ui.label(egui::RichText::new(peer_name).strong());
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Accept").clicked() {
+                            accept = true;
+                        }
+                        if ui.button("Decline").clicked() {
+                            decline = true;
+                        }
+                    });
+                });
+            if !open {
+                decline = true;
+            }
+            if accept {
+                self.accept_call(peer, call_id);
+            } else if decline {
+                self.decline_call(call_id);
+            }
+        }
+        // Active call: dialing / connecting / live window with mute and hang up.
+        if matches!(
+            self.calls.lifecycle(),
+            calls::Lifecycle::Dialing { .. }
+                | calls::Lifecycle::Connecting { .. }
+                | calls::Lifecycle::Live { .. }
+        ) {
+            let life = self.calls.lifecycle().clone();
+            let peer = life.peer().unwrap_or(0);
+            let peer_name = self.call_peer_name(peer);
+            let status = match &life {
+                calls::Lifecycle::Dialing { .. } => "Ringing...".to_string(),
+                calls::Lifecycle::Connecting { .. } => "Connecting...".to_string(),
+                calls::Lifecycle::Live { .. } => {
+                    let secs = life.duration_secs(Instant::now()).unwrap_or(0);
+                    format!("In call {:02}:{:02}", secs / 60, secs % 60)
+                }
+                _ => String::new(),
+            };
+            let emojis = match &life {
+                calls::Lifecycle::Live { emojis, .. } => emojis.clone(),
+                calls::Lifecycle::Connecting { emojis, .. } => emojis.clone(),
+                _ => Vec::new(),
+            };
+            let muted = matches!(&life, calls::Lifecycle::Live { muted: true, .. });
+            let mut hang_up = false;
+            let mut toggle_mute = false;
+            egui::Window::new("Active call")
+                .id(egui::Id::new("fzvc-active"))
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            egui::RichText::new(peer_name)
+                                .size(16.0)
+                                .strong()
+                                .color(palette.text),
+                        );
+                        ui.label(egui::RichText::new(status).size(13.0).color(palette.muted));
+                        if !emojis.is_empty() {
+                            ui.add_space(6.0);
+                            let emoji_line: String =
+                                emojis.iter().map(|e| format!("{e} ")).collect();
+                            ui.label(egui::RichText::new(emoji_line).size(20.0));
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            let label = if muted { "Unmute" } else { "Mute" };
+                            if ui.button(label).clicked() {
+                                toggle_mute = true;
+                            }
+                            if ui.button("Hang up").clicked() {
+                                hang_up = true;
+                            }
+                        });
+                    });
+                });
+            if toggle_mute {
+                self.toggle_call_mute();
+            }
+            if hang_up {
+                self.hang_up_call();
+            }
+        }
     }
 
     /// Send the `postStory` request from the compose window's current selection. Refuses to
@@ -15608,6 +16355,9 @@ impl TelegramSession {
     pub fn account_windows_ui(&mut self, ctx: &egui::Context) {
         self.downloads_panel_ui(ctx);
         self.export_modal_ui(ctx);
+        // The incoming/active 1:1 call windows render whenever a call is pending, above the
+        // chat view. Draws nothing when no call is active.
+        self.call_windows_ui(ctx);
     }
     /// Open the shared-media panel for a chat (and optional forum topic). This binds the
     /// coordinator scope, issues the bulk per-tab count request and primes the first page of the
@@ -17205,6 +17955,13 @@ impl TelegramSession {
         });
     }
     fn apply_reply(&mut self, extra: &str, result: ReplyResult) {
+        // A correlated `fzvc` call request reply (createCall/acceptCall/discardCall/
+        // sendCallSignalingData). Only an error matters here (the success path is driven
+        // by `updateCall`); an error fails the call and hides the window.
+        if calls::is_calls_extra(extra) {
+            self.apply_call_reply(extra, &result);
+            return;
+        }
         // A `fzyx` history page reaches the engine via `TgEvent::ChatExportPage` (raw JSON);
         // only a correlated `error` reply (and any unexpected reply) lands here. An error fails
         // the export and removes the folder; anything else ends paging as though the page were
@@ -17214,7 +17971,10 @@ impl TelegramSession {
                 ReplyResult::Error { .. } => {
                     self.fail_chat_export();
                 }
-                ReplyResult::History(_) | ReplyResult::Empty | ReplyResult::Message(..) => {
+                ReplyResult::History(_)
+                | ReplyResult::Empty
+                | ReplyResult::Message(..)
+                | ReplyResult::CallId { .. } => {
                     if let Some(engine) = &mut self.chat_export.engine {
                         let cmds = engine.on_history(serde_json::json!([]), Instant::now());
                         self.route_chat_export_cmds(cmds);
@@ -24061,6 +24821,15 @@ impl TelegramSession {
                             tab: ChatSettingsTab::Info,
                         })
                     };
+                }
+                // 1:1 voice call button. ASCII label (no emoji). Only for a private non-bot
+                // chat, never Saved Messages, not while a call is active, and only when the
+                // NTgCalls path exists (otherwise the affordance is hidden entirely).
+                if self.call_button_eligible(chat_id)
+                    && ui.button("Call").clicked()
+                    && let Some(user_id) = self.state.chats.get(&chat_id).and_then(|c| c.user_id)
+                {
+                    self.start_call(user_id);
                 }
                 // Shared-media panel. It is scoped to the chat (and to the currently
                 // open forum topic, if any) and never auto-fetches; opening it sends the
@@ -51013,6 +51782,1275 @@ mod tests {
         // Auto-advance resumes after the hold is released (6s elapsed after release).
         session.drive_story_viewer(t + Duration::from_secs(16));
         assert_eq!(session.story_viewer.as_ref().unwrap().pos, 1);
+    }
+
+    #[test]
+    fn call_button_requires_private_nonbot_non_self_nonactive() {
+        // No call available yet.
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        let chat_id = 42; // private chat, peer user 42 (a regular user).
+        session
+            .calls
+            .set_engine(Box::new(calls::FakeCallEngine::new()));
+        // A private non-bot chat not Saved Messages and no active call: eligible.
+        assert!(session.call_button_eligible(chat_id));
+        // A bot peer: not eligible.
+        let mut bot_session = bot_chat_session(&handle, UserKind::Bot);
+        bot_session.calls.set_available(true);
+        assert!(!bot_session.call_button_eligible(chat_id));
+        // Saved Messages (chat id == own user id) is not eligible.
+        let own = session.self_user_id().expect("identity is set");
+        assert!(!session.call_button_eligible(own));
+        // Unavailable -> hidden.
+        session.calls.set_available(false);
+        assert!(!session.call_button_eligible(chat_id));
+        // An active call -> hidden.
+        session.calls.set_available(true);
+        session.calls.set_lifecycle(calls::Lifecycle::Dialing {
+            peer: 42,
+            call_id: 1,
+        });
+        assert!(!session.call_button_eligible(chat_id));
+        // A secret chat (kind Secret) is not a plain private chat.
+        let mut secret =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        establish_identity(&mut secret, &handle);
+        secret.apply(secret_chat(9, 100, 42));
+        secret.calls.set_available(true);
+        assert!(!secret.call_button_eligible(9));
+    }
+
+    #[test]
+    fn call_start_sends_create_call_and_dials() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        session
+            .calls
+            .set_engine(Box::new(calls::FakeCallEngine::new()));
+        session.start_call(42);
+        assert!(matches!(
+            session.calls.lifecycle(),
+            calls::Lifecycle::Dialing { peer: 42, .. }
+        ));
+        let bodies = handle.sent_bodies_of_type("createCall");
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["user_id"], 42);
+        assert_eq!(bodies[0]["is_video"], false);
+        assert!(bodies[0]["@extra"].as_str().unwrap().starts_with("fzvc"));
+    }
+
+    #[test]
+    fn call_ready_drives_p2p_transport_and_enters_live() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        let fake_engine = calls::FakeCallEngine::new();
+        let records = fake_engine.records_handle();
+        let events = fake_engine.events_handle();
+        session.calls.set_engine(Box::new(fake_engine));
+        let info = CallInfo {
+            id: 5,
+            unique_id: 55,
+            user_id: 42,
+            is_outgoing: true,
+            is_video: false,
+            state: CallState::Ready(CallReady {
+                protocol: Default::default(),
+                servers: vec![],
+                config: String::new(),
+                encryption_key: vec![1, 2, 3],
+                emojis: vec!["\u{1F600}".to_string()],
+                allow_p2p: true,
+                custom_parameters: String::new(),
+            }),
+        };
+        session.apply(TgEvent::Call(Box::new(info)));
+        // On `ready` the call stays Connecting (emojis shown) and the p2p sequence is
+        // enqueued for the worker - Live is entered only on a Connected engine event.
+        assert!(matches!(
+            session.calls.lifecycle(),
+            calls::Lifecycle::Connecting {
+                peer: 42,
+                call_id: 5,
+                emojis,
+                ..
+            } if emojis == &["\u{1F600}".to_string()]
+        ));
+        let ops = records.lock().unwrap().clone();
+        assert_eq!(
+            ops,
+            vec![
+                calls::FakeOp::CreateP2p(42),
+                calls::FakeOp::SkipExchange {
+                    user_id: 42,
+                    is_outgoing: true
+                },
+                calls::FakeOp::ConnectP2p {
+                    user_id: 42,
+                    servers: 0,
+                    versions: 4,
+                    allow_p2p: true,
+                    custom_parameters: String::new(),
+                },
+            ]
+        );
+        // The transport reports it is up for this peer: only now does the call go Live.
+        events
+            .lock()
+            .unwrap()
+            .push_back(calls::CallEngineEvent::Connection {
+                chat_id: 42,
+                state: calls::ConnectionKind::Connected,
+            });
+        session.poll_calls_at(Instant::now());
+        assert!(matches!(
+            session.calls.lifecycle(),
+            calls::Lifecycle::Live {
+                peer: 42,
+                muted: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn call_signaling_incoming_feeds_engine_and_outgoing_relays() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        let fake_engine = calls::FakeCallEngine::new();
+        let records = fake_engine.records_handle();
+        let events = fake_engine.events_handle();
+        session.calls.set_engine(Box::new(fake_engine));
+        session.calls.set_lifecycle(calls::Lifecycle::Live {
+            peer: 42,
+            call_id: 5,
+            is_outgoing: true,
+            started: Instant::now(),
+            muted: false,
+            emojis: vec![],
+        });
+        // Incoming peer signaling (updateNewCallSignalingData) feeds the engine.
+        session.apply(TgEvent::CallSignaling(
+            crate::telegram::model::CallSignaling {
+                call_id: 5,
+                data: b"in".to_vec(),
+            },
+        ));
+        assert_eq!(
+            records.lock().unwrap().clone(),
+            vec![calls::FakeOp::SendSignaling(42)]
+        );
+        // Engine signaling-out is relayed via sendCallSignalingData (base64 bytes).
+        events
+            .lock()
+            .unwrap()
+            .push_back(calls::CallEngineEvent::SignalingOut {
+                chat_id: 42,
+                data: b"out".to_vec(),
+            });
+        session.poll_calls_at(Instant::now());
+        let body = handle
+            .sent_bodies_of_type("sendCallSignalingData")
+            .pop()
+            .expect("a sendCallSignalingData request must be sent");
+        assert_eq!(body["call_id"], 5);
+        assert_eq!(body["data"], crate::telegram::base64::encode(b"out"));
+    }
+
+    #[test]
+    fn call_accept_and_discard_requests_and_window_state() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        session
+            .calls
+            .set_engine(Box::new(calls::FakeCallEngine::new()));
+        // Incoming call -> accept sends acceptCall and enters Connecting.
+        session.calls.set_lifecycle(calls::Lifecycle::Incoming {
+            peer: 42,
+            call_id: 9,
+        });
+        session.accept_call(42, 9);
+        assert_eq!(handle.sent_bodies_of_type("acceptCall").len(), 1);
+        assert!(matches!(
+            session.calls.lifecycle(),
+            calls::Lifecycle::Connecting {
+                peer: 42,
+                call_id: 9,
+                is_outgoing: false,
+                ..
+            }
+        ));
+        // Hang up sends discardCall with elapsed duration and is_disconnected false.
+        session.calls.set_lifecycle(calls::Lifecycle::Live {
+            peer: 42,
+            call_id: 9,
+            is_outgoing: false,
+            started: Instant::now() - Duration::from_secs(65),
+            muted: false,
+            emojis: vec![],
+        });
+        session.hang_up_call();
+        let discard = handle
+            .sent_bodies_of_type("discardCall")
+            .pop()
+            .expect("a discardCall must be sent");
+        assert_eq!(discard["call_id"], 9);
+        assert_eq!(discard["is_disconnected"], false);
+        assert_eq!(discard["is_video"], false);
+        assert_eq!(discard["connection_id"], 0);
+        assert_eq!(discard["duration"], 65);
+        assert_eq!(session.calls.lifecycle(), &calls::Lifecycle::Idle);
+        assert_eq!(
+            session.forward_notice.as_ref().map(|(n, _)| n.as_str()),
+            Some("Call ended")
+        );
+    }
+
+    #[test]
+    fn call_discarded_by_peer_surfaces_reason_notice() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        session
+            .calls
+            .set_engine(Box::new(calls::FakeCallEngine::new()));
+        session.calls.set_lifecycle(calls::Lifecycle::Live {
+            peer: 42,
+            call_id: 5,
+            is_outgoing: true,
+            started: Instant::now(),
+            muted: false,
+            emojis: vec![],
+        });
+        let info = CallInfo {
+            id: 5,
+            unique_id: 55,
+            user_id: 42,
+            is_outgoing: true,
+            is_video: false,
+            state: CallState::Discarded {
+                reason: CallDiscardReason::Missed,
+            },
+        };
+        session.apply(TgEvent::Call(Box::new(info)));
+        assert_eq!(session.calls.lifecycle(), &calls::Lifecycle::Idle);
+        assert_eq!(
+            session.forward_notice.as_ref().map(|(n, _)| n.as_str()),
+            Some("Missed call")
+        );
+    }
+
+    #[test]
+    fn call_failure_replies_fail_the_call() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        session
+            .calls
+            .set_engine(Box::new(calls::FakeCallEngine::new()));
+        session.calls.set_lifecycle(calls::Lifecycle::Dialing {
+            peer: 42,
+            call_id: 0,
+        });
+        // An error reply is only fatal if it belongs to a live call's own extras.
+        let extra = session.fresh_call_extra();
+        session.apply(TgEvent::Reply {
+            extra: extra.clone(),
+            result: super::ReplyResult::Error {
+                code: 400,
+                message: "boom".to_string(),
+            },
+        });
+        assert_eq!(session.calls.lifecycle(), &calls::Lifecycle::Idle);
+        assert_eq!(
+            session.forward_notice.as_ref().map(|(n, _)| n.as_str()),
+            Some("Call failed")
+        );
+    }
+
+    #[test]
+    fn call_mute_toggles_and_state_updates() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        let fake_engine = calls::FakeCallEngine::new();
+        let records = fake_engine.records_handle();
+        session.calls.set_engine(Box::new(fake_engine));
+        session.calls.set_lifecycle(calls::Lifecycle::Live {
+            peer: 42,
+            call_id: 5,
+            is_outgoing: true,
+            started: Instant::now(),
+            muted: false,
+            emojis: vec![],
+        });
+        session.toggle_call_mute();
+        // The mute command is enqueued; the UI state only changes after the worker reports
+        // `CommandDone(SetMute)`, so before draining the engine remains unmuted.
+        assert!(matches!(
+            session.calls.lifecycle(),
+            calls::Lifecycle::Live { muted: false, .. }
+        ));
+        assert_eq!(
+            records.lock().unwrap().clone(),
+            vec![calls::FakeOp::SetMute {
+                user_id: 42,
+                muted: true
+            }]
+        );
+        session.poll_calls_at(Instant::now());
+        assert!(matches!(
+            session.calls.lifecycle(),
+            calls::Lifecycle::Live { muted: true, .. }
+        ));
+    }
+
+    #[test]
+    fn call_start_embeds_exact_protocol_json() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        session
+            .calls
+            .set_engine(Box::new(calls::FakeCallEngine::new()));
+        session.start_call(42);
+        let bodies = handle.sent_bodies_of_type("createCall");
+        assert_eq!(bodies.len(), 1);
+        let body = &bodies[0];
+        assert_eq!(body["user_id"], 42);
+        assert_eq!(body["is_video"], false);
+        // The exact `callProtocol` TDLib must receive for this 1:1 voice lane.
+        let proto = &body["protocol"];
+        assert_eq!(proto["udp_p2p"], true);
+        assert_eq!(proto["udp_reflector"], true);
+        assert_eq!(proto["min_layer"], 65);
+        assert_eq!(proto["max_layer"], 92);
+        let versions: Vec<String> = proto["library_versions"]
+            .as_array()
+            .expect("library_versions must be an array")
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        assert_eq!(
+            versions,
+            vec![
+                "8.0.0".to_string(),
+                "9.0.0".to_string(),
+                "12.0.0".to_string(),
+                "13.0.0".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn call_incoming_pending_while_busy_is_auto_discarded() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        session
+            .calls
+            .set_engine(Box::new(calls::FakeCallEngine::new()));
+        session.calls.set_lifecycle(calls::Lifecycle::Live {
+            peer: 42,
+            call_id: 5,
+            is_outgoing: true,
+            started: Instant::now(),
+            muted: false,
+            emojis: vec![],
+        });
+        session.call_active_id = Some(5);
+        let info = CallInfo {
+            id: 9,
+            unique_id: 99,
+            user_id: 77,
+            is_outgoing: false,
+            is_video: false,
+            state: CallState::Pending {
+                is_created: false,
+                is_received: true,
+            },
+        };
+        session.apply(TgEvent::Call(Box::new(info)));
+        // The active call is untouched, and the second incoming call is auto-discarded.
+        assert!(matches!(
+            session.calls.lifecycle(),
+            calls::Lifecycle::Live { call_id: 5, .. }
+        ));
+        assert_eq!(session.call_active_id, Some(5));
+        let discard = handle
+            .sent_bodies_of_type("discardCall")
+            .pop()
+            .expect("a discardCall must be sent for the busy incoming call");
+        assert_eq!(discard["call_id"], 9);
+        assert_eq!(discard["is_disconnected"], false);
+        assert_eq!(session.forward_notice, None);
+    }
+
+    #[test]
+    fn call_repeated_pending_does_not_reset_lifecycle() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        session
+            .calls
+            .set_engine(Box::new(calls::FakeCallEngine::new()));
+        session.calls.set_lifecycle(calls::Lifecycle::Incoming {
+            peer: 42,
+            call_id: 9,
+        });
+        session.call_active_id = Some(9);
+        let pending = || CallInfo {
+            id: 9,
+            unique_id: 99,
+            user_id: 42,
+            is_outgoing: false,
+            is_video: false,
+            state: CallState::Pending {
+                is_created: false,
+                is_received: true,
+            },
+        };
+        session.apply(TgEvent::Call(Box::new(pending())));
+        session.apply(TgEvent::Call(Box::new(pending())));
+        assert_eq!(
+            session.calls.lifecycle(),
+            &calls::Lifecycle::Incoming {
+                peer: 42,
+                call_id: 9
+            }
+        );
+        assert_eq!(session.call_active_id, Some(9));
+        // A repeated pending is not a new call, so no discard was sent.
+        assert!(handle.sent_bodies_of_type("discardCall").is_empty());
+    }
+
+    #[test]
+    fn call_outgoing_dialing_adopts_first_pending_for_peer() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        session
+            .calls
+            .set_engine(Box::new(calls::FakeCallEngine::new()));
+        session.start_call(42);
+        assert!(matches!(
+            session.calls.lifecycle(),
+            calls::Lifecycle::Dialing { call_id: 0, .. }
+        ));
+        // The first outgoing pending for the same peer assigns the id.
+        let first = CallInfo {
+            id: 7,
+            unique_id: 77,
+            user_id: 42,
+            is_outgoing: true,
+            is_video: false,
+            state: CallState::Pending {
+                is_created: true,
+                is_received: false,
+            },
+        };
+        session.apply(TgEvent::Call(Box::new(first)));
+        assert!(matches!(
+            session.calls.lifecycle(),
+            calls::Lifecycle::Dialing {
+                peer: 42,
+                call_id: 7,
+            }
+        ));
+        assert_eq!(session.call_active_id, Some(7));
+        // A second pending for the same peer (an id we already know) is ignored.
+        let second = CallInfo {
+            id: 8,
+            unique_id: 88,
+            user_id: 42,
+            is_outgoing: true,
+            is_video: false,
+            state: CallState::Pending {
+                is_created: true,
+                is_received: false,
+            },
+        };
+        session.apply(TgEvent::Call(Box::new(second)));
+        assert!(matches!(
+            session.calls.lifecycle(),
+            calls::Lifecycle::Dialing {
+                peer: 42,
+                call_id: 7,
+            }
+        ));
+        assert_eq!(session.call_active_id, Some(7));
+    }
+
+    #[test]
+    fn call_duplicate_ready_drives_engine_once() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        let fake_engine = calls::FakeCallEngine::new();
+        let records = fake_engine.records_handle();
+        session.calls.set_engine(Box::new(fake_engine));
+        let ready = CallInfo {
+            id: 5,
+            unique_id: 55,
+            user_id: 42,
+            is_outgoing: true,
+            is_video: false,
+            state: CallState::Ready(CallReady {
+                protocol: Default::default(),
+                servers: vec![],
+                config: String::new(),
+                encryption_key: vec![1, 2, 3],
+                emojis: vec![],
+                allow_p2p: true,
+                custom_parameters: String::new(),
+            }),
+        };
+        session.apply(TgEvent::Call(Box::new(ready.clone())));
+        session.apply(TgEvent::Call(Box::new(ready)));
+        // The transport sequence is enqueued only once; still Connecting (no Connected event).
+        let ops = records.lock().unwrap().clone();
+        assert_eq!(ops.len(), 3);
+        assert_eq!(ops[0], calls::FakeOp::CreateP2p(42));
+        assert_eq!(
+            ops[1],
+            calls::FakeOp::SkipExchange {
+                user_id: 42,
+                is_outgoing: true
+            }
+        );
+        assert_eq!(
+            ops[2],
+            calls::FakeOp::ConnectP2p {
+                user_id: 42,
+                servers: 0,
+                versions: 4,
+                allow_p2p: true,
+                custom_parameters: String::new(),
+            }
+        );
+        assert!(matches!(
+            session.calls.lifecycle(),
+            calls::Lifecycle::Connecting { .. }
+        ));
+    }
+
+    #[test]
+    fn call_update_for_other_id_ignored_while_active() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        session
+            .calls
+            .set_engine(Box::new(calls::FakeCallEngine::new()));
+        session.calls.set_lifecycle(calls::Lifecycle::Live {
+            peer: 42,
+            call_id: 5,
+            is_outgoing: true,
+            started: Instant::now(),
+            muted: false,
+            emojis: vec![],
+        });
+        session.call_active_id = Some(5);
+        // An exchangingKeys update for a different call id is dropped.
+        let info = CallInfo {
+            id: 6,
+            unique_id: 66,
+            user_id: 55,
+            is_outgoing: false,
+            is_video: false,
+            state: CallState::ExchangingKeys,
+        };
+        session.apply(TgEvent::Call(Box::new(info)));
+        assert!(matches!(
+            session.calls.lifecycle(),
+            calls::Lifecycle::Live { call_id: 5, .. }
+        ));
+        assert_eq!(session.call_active_id, Some(5));
+    }
+
+    #[test]
+    fn call_hangup_before_known_id_defers_discard_until_callid_reply() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        session
+            .calls
+            .set_engine(Box::new(calls::FakeCallEngine::new()));
+        session.start_call(42);
+        let create_extra = handle
+            .last_extra_of_type("createCall")
+            .expect("a createCall request must carry an @extra");
+        session.hang_up_call();
+        assert_eq!(session.calls.lifecycle(), &calls::Lifecycle::Idle);
+        assert_eq!(
+            session.forward_notice.as_ref().map(|(n, _)| n.as_str()),
+            Some("Call ended")
+        );
+        // No discard yet: the id is unknown, so it is deferred.
+        assert!(handle.sent_bodies_of_type("discardCall").is_empty());
+        // The correlated `callId` reply supplies the id; the deferred discard is sent.
+        session.apply(TgEvent::Reply {
+            extra: create_extra,
+            result: super::ReplyResult::CallId { id: 7 },
+        });
+        let discard = handle
+            .sent_bodies_of_type("discardCall")
+            .pop()
+            .expect("the deferred discardCall must be sent once the id arrives");
+        assert_eq!(discard["call_id"], 7);
+        assert_eq!(discard["is_disconnected"], false);
+        assert_eq!(session.call_pending_discard, None);
+    }
+
+    #[test]
+    fn call_hangup_before_known_id_defers_discard_via_outgoing_pending() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        session
+            .calls
+            .set_engine(Box::new(calls::FakeCallEngine::new()));
+        session.start_call(42);
+        session.hang_up_call();
+        assert!(handle.sent_bodies_of_type("discardCall").is_empty());
+        // The outgoing pending update reveals the id while no call is active.
+        let info = CallInfo {
+            id: 7,
+            unique_id: 77,
+            user_id: 42,
+            is_outgoing: true,
+            is_video: false,
+            state: CallState::Pending {
+                is_created: true,
+                is_received: false,
+            },
+        };
+        session.apply(TgEvent::Call(Box::new(info)));
+        let discard = handle
+            .sent_bodies_of_type("discardCall")
+            .pop()
+            .expect("the deferred discardCall must be sent once the id arrives");
+        assert_eq!(discard["call_id"], 7);
+        assert_eq!(discard["is_disconnected"], false);
+        assert_eq!(session.call_pending_discard, None);
+    }
+
+    #[test]
+    fn call_discard_active_call_before_known_id_defers_disconnected_discard() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        session
+            .calls
+            .set_engine(Box::new(calls::FakeCallEngine::new()));
+        session.start_call(42);
+        let create_extra = handle
+            .last_extra_of_type("createCall")
+            .expect("a createCall request must carry an @extra");
+        session.discard_active_call();
+        assert_eq!(session.calls.lifecycle(), &calls::Lifecycle::Idle);
+        // The disconnect discard is deferred (id unknown), so none is sent yet.
+        assert!(handle.sent_bodies_of_type("discardCall").is_empty());
+        session.apply(TgEvent::Reply {
+            extra: create_extra,
+            result: super::ReplyResult::CallId { id: 7 },
+        });
+        let discard = handle
+            .sent_bodies_of_type("discardCall")
+            .pop()
+            .expect("the deferred disconnected discardCall must be sent once the id arrives");
+        assert_eq!(discard["call_id"], 7);
+        assert_eq!(discard["is_disconnected"], true);
+        assert_eq!(session.call_pending_discard, None);
+    }
+
+    #[test]
+    fn call_stale_reply_after_new_call_started_does_not_disturb_new_call() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        session
+            .calls
+            .set_engine(Box::new(calls::FakeCallEngine::new()));
+        // First call: dial, then hang up before the id is known (deferred discard owed).
+        session.start_call(42);
+        let first_extra = handle
+            .last_extra_of_type("createCall")
+            .expect("first createCall must carry an @extra");
+        session.hang_up_call();
+        // A second call starts while the old deferred discard is still outstanding.
+        session.start_call(42);
+        let _second_extra = handle.last_extra_of_type("createCall");
+        // The second call's pending assigns its id (and must not be discarded).
+        let info = CallInfo {
+            id: 7,
+            unique_id: 77,
+            user_id: 42,
+            is_outgoing: true,
+            is_video: false,
+            state: CallState::Pending {
+                is_created: true,
+                is_received: false,
+            },
+        };
+        session.apply(TgEvent::Call(Box::new(info)));
+        assert!(matches!(
+            session.calls.lifecycle(),
+            calls::Lifecycle::Dialing {
+                peer: 42,
+                call_id: 7,
+            }
+        ));
+        assert_eq!(session.call_active_id, Some(7));
+        // The late callId reply for the *first* (ended) call fires only its deferred discard.
+        session.apply(TgEvent::Reply {
+            extra: first_extra,
+            result: super::ReplyResult::CallId { id: 99 },
+        });
+        let discards = handle.sent_bodies_of_type("discardCall");
+        assert_eq!(discards.len(), 1);
+        assert_eq!(discards[0]["call_id"], 99);
+        assert_eq!(discards[0]["is_disconnected"], false);
+        // The new call is untouched: still Dialing with its own id and tracking intact.
+        assert!(matches!(
+            session.calls.lifecycle(),
+            calls::Lifecycle::Dialing {
+                peer: 42,
+                call_id: 7,
+            }
+        ));
+        assert_eq!(session.call_active_id, Some(7));
+        assert_eq!(session.call_pending_discard, None);
+    }
+
+    #[test]
+    fn call_stale_error_reply_after_ended_is_ignored() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        session
+            .calls
+            .set_engine(Box::new(calls::FakeCallEngine::new()));
+        session.calls.set_lifecycle(calls::Lifecycle::Idle);
+        // A late error for a call that already ended must not change the UI.
+        session.apply(TgEvent::Reply {
+            extra: "fzvc1".to_string(),
+            result: super::ReplyResult::Error {
+                code: 400,
+                message: "old".to_string(),
+            },
+        });
+        assert_eq!(session.calls.lifecycle(), &calls::Lifecycle::Idle);
+        assert_eq!(session.forward_notice, None);
+    }
+
+    #[test]
+    fn call_error_reply_needs_current_extra_and_active_call() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        session
+            .calls
+            .set_engine(Box::new(calls::FakeCallEngine::new()));
+        session.calls.set_lifecycle(calls::Lifecycle::Live {
+            peer: 42,
+            call_id: 5,
+            is_outgoing: true,
+            started: Instant::now(),
+            muted: false,
+            emojis: vec![],
+        });
+        session.call_active_id = Some(5);
+        // A stale extra (not issued for this call) does not fail it.
+        session.apply(TgEvent::Reply {
+            extra: "fzvc9".to_string(),
+            result: super::ReplyResult::Error {
+                code: 400,
+                message: "boom".to_string(),
+            },
+        });
+        assert!(matches!(
+            session.calls.lifecycle(),
+            calls::Lifecycle::Live { .. }
+        ));
+        // An error for a current extra does fail the call.
+        let extra = session.fresh_call_extra();
+        session.apply(TgEvent::Reply {
+            extra: extra.clone(),
+            result: super::ReplyResult::Error {
+                code: 400,
+                message: "boom".to_string(),
+            },
+        });
+        assert_eq!(session.calls.lifecycle(), &calls::Lifecycle::Idle);
+        assert_eq!(
+            session.forward_notice.as_ref().map(|(n, _)| n.as_str()),
+            Some("Call failed")
+        );
+    }
+
+    #[test]
+    fn call_command_failed_engine_event_fails_call() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        let fake_engine = calls::FakeCallEngine::new();
+        let events = fake_engine.events_handle();
+        session.calls.set_engine(Box::new(fake_engine));
+        let ready = CallInfo {
+            id: 5,
+            unique_id: 55,
+            user_id: 42,
+            is_outgoing: true,
+            is_video: false,
+            state: CallState::Ready(CallReady {
+                protocol: Default::default(),
+                servers: vec![],
+                config: String::new(),
+                encryption_key: vec![1, 2, 3],
+                emojis: vec![],
+                allow_p2p: true,
+                custom_parameters: String::new(),
+            }),
+        };
+        session.apply(TgEvent::Call(Box::new(ready)));
+        assert!(matches!(
+            session.calls.lifecycle(),
+            calls::Lifecycle::Connecting { .. }
+        ));
+        events
+            .lock()
+            .unwrap()
+            .push_back(calls::CallEngineEvent::CommandFailed {
+                op: calls::CallOp::ConnectP2p,
+            });
+        session.poll_calls_at(Instant::now());
+        assert_eq!(session.calls.lifecycle(), &calls::Lifecycle::Idle);
+        assert_eq!(
+            session.forward_notice.as_ref().map(|(n, _)| n.as_str()),
+            Some("Call failed")
+        );
+    }
+
+    #[test]
+    fn call_engine_deadline_fails_hung_command() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        let mut fake_engine = calls::FakeCallEngine::new();
+        fake_engine.set_ack(false);
+        session.calls.set_engine(Box::new(fake_engine));
+        let ready = CallInfo {
+            id: 5,
+            unique_id: 55,
+            user_id: 42,
+            is_outgoing: true,
+            is_video: false,
+            state: CallState::Ready(CallReady {
+                protocol: Default::default(),
+                servers: vec![],
+                config: String::new(),
+                encryption_key: vec![1, 2, 3],
+                emojis: vec![],
+                allow_p2p: true,
+                custom_parameters: String::new(),
+            }),
+        };
+        session.apply(TgEvent::Call(Box::new(ready)));
+        assert!(matches!(
+            session.calls.lifecycle(),
+            calls::Lifecycle::Connecting { .. }
+        ));
+        assert_eq!(session.call_cmd_pending.len(), 3);
+        // No ack arrived; advancing well past the 10 s guard fails the call.
+        session.poll_calls_at(Instant::now() + Duration::from_secs(11));
+        assert_eq!(session.calls.lifecycle(), &calls::Lifecycle::Idle);
+        assert_eq!(
+            session.forward_notice.as_ref().map(|(n, _)| n.as_str()),
+            Some("Call failed")
+        );
+    }
+
+    #[test]
+    fn call_mute_updates_only_on_command_done_ack() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        let mut fake_engine = calls::FakeCallEngine::new();
+        fake_engine.set_ack(false);
+        let records = fake_engine.records_handle();
+        let events = fake_engine.events_handle();
+        session.calls.set_engine(Box::new(fake_engine));
+        session.calls.set_lifecycle(calls::Lifecycle::Live {
+            peer: 42,
+            call_id: 5,
+            is_outgoing: true,
+            started: Instant::now(),
+            muted: false,
+            emojis: vec![],
+        });
+        session.call_active_id = Some(5);
+        session.toggle_call_mute();
+        // The mute command is recorded but the state only changes after the CommandDone ack.
+        assert!(matches!(
+            session.calls.lifecycle(),
+            calls::Lifecycle::Live { muted: false, .. }
+        ));
+        assert_eq!(
+            session.call_cmd_pending,
+            vec![calls::CallOp::SetMute { muted: true }]
+        );
+        assert_eq!(
+            records.lock().unwrap().clone(),
+            vec![calls::FakeOp::SetMute {
+                user_id: 42,
+                muted: true
+            }]
+        );
+        events
+            .lock()
+            .unwrap()
+            .push_back(calls::CallEngineEvent::CommandDone {
+                op: calls::CallOp::SetMute { muted: true },
+            });
+        session.poll_calls_at(Instant::now());
+        assert!(matches!(
+            session.calls.lifecycle(),
+            calls::Lifecycle::Live { muted: true, .. }
+        ));
+        assert!(session.call_cmd_pending.is_empty());
+    }
+
+    #[test]
+    fn call_incoming_pending_opens_incoming_window() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        session
+            .calls
+            .set_engine(Box::new(calls::FakeCallEngine::new()));
+        // Idle -> an incoming `pending` update opens the accept/decline window.
+        let info = CallInfo {
+            id: 9,
+            unique_id: 99,
+            user_id: 42,
+            is_outgoing: false,
+            is_video: false,
+            state: CallState::Pending {
+                is_created: false,
+                is_received: true,
+            },
+        };
+        session.apply(TgEvent::Call(Box::new(info)));
+        assert_eq!(
+            session.calls.lifecycle(),
+            &calls::Lifecycle::Incoming {
+                peer: 42,
+                call_id: 9
+            }
+        );
+        assert_eq!(session.call_active_id, Some(9));
+        // No discard is owed for a window-opening incoming call.
+        assert!(handle.sent_bodies_of_type("discardCall").is_empty());
+    }
+
+    #[test]
+    fn call_decline_sends_discard_and_declined_notice() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        let fake_engine = calls::FakeCallEngine::new();
+        let records = fake_engine.records_handle();
+        session.calls.set_engine(Box::new(fake_engine));
+        session.calls.set_lifecycle(calls::Lifecycle::Incoming {
+            peer: 42,
+            call_id: 9,
+        });
+        session.call_active_id = Some(9);
+        session.decline_call(9);
+        let discards = handle.sent_bodies_of_type("discardCall");
+        assert_eq!(discards.len(), 1);
+        assert_eq!(discards[0]["call_id"], 9);
+        assert_eq!(discards[0]["is_disconnected"], false);
+        assert_eq!(discards[0]["duration"], 0);
+        assert_eq!(session.calls.lifecycle(), &calls::Lifecycle::Idle);
+        assert_eq!(
+            session.forward_notice.as_ref().map(|(n, _)| n.as_str()),
+            Some("Call declined")
+        );
+        // Declining stops the engine (no transport leaks).
+        assert_eq!(
+            records.lock().unwrap().clone(),
+            vec![calls::FakeOp::Stop(42)]
+        );
+    }
+
+    #[test]
+    fn call_busy_second_call_discarded_update_keeps_active_call() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        let fake_engine = calls::FakeCallEngine::new();
+        let records = fake_engine.records_handle();
+        session.calls.set_engine(Box::new(fake_engine));
+        session.calls.set_lifecycle(calls::Lifecycle::Live {
+            peer: 42,
+            call_id: 5,
+            is_outgoing: true,
+            started: Instant::now(),
+            muted: false,
+            emojis: vec![],
+        });
+        session.call_active_id = Some(5);
+        // A second incoming call rings while busy: auto-discarded (is_disconnected false).
+        let pending = CallInfo {
+            id: 9,
+            unique_id: 99,
+            user_id: 77,
+            is_outgoing: false,
+            is_video: false,
+            state: CallState::Pending {
+                is_created: false,
+                is_received: true,
+            },
+        };
+        session.apply(TgEvent::Call(Box::new(pending)));
+        let discards = handle.sent_bodies_of_type("discardCall");
+        assert_eq!(discards.len(), 1);
+        assert_eq!(discards[0]["call_id"], 9);
+        assert_eq!(discards[0]["is_disconnected"], false);
+        // The second call's later `discarded` update must not end the active call.
+        let discarded = CallInfo {
+            id: 9,
+            unique_id: 99,
+            user_id: 77,
+            is_outgoing: false,
+            is_video: false,
+            state: CallState::Discarded {
+                reason: CallDiscardReason::HungUp,
+            },
+        };
+        session.apply(TgEvent::Call(Box::new(discarded)));
+        assert!(matches!(
+            session.calls.lifecycle(),
+            calls::Lifecycle::Live { call_id: 5, .. }
+        ));
+        assert_eq!(session.call_active_id, Some(5));
+        assert_eq!(session.forward_notice, None);
+        // The active call's engine was never stopped.
+        assert!(records.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn call_state_error_fails_call() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        session
+            .calls
+            .set_engine(Box::new(calls::FakeCallEngine::new()));
+        session.calls.set_lifecycle(calls::Lifecycle::Live {
+            peer: 42,
+            call_id: 5,
+            is_outgoing: true,
+            started: Instant::now(),
+            muted: false,
+            emojis: vec![],
+        });
+        session.call_active_id = Some(5);
+        let info = CallInfo {
+            id: 5,
+            unique_id: 55,
+            user_id: 42,
+            is_outgoing: true,
+            is_video: false,
+            state: CallState::Error,
+        };
+        session.apply(TgEvent::Call(Box::new(info)));
+        assert_eq!(session.calls.lifecycle(), &calls::Lifecycle::Idle);
+        assert_eq!(
+            session.forward_notice.as_ref().map(|(n, _)| n.as_str()),
+            Some("Call failed")
+        );
+    }
+
+    #[test]
+    fn call_auth_loss_ends_call_with_disconnected_discard() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        let fake_engine = calls::FakeCallEngine::new();
+        let records = fake_engine.records_handle();
+        session.calls.set_engine(Box::new(fake_engine));
+        session.calls.set_lifecycle(calls::Lifecycle::Live {
+            peer: 42,
+            call_id: 5,
+            is_outgoing: true,
+            started: Instant::now() - Duration::from_secs(20),
+            muted: false,
+            emojis: vec![],
+        });
+        session.call_active_id = Some(5);
+        // Leaving Ready (auth loss) must discard the active call as disconnected.
+        session.apply(TgEvent::auth(AuthState::Closed));
+        let discards = handle.sent_bodies_of_type("discardCall");
+        assert_eq!(discards.len(), 1);
+        assert_eq!(discards[0]["call_id"], 5);
+        assert_eq!(discards[0]["is_disconnected"], true);
+        assert_eq!(session.calls.lifecycle(), &calls::Lifecycle::Idle);
+        assert_eq!(
+            records.lock().unwrap().clone(),
+            vec![calls::FakeOp::Stop(42)]
+        );
+    }
+
+    #[test]
+    fn call_account_switch_ends_call_with_disconnected_discard() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        let fake_engine = calls::FakeCallEngine::new();
+        let records = fake_engine.records_handle();
+        session.calls.set_engine(Box::new(fake_engine));
+        session.calls.set_lifecycle(calls::Lifecycle::Live {
+            peer: 42,
+            call_id: 5,
+            is_outgoing: true,
+            started: Instant::now() - Duration::from_secs(20),
+            muted: false,
+            emojis: vec![],
+        });
+        session.call_active_id = Some(5);
+        // An account identity change must discard the active call as disconnected.
+        session.pending_me = Some(PendingMe {
+            extra: "acct".to_string(),
+            started_at: Instant::now(),
+        });
+        session.apply(TgEvent::Me {
+            account: AccountId::new(8).unwrap(),
+            extra: "acct".to_string(),
+            info: me_user("B"),
+        });
+        let discards = handle.sent_bodies_of_type("discardCall");
+        assert_eq!(discards.len(), 1);
+        assert_eq!(discards[0]["call_id"], 5);
+        assert_eq!(discards[0]["is_disconnected"], true);
+        assert_eq!(session.calls.lifecycle(), &calls::Lifecycle::Idle);
+        assert_eq!(
+            records.lock().unwrap().clone(),
+            vec![calls::FakeOp::Stop(42)]
+        );
+    }
+
+    #[test]
+    fn call_chat_switch_keeps_call() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        session
+            .calls
+            .set_engine(Box::new(calls::FakeCallEngine::new()));
+        session.calls.set_lifecycle(calls::Lifecycle::Live {
+            peer: 42,
+            call_id: 5,
+            is_outgoing: true,
+            started: Instant::now(),
+            muted: false,
+            emojis: vec![],
+        });
+        session.call_active_id = Some(5);
+        // Switching chats through the normal path must not tear down the active call.
+        session.open_chat(7);
+        assert!(matches!(
+            session.calls.lifecycle(),
+            calls::Lifecycle::Live { call_id: 5, .. }
+        ));
+        assert_eq!(session.call_active_id, Some(5));
+        assert!(handle.sent_bodies_of_type("discardCall").is_empty());
+    }
+
+    #[test]
+    fn call_lazy_load_failure_shows_unavailable_and_hides_button() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        // Latch the lazy load as failed (test seam): no engine is injected, so the first
+        // call's `ensure_engine` sees the failure and the session latches unavailable.
+        session.calls.set_engine_load_failure();
+        session.start_call(42);
+        assert_eq!(
+            session.forward_notice.as_ref().map(|(n, _)| n.as_str()),
+            Some("Calls unavailable")
+        );
+        assert!(handle.sent_bodies_of_type("createCall").is_empty());
+        assert_eq!(session.calls.lifecycle(), &calls::Lifecycle::Idle);
+        assert!(!session.call_button_eligible(42));
+        // Incoming variant: an incoming call accepted with a failing load is discarded.
+        let info = CallInfo {
+            id: 9,
+            unique_id: 99,
+            user_id: 42,
+            is_outgoing: false,
+            is_video: false,
+            state: CallState::Pending {
+                is_created: false,
+                is_received: true,
+            },
+        };
+        session.apply(TgEvent::Call(Box::new(info)));
+        assert_eq!(
+            session.calls.lifecycle(),
+            &calls::Lifecycle::Incoming {
+                peer: 42,
+                call_id: 9
+            }
+        );
+        session.accept_call(42, 9);
+        assert_eq!(
+            session.forward_notice.as_ref().map(|(n, _)| n.as_str()),
+            Some("Calls unavailable")
+        );
+        let discards = handle.sent_bodies_of_type("discardCall");
+        assert_eq!(discards.len(), 1);
+        assert_eq!(discards[0]["call_id"], 9);
+        assert_eq!(discards[0]["is_disconnected"], false);
+        assert_eq!(session.calls.lifecycle(), &calls::Lifecycle::Idle);
     }
 }
 /// Non-content sidebar affordance that lets the user pick a gated recognized
