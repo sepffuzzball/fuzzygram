@@ -1867,6 +1867,132 @@ impl Default for SharedMediaExportState {
         }
     }
 }
+/// A pending native "Choose folder" picker for the chat-export options window.
+struct ChatExportPending {
+    rx: mpsc::Receiver<save_dialog::DialogResult>,
+    epoch: u64,
+    request_id: u64,
+}
+/// One copy job handed to the single chat-export copy worker.
+struct ChatExportCopyJob {
+    source: PathBuf,
+    size: Option<u64>,
+    /// The subfolder inside the export folder ("" for the root).
+    subfolder: String,
+    /// The sanitized basename (with extension).
+    name: String,
+    /// The relative path recorded for the JSON/HTML (must match what is written).
+    rel: String,
+}
+/// The in-flight output writer, which renders and atomically writes the export files.
+struct ChatExportWriter {
+    rx: mpsc::Receiver<Result<(), String>>,
+}
+/// Chat-history export state: the options window, the running engine, the copy worker, and
+/// the output writer. Only one export may run at a time; the header entry is hidden while one
+/// is active. Reset on an auth/epoch change so a stale export never leaks.
+struct ChatExportState {
+    /// The options being edited in the options window.
+    options: super::chat_export::ExportOptions,
+    /// Whether the options window is open (and no export is running).
+    options_open: bool,
+    /// The chat the options window is scoped to.
+    options_chat_id: i64,
+    /// The running export engine (`None` when idle or finished).
+    engine: Option<super::chat_export::ChatExport>,
+    /// The pending folder picker (receiver + revalidation context).
+    pending: Option<ChatExportPending>,
+    /// Monotonic id for each picker request (stale-result rejection).
+    seq: u64,
+    /// Monotonic counter for `@extra` tokens allocated on the `fzyx` lane.
+    extra: u64,
+    /// Copy-worker request sender (fed by Copy commands), while a worker runs.
+    copy_tx: Option<mpsc::Sender<ChatExportCopyJob>>,
+    /// Copy-worker result receiver, polled each frame (`(rel path, outcome)`).
+    copy_rx: Option<mpsc::Receiver<(String, Result<PathBuf, super::document_export::SaveError>)>>,
+    /// Shared cancellation flag for the copy worker.
+    copy_cancel: Arc<AtomicBool>,
+    /// The output folder (`<dest>/ChatExport_...`), once created.
+    out_dir: Option<PathBuf>,
+    /// The in-flight output writer, if any.
+    writer: Option<ChatExportWriter>,
+    /// A short, non-identifying status label for the progress row.
+    status: Option<String>,
+}
+
+impl Default for ChatExportState {
+    fn default() -> Self {
+        ChatExportState {
+            options: super::chat_export::ExportOptions::default(),
+            options_open: false,
+            options_chat_id: 0,
+            engine: None,
+            pending: None,
+            seq: 0,
+            extra: 0,
+            copy_tx: None,
+            copy_rx: None,
+            copy_cancel: Arc::new(AtomicBool::new(false)),
+            out_dir: None,
+            writer: None,
+            status: None,
+        }
+    }
+}
+
+/// Everything the chat-export output writer needs to render and write the files on its thread.
+struct ChatExportWriteJob {
+    chat_name: String,
+    chat_kind: ChatKind,
+    chat_type: &'static str,
+    chat_id: i64,
+    format: super::chat_export::ExportFormat,
+    out_dir: PathBuf,
+    entries: Vec<super::chat_export::ExportEntry>,
+    names: super::chat_export::PeerNames,
+}
+
+/// Render and write the requested output files (temp file + atomic rename). Runs on a dedicated
+/// thread so the UI never blocks on the (potentially large) serialization / file I/O.
+fn write_chat_export_output(job: &ChatExportWriteJob) -> Result<(), String> {
+    use super::chat_export::ExportFormat;
+    std::fs::create_dir_all(&job.out_dir).map_err(|e| e.to_string())?;
+    if matches!(job.format, ExportFormat::Json | ExportFormat::Both) {
+        let value = super::chat_export::build_chat_json(
+            &job.chat_name,
+            job.chat_type,
+            job.chat_kind,
+            job.chat_id,
+            &job.entries,
+            &job.names,
+        );
+        let text = serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?;
+        atomic_write(&job.out_dir.join("result.json"), &text)?;
+    }
+    if matches!(job.format, ExportFormat::Html | ExportFormat::Both) {
+        let html = super::chat_export::render_html(&job.chat_name, &job.entries, &job.names);
+        atomic_write(&job.out_dir.join("messages.html"), &html)?;
+    }
+    Ok(())
+}
+
+/// Write `content` to a temp file in the same directory, then atomically rename it over `path`.
+fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
+    use std::io::Write;
+    let tmp = path.with_extension("tmp");
+    let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+    f.write_all(content.as_bytes()).map_err(|e| e.to_string())?;
+    f.sync_all().map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+/// The current unix timestamp in seconds (0 on a clock failure).
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 /// A native dialog opened by the pack-transfer lane (save destination / pick import file).
 struct PackTransferDialog {
     kind: PackTransferDialogKind,
@@ -3354,6 +3480,11 @@ pub struct TelegramSession {
     /// The `supergroup_id`s for which a `getSupergroupFullInfo` has already been
     /// issued, so the picker never re-requests every frame. Cleared on auth loss.
     slow_mode_requested: HashSet<i64>,
+    /// Whether each supergroup (keyed by `supergroup_id`) has an active public @username,
+    /// taken from `updateSupergroup`. Used only to decide public vs private in the
+    /// chat-history export type; fails closed to private when absent. Account-scoped;
+    /// cleared on auth loss and account switch. Never logs a username.
+    supergroup_public: HashMap<i64, bool>,
     /// Whether the currently-open forward picker is a *bulk* forward of the chat-scoped
     /// moderation selection (distinct from the single-message `forward` flow). Used only
     /// by [`Self::forward_modal_ui`] to route confirm/cancel through the moderation
@@ -3385,6 +3516,9 @@ pub struct TelegramSession {
     shared_media_open: bool,
     /// Multi-select + bulk "save selected media to folder..." state for the Shared-media panel.
     shared_media_export: SharedMediaExportState,
+    /// Chat-history export (tdesktop-compatible `result.json`/`messages.html`). Only one run
+    /// at a time; hidden while active. Reset on an auth/epoch change.
+    chat_export: ChatExportState,
     /// Account-scoped pack-transfer lane (sticker/custom-emoji export & import). A bounded
     /// `fzpk` coordinator plus session-owned dialogs/worker/status. Reset on auth/account change.
     pack_transfer: PackTransferState,
@@ -3828,6 +3962,7 @@ impl TelegramSession {
             forward_bulk: false,
             slow_mode: HashMap::new(),
             slow_mode_requested: HashSet::new(),
+            supergroup_public: HashMap::new(),
             typing_sent_at: Instant::now(),
             polls: 0,
             compose_media: super::compose_media::ComposeMedia::default(),
@@ -3842,6 +3977,7 @@ impl TelegramSession {
             export_modal_draws: 0,
             shared_media_open: false,
             shared_media_export: SharedMediaExportState::default(),
+            chat_export: ChatExportState::default(),
             pack_transfer: PackTransferState::default(),
             secret_key_dialog: None,
             av_player: None,
@@ -4912,6 +5048,7 @@ impl TelegramSession {
         self.poll_export_dialog();
         self.poll_bulk_save();
         self.poll_shared_media_export(now);
+        self.poll_chat_export(now);
         self.poll_pack_transfer(now);
         self.poll_open_note();
         // Sponsored rosters may be requested for eligible channel/bot chats each
@@ -5269,7 +5406,9 @@ impl TelegramSession {
             self.downloads_open = false;
             self.reset_bulk_save();
             self.reset_shared_media_export();
+            self.reset_chat_export();
             self.reset_pack_transfer();
+            self.supergroup_public.clear();
             self.shared_media_open = false;
             // A folder-editor op belongs to the lost session; re-arm under a fresh epoch and
             // drop any open form/notice/delete-confirm (the folder list is re-read on the next
@@ -9748,6 +9887,7 @@ impl TelegramSession {
                     self.downloads_open = false;
                     self.reset_bulk_save();
                     self.reset_shared_media_export();
+                    self.reset_chat_export();
                     self.reset_pack_transfer();
                     self.av_player = None;
                     self.av_source = None;
@@ -9836,6 +9976,7 @@ impl TelegramSession {
                     self.forward_bulk = false;
                     self.slow_mode.clear();
                     self.slow_mode_requested.clear();
+                    self.supergroup_public.clear();
                 }
                 // Proxy settings may be configured as soon as TDLib parameters are accepted,
                 // before the user completes sign-in. Arm the proxy controller exactly once
@@ -10268,6 +10409,35 @@ impl TelegramSession {
                 // the moderation picker never optimistically mutates it.
                 self.slow_mode.insert(supergroup_id, slow_mode_delay);
             }
+            TgEvent::Supergroup {
+                supergroup_id,
+                is_public,
+            } => {
+                // Record whether the supergroup has an active public @username. Only ever
+                // consulted through a chat's `supergroup_id` by the chat-history export;
+                // never logs the username itself.
+                self.supergroup_public.insert(supergroup_id, is_public);
+            }
+            TgEvent::ChatExportPage { extra, raw } => {
+                // A `fzyx`-tagged `messages` reply is a chat-history export page. Parse the
+                // raw page here and hand it to the engine, which keeps the raw `content` only
+                // for the messages it collects. `extra` is not used for correlation: exactly
+                // one export run may be active, and any other reply is ignored by the engine.
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    let page = value
+                        .get("messages")
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!([]));
+                    if let Some(engine) = &mut self.chat_export.engine {
+                        let cmds = engine.on_history(page, Instant::now());
+                        self.route_chat_export_cmds(cmds);
+                    }
+                } else if let Some(engine) = &mut self.chat_export.engine {
+                    let cmds = engine.on_history(serde_json::json!([]), Instant::now());
+                    self.route_chat_export_cmds(cmds);
+                }
+                let _ = extra;
+            }
             TgEvent::Reply { extra, result } => {
                 if matches!(result, ReplyResult::Error { .. }) {
                     if self.tgs_stickers.handle_error(&extra) {
@@ -10391,6 +10561,10 @@ impl TelegramSession {
                 if super::media_export::is_export_extra(&extra) {
                     self.feed_shared_media_export_file(&file);
                 }
+                // A `fzyx`-tagged downloadFile reply belongs to the chat-history export lane.
+                if super::chat_export::is_export_extra(&extra) {
+                    self.feed_chat_export_file(&file);
+                }
             }
             #[cfg(test)]
             TgEvent::FileUpdate(file) => {
@@ -10477,6 +10651,8 @@ impl TelegramSession {
         // The shared-media export engine consumes only tracked files (is_tracking), so every
         // updateFile is safely forwarded here; it never claims a file another consumer owns.
         self.feed_shared_media_export_file(file);
+        // The chat-history export engine consumes only files it issued on the `fzyx` lane.
+        self.feed_chat_export_file(file);
         // Auto-open the AV player when the exact content file the user asked to play
         // completes. Fail closed: only the exact (chat, message, file) triple opens, and
         // only when the message is still loaded and its local path is real.
@@ -13378,6 +13554,566 @@ impl TelegramSession {
         self.shared_media_export.extra = 0;
         self.shared_media_export.collect_extra = 0;
         self.shared_media_export.seq = 0;
+    }
+    // ---------------------------------------------------------------- chat history export
+    /// Whether the chat-history export lane is currently running (one run at a time).
+    fn chat_export_running(&self) -> bool {
+        self.chat_export.engine.is_some()
+    }
+    /// Whether the "Export chat history" menu entry should be shown: hidden while an export
+    /// runs (one export at a time), visible otherwise.
+    fn chat_export_menu_visible(&self) -> bool {
+        self.chat_export.engine.is_none()
+    }
+    /// Open the chat-export options window for `chat_id`, resetting the destination to the
+    /// Downloads folder by default. A later folder pick overrides it.
+    fn open_chat_export_options(&mut self, chat_id: i64) {
+        self.chat_export.options_open = true;
+        self.chat_export.options_chat_id = chat_id;
+        if let Some(dl) = self.downloads_dir() {
+            self.chat_export.options.dest = dl;
+        }
+        self.chat_export.status = None;
+    }
+    /// Open the native "Choose folder" picker for the chat-export options window.
+    fn open_chat_export_picker(&mut self) {
+        self.chat_export.seq += 1;
+        let request_id = self.chat_export.seq;
+        let rx = save_dialog::pick_folder(self.downloads_dir());
+        self.chat_export.pending = Some(ChatExportPending {
+            rx,
+            epoch: self.epoch,
+            request_id,
+        });
+    }
+    /// Begin a chat-history export run and send the first page. The engine holds everything;
+    /// the copy worker and output writer are spawned on demand.
+    fn start_chat_export(&mut self) {
+        if self.chat_export.engine.is_some() {
+            return;
+        }
+        let chat_id = self.chat_export.options_chat_id;
+        let Some(chat) = self.state.chats.get(&chat_id) else {
+            self.chat_export.options_open = false;
+            self.set_forward_notice("Export failed");
+            return;
+        };
+        let title = self.chat_header_title(chat_id, &chat.title);
+        let kind = chat.kind;
+        // Decide the tdesktop type string from data the session already holds: saved messages,
+        // bots, and (fails closed to private) the supergroup/channel public @username state.
+        let own = self.self_user_id();
+        let peer_is_bot = chat
+            .user_id
+            .and_then(|uid| self.state.users.get(&uid))
+            .is_some_and(|u| matches!(u.kind, UserKind::Bot | UserKind::RestrictedBot));
+        let is_public = chat
+            .supergroup_id
+            .and_then(|sg| self.supergroup_public.get(&sg).copied());
+        let chat_type =
+            super::chat_export::chat_export_type(chat_id, own, kind, peer_is_bot, is_public);
+        let dest = if self.chat_export.options.dest.as_os_str().is_empty() {
+            self.downloads_dir().unwrap_or_else(|| PathBuf::from("."))
+        } else {
+            self.chat_export.options.dest.clone()
+        };
+        let base = super::chat_export::export_folder_base(now_unix());
+        let out_dir = super::chat_export::unique_export_dir(&dest, &base, Path::exists);
+        let _ = std::fs::create_dir_all(&out_dir);
+
+        let engine = super::chat_export::ChatExport::begin(
+            chat_id,
+            title,
+            chat_type,
+            kind,
+            self.chat_export.options.clone(),
+        );
+        let cmds = if let Some(cmd) = engine.page_command() {
+            vec![cmd]
+        } else {
+            Vec::new()
+        };
+        self.chat_export.engine = Some(engine);
+        self.chat_export.out_dir = Some(out_dir.clone());
+        self.chat_export.options_open = false;
+        self.chat_export.status = Some("Reading messages".to_string());
+        self.spawn_chat_export_copy_worker(out_dir);
+        self.route_chat_export_cmds(cmds);
+    }
+    /// Allocate the next `@extra` token for this chat-export lane.
+    fn next_chat_export_extra(&mut self) -> String {
+        self.chat_export.extra += 1;
+        format!(
+            "{}{}",
+            super::chat_export::EXTRA_PREFIX,
+            self.chat_export.extra
+        )
+    }
+    /// Route every command the chat-export engine emits: send the `getChatHistory` /
+    /// `downloadFile` / `cancelDownloadFile` requests, or hand a copy to the worker.
+    fn route_chat_export_cmds(&mut self, cmds: Vec<super::chat_export::ChatExportCmd>) {
+        use super::chat_export::ChatExportCmd;
+        for cmd in cmds {
+            match cmd {
+                ChatExportCmd::PageHistory {
+                    chat_id,
+                    from_message_id,
+                    limit,
+                } => {
+                    let extra = self.next_chat_export_extra();
+                    let json = serde_json::json!({
+                        "@type": "getChatHistory",
+                        "@extra": extra,
+                        "chat_id": chat_id,
+                        "from_message_id": from_message_id,
+                        "offset": 0,
+                        "limit": limit,
+                        "only_local": false,
+                    })
+                    .to_string();
+                    self.client.send(json);
+                }
+                ChatExportCmd::Download { file_id } => {
+                    let extra = self.next_chat_export_extra();
+                    let json = serde_json::json!({
+                        "@type": "downloadFile",
+                        "@extra": extra,
+                        "file_id": file_id,
+                        "priority": 1,
+                        "offset": 0,
+                        "limit": 0,
+                        "synchronous": false,
+                    })
+                    .to_string();
+                    self.client.send(json);
+                }
+                ChatExportCmd::CancelDownload { file_id } => {
+                    let json = serde_json::json!({
+                        "@type": "cancelDownloadFile",
+                        "file_id": file_id,
+                        "only_if_pending": false,
+                    })
+                    .to_string();
+                    self.client.send(json);
+                }
+                ChatExportCmd::Copy {
+                    file_id: _,
+                    source,
+                    size,
+                    rel,
+                } => {
+                    if let Some(tx) = &self.chat_export.copy_tx {
+                        let path = Path::new(&rel);
+                        let subfolder = path
+                            .parent()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        let name = path
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "file".to_string());
+                        let _ = tx.send(ChatExportCopyJob {
+                            source,
+                            size,
+                            subfolder,
+                            name,
+                            rel,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    /// Feed a file state to the chat-export engine (only files the engine tracks are consumed).
+    fn feed_chat_export_file(&mut self, file: &preview::TdFile) {
+        let file_id = file.id;
+        let local_path = file.local_path.as_ref().map(PathBuf::from);
+        let completed = file.download_completed;
+        let active = !file.download_completed;
+        let size = file.size.max(0) as u64;
+        let downloaded = file.downloaded_prefix_size.max(0) as u64;
+        let cmds = if let Some(engine) = &mut self.chat_export.engine {
+            engine.on_file(
+                file_id,
+                local_path,
+                completed,
+                active,
+                size,
+                downloaded,
+                Instant::now(),
+            )
+        } else {
+            Vec::new()
+        };
+        self.route_chat_export_cmds(cmds);
+    }
+    /// Spawn the single dedicated chat-export copy worker (channel-fed). It drains jobs
+    /// sequentially, honors the shared cancel flag, and reports `(rel, result)` back over a
+    /// channel. The worker exits when the sender is dropped.
+    fn spawn_chat_export_copy_worker(&mut self, out_dir: PathBuf) {
+        use super::document_export::SaveError;
+        let files_root = self.files_root.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let (job_tx, job_rx) = mpsc::channel::<ChatExportCopyJob>();
+        let (res_tx, res_rx) = mpsc::channel::<(String, Result<PathBuf, SaveError>)>();
+        let worker_out = out_dir.clone();
+        std::thread::spawn(move || {
+            while let Ok(job) = job_rx.recv() {
+                let dir = if job.subfolder.is_empty() {
+                    worker_out.clone()
+                } else {
+                    worker_out.join(&job.subfolder)
+                };
+                let _ = std::fs::create_dir_all(&dir);
+                let result = if worker_cancel.load(Ordering::Acquire) {
+                    Err(SaveError::Cancelled)
+                } else {
+                    super::document_export::save_to_dir(
+                        files_root.clone(),
+                        job.source,
+                        dir,
+                        job.name,
+                        job.size,
+                        &worker_cancel,
+                    )
+                };
+                if res_tx.send((job.rel, result)).is_err() {
+                    break;
+                }
+                if worker_cancel.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+        });
+        self.chat_export.copy_tx = Some(job_tx);
+        self.chat_export.copy_rx = Some(res_rx);
+        self.chat_export.copy_cancel = cancel;
+    }
+    /// Build a name lookup for the exporter from the collected senders (aliases/applied).
+    fn build_chat_export_names(
+        &self,
+        entries: &[super::chat_export::ExportEntry],
+    ) -> super::chat_export::PeerNames {
+        let mut names = super::chat_export::PeerNames::default();
+        for e in entries {
+            if let Some(uid) = e.msg.sender
+                && !names.users.contains_key(&uid)
+            {
+                names.users.insert(uid, self.user_display_name(uid));
+            }
+            if let Some(cid) = e.msg.sender_chat
+                && !names.chats.contains_key(&cid)
+            {
+                let title = self
+                    .state
+                    .chats
+                    .get(&cid)
+                    .map(|c| c.title.clone())
+                    .unwrap_or_default();
+                names.chats.insert(cid, self.chat_header_title(cid, &title));
+            }
+        }
+        names
+    }
+    /// Spawn the output writer that renders and atomically writes `result.json`/`messages.html`.
+    fn spawn_chat_export_writer(&mut self) {
+        let Some(engine) = &self.chat_export.engine else {
+            return;
+        };
+        let entries = engine.entries().to_vec();
+        let names = self.build_chat_export_names(&entries);
+        let job = ChatExportWriteJob {
+            chat_name: engine.title.clone(),
+            chat_kind: engine.chat_kind,
+            chat_type: engine.chat_type,
+            chat_id: engine.chat_id,
+            format: engine.options.format,
+            out_dir: self.chat_export.out_dir.clone().unwrap_or_default(),
+            entries,
+            names,
+        };
+        let (tx, rx) = mpsc::channel::<Result<(), String>>();
+        std::thread::spawn(move || {
+            let result = write_chat_export_output(&job);
+            let _ = tx.send(result);
+        });
+        self.chat_export.writer = Some(ChatExportWriter { rx });
+    }
+    /// Cancel a running chat-history export: stop paging/downloads, cancel owned downloads,
+    /// abort the copy worker, and remove the export folder.
+    fn cancel_chat_export(&mut self) {
+        self.chat_export.copy_cancel.store(true, Ordering::Release);
+        let cmds = if let Some(engine) = &mut self.chat_export.engine {
+            engine.cancel()
+        } else {
+            Vec::new()
+        };
+        self.route_chat_export_cmds(cmds);
+        if let Some(out_dir) = self.chat_export.out_dir.take() {
+            let _ = std::fs::remove_dir_all(&out_dir);
+        }
+        self.chat_export.engine = None;
+        self.chat_export.copy_tx = None;
+        self.chat_export.copy_rx = None;
+        self.chat_export.copy_cancel = Arc::new(AtomicBool::new(false));
+        self.chat_export.writer = None;
+        self.chat_export.status = None;
+        self.set_forward_notice("Chat history export cancelled");
+    }
+    /// Fail a running chat-history export on a hard error (e.g. a `getChatHistory` `error`
+    /// reply): cancel owned downloads, abort the copy worker, remove this run's folder, and
+    /// surface a generic notice.
+    fn fail_chat_export(&mut self) {
+        self.chat_export.copy_cancel.store(true, Ordering::Release);
+        let cmds = if let Some(engine) = &mut self.chat_export.engine {
+            engine.cancel()
+        } else {
+            Vec::new()
+        };
+        self.route_chat_export_cmds(cmds);
+        if let Some(out_dir) = self.chat_export.out_dir.take() {
+            let _ = std::fs::remove_dir_all(&out_dir);
+        }
+        self.chat_export.engine = None;
+        self.chat_export.copy_tx = None;
+        self.chat_export.copy_rx = None;
+        self.chat_export.copy_cancel = Arc::new(AtomicBool::new(false));
+        self.chat_export.writer = None;
+        self.chat_export.status = None;
+        self.set_forward_notice("Export failed");
+    }
+    /// Stop the copy worker and clear the run state after a successful (or failed) write,
+    /// keeping the output folder intact.
+    fn finish_chat_export_cleanup(&mut self) {
+        if let Some(engine) = &mut self.chat_export.engine {
+            engine.mark_done();
+        }
+        self.chat_export.copy_tx = None;
+        self.chat_export.copy_rx = None;
+        self.chat_export.copy_cancel = Arc::new(AtomicBool::new(false));
+        self.chat_export.engine = None;
+        self.chat_export.status = None;
+        // The finished folder belongs to the user now: drop the path so a later auth/account
+        // reset can never `remove_dir_all` a completed export.
+        self.chat_export.out_dir = None;
+    }
+    /// Drop all chat-history export state on an auth/epoch change: cancel owned downloads,
+    /// abort the copy worker, remove any created folder, ignore a pending picker/writer.
+    fn reset_chat_export(&mut self) {
+        self.chat_export.copy_cancel.store(true, Ordering::Release);
+        let cmds = if let Some(engine) = &mut self.chat_export.engine {
+            engine.cancel()
+        } else {
+            Vec::new()
+        };
+        self.route_chat_export_cmds(cmds);
+        if let Some(out_dir) = self.chat_export.out_dir.take() {
+            let _ = std::fs::remove_dir_all(&out_dir);
+        }
+        self.chat_export = ChatExportState::default();
+    }
+    /// Poll the chat-history export lane each frame: the folder picker, copy-worker and writer
+    /// results, the engine clock, and the transition to the writing phase.
+    fn poll_chat_export(&mut self, now: Instant) {
+        // 1. The pending folder picker.
+        if let Some(pending) = self.chat_export.pending.take() {
+            let result = match pending.rx.try_recv() {
+                Ok(r) => r,
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.chat_export.pending = Some(pending);
+                    return;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => save_dialog::DialogResult::Unavailable,
+            };
+            if pending.epoch != self.epoch || pending.request_id != self.chat_export.seq {
+                return;
+            }
+            match result {
+                save_dialog::DialogResult::Picked(dir) => {
+                    self.chat_export.options.dest = dir;
+                }
+                save_dialog::DialogResult::Cancelled | save_dialog::DialogResult::Unavailable => {}
+            }
+            self.chat_export.pending = None;
+            return;
+        }
+        // 2. Copy-worker results (keyed by the unique relative path).
+        let result = self.chat_export.copy_rx.as_ref().map(|rx| rx.try_recv());
+        match result {
+            Some(Ok((rel, outcome))) => {
+                let ok = outcome.is_ok();
+                if let Some(engine) = &mut self.chat_export.engine {
+                    engine.on_copy_done(&rel, ok);
+                }
+            }
+            Some(Err(mpsc::TryRecvError::Empty)) => {}
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                self.chat_export.copy_rx = None;
+            }
+            None => {}
+        }
+        // 3. Writer result.
+        if let Some(writer) = &mut self.chat_export.writer {
+            match writer.rx.try_recv() {
+                Ok(Ok(())) => {
+                    self.chat_export.writer = None;
+                    let skipped = self
+                        .chat_export
+                        .engine
+                        .as_ref()
+                        .map(|e| e.failed_media())
+                        .unwrap_or(0);
+                    self.finish_chat_export_cleanup();
+                    if skipped > 0 {
+                        self.set_forward_notice(&format!(
+                            "Export finished, {skipped} files skipped"
+                        ));
+                    } else {
+                        self.set_forward_notice("Export finished");
+                    }
+                }
+                Ok(Err(_)) => {
+                    // A writer failure removes this run's folder and surfaces a generic
+                    // notice (same as any hard failure).
+                    self.chat_export.writer = None;
+                    self.fail_chat_export();
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    // The writer thread panicked/dropped its channel: treat as a hard failure.
+                    self.chat_export.writer = None;
+                    self.fail_chat_export();
+                }
+            }
+        }
+        // 4. Advance the engine clock (stall timeouts + slot pump).
+        if let Some(engine) = &mut self.chat_export.engine {
+            let cmds = engine.process(now);
+            self.route_chat_export_cmds(cmds);
+        }
+        // 5. Once paging + downloads + copies are complete, start the output writer.
+        if self.chat_export.writer.is_none()
+            && let Some(engine) = &self.chat_export.engine
+            && engine.write_ready()
+        {
+            self.spawn_chat_export_writer();
+        }
+    }
+    /// Render the chat-export progress row (while running) or the options window (while idle).
+    fn chat_export_ui(&mut self, ctx: &egui::Context) {
+        if self.chat_export_running() {
+            let mut open = true;
+            let mut cancel = false;
+            let progress = self
+                .chat_export
+                .engine
+                .as_ref()
+                .map(|e| e.progress_text())
+                .unwrap_or_else(|| "Exporting".to_string());
+            egui::Window::new("Exporting chat history")
+                .id(egui::Id::new("chat-export-progress"))
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label(progress);
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            if cancel {
+                self.cancel_chat_export();
+            }
+        } else if self.chat_export.options_open {
+            self.chat_export_options_window(ctx);
+        }
+    }
+    /// Render the chat-export options window: format radio, media checkboxes, size limit,
+    /// folder chooser, and Export / Cancel.
+    fn chat_export_options_window(&mut self, ctx: &egui::Context) {
+        use super::chat_export::{ExportFormat, SizeLimit};
+        let mut open = true;
+        let mut choose_folder = false;
+        let mut close = false;
+        let mut do_export = false;
+        egui::Window::new("Export chat history")
+            .id(egui::Id::new("chat-export-options"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label(egui::RichText::new("Format").strong());
+                ui.radio_value(
+                    &mut self.chat_export.options.format,
+                    ExportFormat::Json,
+                    "JSON",
+                );
+                ui.radio_value(
+                    &mut self.chat_export.options.format,
+                    ExportFormat::Html,
+                    "HTML",
+                );
+                ui.radio_value(
+                    &mut self.chat_export.options.format,
+                    ExportFormat::Both,
+                    "JSON and HTML",
+                );
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Media").strong());
+                ui.checkbox(&mut self.chat_export.options.media.photos, "Photos");
+                ui.checkbox(&mut self.chat_export.options.media.videos, "Videos");
+                ui.checkbox(&mut self.chat_export.options.media.voice, "Voice messages");
+                ui.checkbox(
+                    &mut self.chat_export.options.media.video_note,
+                    "Video messages",
+                );
+                ui.checkbox(&mut self.chat_export.options.media.files, "Files");
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Size limit").strong());
+                egui::ComboBox::from_id_salt("chat-export-size")
+                    .selected_text(self.chat_export.options.size_limit.label())
+                    .show_ui(ui, |ui| {
+                        for sl in [
+                            SizeLimit::EightMb,
+                            SizeLimit::FiftyMb,
+                            SizeLimit::FiveHundredMb,
+                            SizeLimit::NoLimit,
+                        ] {
+                            ui.selectable_value(
+                                &mut self.chat_export.options.size_limit,
+                                sl,
+                                sl.label(),
+                            );
+                        }
+                    });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Choose folder").clicked() {
+                        choose_folder = true;
+                    }
+                    let dest = self.chat_export.options.dest.to_string_lossy().into_owned();
+                    ui.weak(&dest);
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Export").clicked() {
+                        do_export = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if choose_folder {
+            self.open_chat_export_picker();
+        }
+        if !open || close {
+            self.chat_export.options_open = false;
+        }
+        if do_export {
+            self.start_chat_export();
+        }
     }
     // ---------------------------------------------------------------- pack transfer
     /// Whether the pack-transfer lane is busy (a request is in flight, a dialog is open, a
@@ -16469,6 +17205,24 @@ impl TelegramSession {
         });
     }
     fn apply_reply(&mut self, extra: &str, result: ReplyResult) {
+        // A `fzyx` history page reaches the engine via `TgEvent::ChatExportPage` (raw JSON);
+        // only a correlated `error` reply (and any unexpected reply) lands here. An error fails
+        // the export and removes the folder; anything else ends paging as though the page were
+        // empty so the run still completes (there is never a partial dump on a hard error).
+        if super::chat_export::is_export_extra(extra) {
+            match result {
+                ReplyResult::Error { .. } => {
+                    self.fail_chat_export();
+                }
+                ReplyResult::History(_) | ReplyResult::Empty | ReplyResult::Message(..) => {
+                    if let Some(engine) = &mut self.chat_export.engine {
+                        let cmds = engine.on_history(serde_json::json!([]), Instant::now());
+                        self.route_chat_export_cmds(cmds);
+                    }
+                }
+            }
+            return;
+        }
         // History requests are correlated by @extra and have no outbox entry.
         if let Some(req) = self.history_extras.remove(extra) {
             let chat = req.chat_id;
@@ -23244,6 +23998,8 @@ impl TelegramSession {
         self.reaction_picker_ui(ui.ctx());
         // The shared-media panel (opened from the chat toolbar; scoped to the current chat/topic).
         self.shared_media_panel_ui(ui.ctx());
+        // The chat-history export options window / progress row (drawn as a modal).
+        self.chat_export_ui(ui.ctx());
         // The chat-folder editor (from the rail) and its delete-confirm dialog.
         self.folder_editor_panel_ui(ui.ctx());
         self.folder_delete_confirm_ui(ui.ctx());
@@ -23577,6 +24333,13 @@ impl TelegramSession {
                     self.route_download_commands(cmds);
                 }
             }
+        }
+        // Chat-history export lives in Chat settings (the former header overflow menu). It is
+        // hidden while an export runs (one at a time); opening it hands the run off to the
+        // options window, closing this modal.
+        if self.chat_export_menu_visible() && ui.button("Export chat history").clicked() {
+            close = true;
+            self.open_chat_export_options(chat_id);
         }
         ui.separator();
         ui.label(egui::RichText::new("Chat wallpaper").strong());
@@ -28944,6 +29707,7 @@ fn empty_chat(id: i64) -> ChatInfo {
         last_message: None,
         order: None,
         kind: ChatKind::Unknown,
+        supergroup_id: None,
         user_id: None,
         avatar: None,
         permissions: ChatPermissions::default(),
@@ -29892,6 +30656,7 @@ mod tests {
             last_message: None,
             order: Some(100),
             kind: ChatKind::Private,
+            supergroup_id: None,
             user_id: Some(user_id),
             avatar: None,
             permissions: ChatPermissions::default(),
@@ -29911,6 +30676,7 @@ mod tests {
                 secret_chat_id,
                 user_id,
             },
+            supergroup_id: None,
             user_id: Some(user_id),
             avatar: None,
             permissions: ChatPermissions::default(),
@@ -29988,6 +30754,7 @@ mod tests {
             last_message: None,
             order: Some(order),
             kind: ChatKind::Private,
+            supergroup_id: None,
             user_id: Some(user_id),
             avatar: None,
             permissions: ChatPermissions::default(),
@@ -30157,6 +30924,7 @@ mod tests {
             last_message: None,
             order: main_order,
             kind: ChatKind::Private,
+            supergroup_id: None,
             user_id: Some(user_id),
             avatar: None,
             permissions: ChatPermissions::default(),
@@ -33740,6 +34508,7 @@ mod tests {
                 secret_chat_id: 1,
                 user_id: 7,
             },
+            supergroup_id: None,
             user_id: None,
             avatar: None,
             permissions: ChatPermissions::default(),
@@ -33942,6 +34711,7 @@ mod tests {
             last_message: None,
             order: Some(100),
             kind: ChatKind::Private,
+            supergroup_id: None,
             user_id: Some(5),
             avatar: None,
             permissions: ChatPermissions::default(),
@@ -34989,6 +35759,7 @@ mod tests {
             last_message: None,
             order: Some(100),
             kind: ChatKind::Private,
+            supergroup_id: None,
             user_id: Some(7),
             avatar: None,
             permissions: ChatPermissions::default(),
@@ -36710,6 +37481,705 @@ mod tests {
         assert!(session.shared_media_export.copy_rx.is_none());
         assert!(session.shared_media_export.pending.is_none());
     }
+    /// Drain the chat-history export lane until it finishes (engine and writer gone).
+    fn drain_chat_export(session: &mut TelegramSession) {
+        for _ in 0..1000 {
+            session.poll_chat_export(Instant::now());
+            if session.chat_export.engine.is_none() && session.chat_export.writer.is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("chat-history export never finished");
+    }
+    #[test]
+    fn chat_export_sends_get_chat_history_and_pages_to_completion() {
+        let session_dir = temp_session_dir();
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let cfg = config_in(&session_dir);
+        let fake = FakeClient::new();
+        let mut session = TelegramSession::new(Box::new(fake.clone()), &cfg);
+        setup_regular_private(&mut session, &fake);
+        let dest = tempfile::tempdir().unwrap();
+        session.downloads_dir_override = Some(dest.path().to_path_buf());
+        session.open_chat_export_options(5);
+        session.start_chat_export();
+        // The export must issue a getChatHistory for chat 5, newest-first anchor 0, offset 0,
+        // full page limit, and only_local false.
+        let hist = fake
+            .last_history()
+            .expect("a getChatHistory request must be sent");
+        assert_eq!(hist["chat_id"], 5);
+        assert_eq!(hist["from_message_id"], 0);
+        assert_eq!(hist["offset"], 0);
+        assert_eq!(hist["limit"], 100);
+        assert_eq!(hist["only_local"], false);
+        // Feed a non-empty page: paging must continue from the oldest returned id.
+        let extra = fake
+            .last_extra_of_type("getChatHistory")
+            .expect("a getChatHistory @extra must exist");
+        session.apply(TgEvent::ChatExportPage {
+            extra,
+            raw: serde_json::json!({
+                "messages": [
+                    {
+                        "id": 30, "chat_id": 5, "date": 100, "is_outgoing": false,
+                        "sender_id": {"@type": "messageSenderUser", "user_id": 1},
+                        "content": {"@type": "messageText",
+                                    "text": {"@type": "formattedText", "text": "newest", "entities": []}}
+                    },
+                    {
+                        "id": 21, "chat_id": 5, "date": 100, "is_outgoing": false,
+                        "sender_id": {"@type": "messageSenderUser", "user_id": 1},
+                        "content": {"@type": "messageText",
+                                    "text": {"@type": "formattedText", "text": "older", "entities": []}}
+                    }
+                ]
+            })
+            .to_string(),
+        });
+        let counts = fake.count_history_from(21);
+        assert_eq!(
+            counts, 1,
+            "paging must continue from the oldest returned message id"
+        );
+        // An empty page ends paging; no media selected, so the export writes and finishes.
+        let extra2 = fake
+            .last_extra_of_type("getChatHistory")
+            .expect("a second getChatHistory @extra must exist");
+        session.apply(TgEvent::ChatExportPage {
+            extra: extra2,
+            raw: r#"{"messages": []}"#.to_string(),
+        });
+        // Capture the folder before the writer completes and clears `out_dir`, then assert it
+        // survives the cleanup (a finished export must never be removed on reset).
+        let out_dir = session
+            .chat_export
+            .out_dir
+            .as_ref()
+            .expect("the export folder must be set before the writer completes")
+            .clone();
+        drain_chat_export(&mut session);
+        assert!(
+            out_dir.join("result.json").exists(),
+            "a completed export must write result.json"
+        );
+    }
+    #[test]
+    fn chat_export_reset_cancels_owned_download_and_clears_state() {
+        let session_dir = temp_session_dir();
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let cfg = config_in(&session_dir);
+        let fake = FakeClient::new();
+        let mut session = TelegramSession::new(Box::new(fake.clone()), &cfg);
+        setup_regular_private(&mut session, &fake);
+        let dest = tempfile::tempdir().unwrap();
+        session.downloads_dir_override = Some(dest.path().to_path_buf());
+        session.chat_export.options.media.photos = true;
+        session.open_chat_export_options(5);
+        session.start_chat_export();
+        // Feed a page holding one photo, so the engine tracks file 90 and downloads it.
+        let extra = fake
+            .last_extra_of_type("getChatHistory")
+            .expect("a getChatHistory @extra must exist");
+        session.apply(TgEvent::ChatExportPage {
+            extra,
+            raw: serde_json::json!({
+                "messages": [{
+                    "id": 20, "chat_id": 5, "date": 100, "is_outgoing": false,
+                    "sender_id": {"@type": "messageSenderUser", "user_id": 1},
+                    "content": {
+                        "@type": "messagePhoto",
+                        "photo": { "@type": "photo", "sizes": [
+                            { "@type": "photoSize", "width": 100, "height": 100,
+                              "photo": { "@type": "file", "id": 90, "size": 1234 } }
+                        ]}
+                    }
+                }]
+            })
+            .to_string(),
+        });
+        let dls = fake.sent_bodies_of_type("downloadFile");
+        assert!(
+            dls.iter()
+                .any(|v| v.get("file_id").and_then(|f| f.as_i64()) == Some(90)),
+            "the export must issue a downloadFile for the not-yet-downloaded photo"
+        );
+        // Auth loss / epoch change: the reset path must cancel the owned, incomplete download.
+        session.reset_chat_export();
+        let cancels = fake.sent_bodies_of_type("cancelDownloadFile");
+        assert!(
+            cancels
+                .iter()
+                .any(|v| v.get("file_id").and_then(|f| f.as_i64()) == Some(90)),
+            "reset must send a cancelDownloadFile for the owned, incomplete download"
+        );
+        assert!(session.chat_export.engine.is_none());
+        assert!(session.chat_export.copy_tx.is_none());
+        assert!(session.chat_export.copy_rx.is_none());
+        assert!(session.chat_export.pending.is_none());
+        assert!(session.chat_export.out_dir.is_none());
+    }
+
+    // ------------------------------------------------------------- chat-history export
+    /// A raw TDLib `message` JSON object that the export engine's `message_from` parses.
+    fn chat_export_text_msg(id: i64, chat_id: i64, date: i64, text: &str) -> serde_json::Value {
+        serde_json::json!({
+            "@type": "message",
+            "id": id,
+            "chat_id": chat_id,
+            "date": date,
+            "is_outgoing": false,
+            "sender_id": {"@type": "messageSenderUser", "user_id": 1},
+            "content": {"@type": "messageText",
+                        "text": {"@type": "formattedText", "text": text, "entities": []}},
+        })
+    }
+    /// A raw `message` carrying a photo whose original file is `file_id`/`size`.
+    fn chat_export_photo_msg(
+        id: i64,
+        chat_id: i64,
+        date: i64,
+        file_id: i64,
+        size: u64,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "@type": "message",
+            "id": id,
+            "chat_id": chat_id,
+            "date": date,
+            "is_outgoing": false,
+            "sender_id": {"@type": "messageSenderUser", "user_id": 1},
+            "content": {
+                "@type": "messagePhoto",
+                "photo": { "@type": "photo", "sizes": [
+                    { "@type": "photoSize", "width": 100, "height": 100,
+                      "photo": { "@type": "file", "id": file_id, "size": size } }
+                ]}
+            },
+            "caption": {"@type": "formattedText", "text": "a photo", "entities": []}
+        })
+    }
+    /// Serialize a `messages` array as the raw history reply the lane delivers.
+    fn chat_export_raw(messages: Vec<serde_json::Value>) -> String {
+        serde_json::json!({"messages": messages}).to_string()
+    }
+    /// Begin a chat-history export run for chat 5 with a temp destination, keeping the temp
+    /// dir alive for the whole test. `photos` selects Photos in the media options.
+    fn begin_chat_export_run(
+        session: &mut TelegramSession,
+        _fake: &FakeClient,
+        photos: bool,
+    ) -> tempfile::TempDir {
+        let dest = tempfile::tempdir().unwrap();
+        session.downloads_dir_override = Some(dest.path().to_path_buf());
+        session.chat_export.options.media.photos = photos;
+        session.open_chat_export_options(5);
+        session.start_chat_export();
+        dest
+    }
+
+    #[test]
+    fn chat_export_menu_hidden_while_running() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        assert!(session.chat_export_menu_visible());
+        let _dest = begin_chat_export_run(&mut session, &fake, false);
+        assert!(!session.chat_export_menu_visible());
+        session.cancel_chat_export();
+        assert!(session.chat_export_menu_visible());
+    }
+
+    #[test]
+    fn chat_export_writes_result_json_top_level_keys_order_and_dedup() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        let _dest = begin_chat_export_run(&mut session, &fake, false);
+        let extra = fake.last_extra_of_type("getChatHistory").unwrap();
+        // One page with a duplicate id and a non-monotonic id order; the export must dedupe
+        // and keep the collection order.
+        session.apply(TgEvent::ChatExportPage {
+            extra,
+            raw: chat_export_raw(vec![
+                chat_export_text_msg(30, 5, 103, "thirty"),
+                chat_export_text_msg(21, 5, 102, "twenty one"),
+                chat_export_text_msg(30, 5, 103, "dup"),
+            ]),
+        });
+        let extra2 = fake.last_extra_of_type("getChatHistory").unwrap();
+        session.apply(TgEvent::ChatExportPage {
+            extra: extra2,
+            raw: chat_export_raw(vec![]),
+        });
+        let out_dir = session
+            .chat_export
+            .out_dir
+            .as_ref()
+            .expect("the export folder must be set before the writer completes")
+            .clone();
+        drain_chat_export(&mut session);
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(out_dir.join("result.json")).unwrap())
+                .unwrap();
+        assert!(v.get("name").is_some());
+        assert!(v.get("type").is_some());
+        assert!(v.get("id").is_some());
+        let messages = v.get("messages").unwrap().as_array().unwrap();
+        assert_eq!(messages.len(), 2, "a duplicate id must be collected once");
+        // The run freezes and orders the messages oldest-first (date, then id); the duplicate
+        // id 30 is dropped and id 21 (< 30) sorts before it.
+        assert_eq!(messages[0].get("id").and_then(|x| x.as_i64()), Some(21));
+        assert_eq!(messages[1].get("id").and_then(|x| x.as_i64()), Some(30));
+    }
+
+    #[test]
+    fn chat_export_paging_fields_offset_limit_and_stops_on_empty() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        let _dest = begin_chat_export_run(&mut session, &fake, false);
+        let hist = fake
+            .last_history()
+            .expect("a getChatHistory request must be sent");
+        assert_eq!(hist["chat_id"], 5);
+        assert_eq!(hist["from_message_id"], 0);
+        assert_eq!(hist["offset"], 0);
+        assert_eq!(hist["limit"], 100);
+        assert_eq!(hist["only_local"], false);
+        let extra = fake.last_extra_of_type("getChatHistory").unwrap();
+        session.apply(TgEvent::ChatExportPage {
+            extra,
+            raw: chat_export_raw(vec![
+                chat_export_text_msg(30, 5, 103, "newest"),
+                chat_export_text_msg(21, 5, 102, "older"),
+            ]),
+        });
+        assert_eq!(
+            fake.count_history_from(21),
+            1,
+            "paging must continue from the oldest returned message id"
+        );
+        let extra2 = fake.last_extra_of_type("getChatHistory").unwrap();
+        session.apply(TgEvent::ChatExportPage {
+            extra: extra2,
+            raw: chat_export_raw(vec![]),
+        });
+        drain_chat_export(&mut session);
+        assert!(session.chat_export.engine.is_none());
+        assert!(session.chat_export.writer.is_none());
+    }
+
+    #[test]
+    fn chat_export_error_reply_notice_and_removes_folder() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        let _dest = begin_chat_export_run(&mut session, &fake, false);
+        let out_dir = session
+            .chat_export
+            .out_dir
+            .clone()
+            .expect("a folder must be created on start");
+        assert!(out_dir.exists());
+        let extra = fake.last_extra_of_type("getChatHistory").unwrap();
+        session.apply(TgEvent::Reply {
+            extra,
+            result: ReplyResult::Error {
+                code: 400,
+                message: "oops".to_string(),
+            },
+        });
+        assert!(session.chat_export.out_dir.is_none());
+        assert!(!out_dir.exists(), "a failed export must remove its folder");
+        assert_eq!(
+            session
+                .forward_notice
+                .as_ref()
+                .map(|(_, t)| t >= &Instant::now()),
+            Some(true)
+        );
+        assert_eq!(
+            session.forward_notice.as_ref().map(|(s, _)| s.as_str()),
+            Some("Export failed")
+        );
+        assert!(session.chat_export_menu_visible());
+    }
+
+    #[test]
+    fn chat_export_media_off_sends_no_download_file() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        let _dest = begin_chat_export_run(&mut session, &fake, false);
+        let extra = fake.last_extra_of_type("getChatHistory").unwrap();
+        let before = fake.sent_bodies_of_type("downloadFile").len();
+        session.apply(TgEvent::ChatExportPage {
+            extra,
+            raw: chat_export_raw(vec![chat_export_photo_msg(1, 5, 100, 7, 12345)]),
+        });
+        assert_eq!(
+            fake.sent_bodies_of_type("downloadFile").len(),
+            before,
+            "with no media selected the export must not issue a downloadFile"
+        );
+        let extra2 = fake.last_extra_of_type("getChatHistory").unwrap();
+        session.apply(TgEvent::ChatExportPage {
+            extra: extra2,
+            raw: chat_export_raw(vec![]),
+        });
+        let out_dir = session.chat_export.out_dir.as_ref().unwrap().clone();
+        drain_chat_export(&mut session);
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(out_dir.join("result.json")).unwrap())
+                .unwrap();
+        let msg = &v["messages"].as_array().unwrap()[0];
+        assert!(
+            msg["photo"].as_str().unwrap().contains("not included"),
+            "an excluded photo must be written with the not-included skip string"
+        );
+    }
+
+    #[test]
+    fn chat_export_photos_only_downloads_and_copies_into_photos() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        let dest = tempfile::tempdir().unwrap();
+        session.downloads_dir_override = Some(dest.path().to_path_buf());
+        session.chat_export.options.media.photos = true;
+        // A real source file under files_root/photos so the copy worker can read it.
+        let files_root = tempfile::tempdir().unwrap();
+        let root = files_root.path().to_path_buf();
+        std::fs::create_dir_all(root.join("photos")).unwrap();
+        let src = root.join("photos/pic.jpg");
+        std::fs::write(&src, vec![0u8; 1234]).unwrap();
+        session.files_root = root;
+        session.open_chat_export_options(5);
+        session.start_chat_export();
+        let extra = fake.last_extra_of_type("getChatHistory").unwrap();
+        session.apply(TgEvent::ChatExportPage {
+            extra,
+            raw: chat_export_raw(vec![chat_export_photo_msg(1, 5, 100, 7, 1234)]),
+        });
+        let dls = fake.sent_bodies_of_type("downloadFile");
+        assert_eq!(dls.len(), 1, "only the selected photo kind is downloaded");
+        assert!(
+            dls[0]["@extra"].as_str().unwrap().starts_with("fzyx"),
+            "the downloadFile request must use the fzyx lane"
+        );
+        let file_id = dls[0]["file_id"].as_i64().unwrap();
+        session.apply(TgEvent::FileUpdate(file_update(
+            file_id,
+            src.to_str().unwrap(),
+            1234,
+        )));
+        let extra2 = fake.last_extra_of_type("getChatHistory").unwrap();
+        session.apply(TgEvent::ChatExportPage {
+            extra: extra2,
+            raw: chat_export_raw(vec![]),
+        });
+        let out_dir = session.chat_export.out_dir.as_ref().unwrap().clone();
+        drain_chat_export(&mut session);
+        let photos_dir = out_dir.join("photos");
+        assert!(
+            photos_dir.exists(),
+            "the completed photo must be copied into photos/"
+        );
+        assert_eq!(std::fs::read_dir(&photos_dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn chat_export_over_limit_photo_skips_download_and_emits_exceeds_size() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        let dest = tempfile::tempdir().unwrap();
+        session.downloads_dir_override = Some(dest.path().to_path_buf());
+        session.chat_export.options.media.photos = true;
+        session.chat_export.options.size_limit = crate::telegram::chat_export::SizeLimit::EightMb;
+        session.open_chat_export_options(5);
+        session.start_chat_export();
+        let extra = fake.last_extra_of_type("getChatHistory").unwrap();
+        let before = fake.sent_bodies_of_type("downloadFile").len();
+        let big = 9 * 1024 * 1024;
+        session.apply(TgEvent::ChatExportPage {
+            extra,
+            raw: chat_export_raw(vec![chat_export_photo_msg(1, 5, 100, 7, big)]),
+        });
+        assert_eq!(
+            fake.sent_bodies_of_type("downloadFile").len(),
+            before,
+            "an over-limit photo must not download"
+        );
+        let extra2 = fake.last_extra_of_type("getChatHistory").unwrap();
+        session.apply(TgEvent::ChatExportPage {
+            extra: extra2,
+            raw: chat_export_raw(vec![]),
+        });
+        let out_dir = session.chat_export.out_dir.as_ref().unwrap().clone();
+        drain_chat_export(&mut session);
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(out_dir.join("result.json")).unwrap())
+                .unwrap();
+        let msg = &v["messages"].as_array().unwrap()[0];
+        assert!(
+            msg["photo"]
+                .as_str()
+                .unwrap()
+                .contains("exceeds maximum size"),
+            "an over-limit file must carry the exceeds-size skip string"
+        );
+    }
+
+    #[test]
+    fn chat_export_cancel_removes_folder_and_stops_further_requests() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        let _dest = begin_chat_export_run(&mut session, &fake, true);
+        let out_dir = session.chat_export.out_dir.clone().unwrap();
+        assert!(out_dir.exists());
+        let extra = fake.last_extra_of_type("getChatHistory").unwrap();
+        session.apply(TgEvent::ChatExportPage {
+            extra,
+            raw: chat_export_raw(vec![chat_export_photo_msg(1, 5, 100, 7, 1234)]),
+        });
+        let history_before = fake.sent_bodies_of_type("getChatHistory").len();
+        session.cancel_chat_export();
+        assert!(!out_dir.exists(), "cancel must remove the export folder");
+        assert!(session.chat_export.engine.is_none());
+        assert!(
+            fake.sent_bodies_of_type("cancelDownloadFile")
+                .iter()
+                .any(|v| v["file_id"].as_i64() == Some(7)),
+            "cancel must cancel the owned, incomplete photo download"
+        );
+        assert_eq!(
+            fake.sent_bodies_of_type("getChatHistory").len(),
+            history_before,
+            "cancel must not page any further"
+        );
+    }
+
+    #[test]
+    fn chat_export_reset_on_auth_loss_cancels_owned_download() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        let _dest = begin_chat_export_run(&mut session, &fake, true);
+        let extra = fake.last_extra_of_type("getChatHistory").unwrap();
+        session.apply(TgEvent::ChatExportPage {
+            extra,
+            raw: chat_export_raw(vec![chat_export_photo_msg(1, 5, 100, 7, 1234)]),
+        });
+        assert!(session.chat_export.engine.is_some());
+        // Leaving Ready (auth loss) must reset the export, cancelling owned downloads.
+        session.apply(TgEvent::auth(AuthState::Closed));
+        assert!(session.chat_export.engine.is_none());
+        assert!(session.chat_export.out_dir.is_none());
+        assert!(
+            fake.sent_bodies_of_type("cancelDownloadFile")
+                .iter()
+                .any(|v| v["file_id"].as_i64() == Some(7)),
+            "auth loss must cancel the owned photo download"
+        );
+    }
+
+    #[test]
+    fn chat_export_reset_on_account_switch_cancels_owned_download() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        let _dest = begin_chat_export_run(&mut session, &fake, true);
+        let extra = fake.last_extra_of_type("getChatHistory").unwrap();
+        session.apply(TgEvent::ChatExportPage {
+            extra,
+            raw: chat_export_raw(vec![chat_export_photo_msg(1, 5, 100, 7, 1234)]),
+        });
+        assert!(session.chat_export.engine.is_some());
+        // A different account identity must reset the export, cancelling owned downloads.
+        session.pending_me = Some(PendingMe {
+            extra: "acct".to_string(),
+            started_at: Instant::now(),
+        });
+        session.apply(TgEvent::Me {
+            account: AccountId::new(8).unwrap(),
+            extra: "acct".to_string(),
+            info: me_user("B"),
+        });
+        assert!(session.chat_export.engine.is_none());
+        assert!(session.chat_export.out_dir.is_none());
+        assert!(
+            fake.sent_bodies_of_type("cancelDownloadFile")
+                .iter()
+                .any(|v| v["file_id"].as_i64() == Some(7)),
+            "an account switch must cancel the owned photo download"
+        );
+    }
+
+    #[test]
+    fn chat_export_finished_folder_survives_auth_loss_and_account_switch() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        let _dest = begin_chat_export_run(&mut session, &fake, false);
+        let out_dir = session.chat_export.out_dir.clone().unwrap();
+        // Paging ends on the first (empty) page; with no media the export writes immediately.
+        let extra = fake.last_extra_of_type("getChatHistory").unwrap();
+        session.apply(TgEvent::ChatExportPage {
+            extra,
+            raw: chat_export_raw(vec![]),
+        });
+        drain_chat_export(&mut session);
+        assert!(
+            out_dir.join("result.json").exists(),
+            "a completed export must write result.json"
+        );
+        assert!(session.chat_export.out_dir.is_none());
+        // A finished export must survive leaving Ready (auth loss).
+        session.apply(TgEvent::auth(AuthState::Closed));
+        assert!(
+            out_dir.join("result.json").exists(),
+            "auth loss must not remove a finished export"
+        );
+        // And an account switch.
+        session.pending_me = Some(PendingMe {
+            extra: "acct".to_string(),
+            started_at: Instant::now(),
+        });
+        session.apply(TgEvent::Me {
+            account: AccountId::new(8).unwrap(),
+            extra: "acct".to_string(),
+            info: me_user("B"),
+        });
+        assert!(
+            out_dir.join("result.json").exists(),
+            "an account switch must not remove a finished export"
+        );
+    }
+
+    #[test]
+    fn chat_export_writer_error_removes_folder_and_notices() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        let _dest = begin_chat_export_run(&mut session, &fake, false);
+        let out_dir = session.chat_export.out_dir.clone().unwrap();
+        assert!(out_dir.exists());
+        // Inject a writer whose result channel already holds an error; polling it must take the
+        // failure path (remove the folder and surface "Export failed").
+        let (tx, rx) = mpsc::channel::<Result<(), String>>();
+        let _ = tx.send(Err("write failed".to_string()));
+        session.chat_export.writer = Some(ChatExportWriter { rx });
+        session.poll_chat_export(Instant::now());
+        assert!(session.chat_export.writer.is_none());
+        assert!(session.chat_export.out_dir.is_none());
+        assert!(
+            !out_dir.exists(),
+            "a writer error must remove the export folder"
+        );
+        assert_eq!(
+            session.forward_notice.as_ref().map(|(s, _)| s.as_str()),
+            Some("Export failed")
+        );
+    }
+
+    #[test]
+    fn chat_export_writer_disconnected_removes_folder_and_notices() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        let _dest = begin_chat_export_run(&mut session, &fake, false);
+        let out_dir = session.chat_export.out_dir.clone().unwrap();
+        // Drop the sender so the receiver reports Disconnected on the next poll.
+        let (rx,) = {
+            let (_tx, rx) = mpsc::channel::<Result<(), String>>();
+            (rx,)
+        };
+        session.chat_export.writer = Some(ChatExportWriter { rx });
+        session.poll_chat_export(Instant::now());
+        assert!(session.chat_export.writer.is_none());
+        assert!(session.chat_export.out_dir.is_none());
+        assert!(
+            !out_dir.exists(),
+            "a disconnected writer must remove the export folder"
+        );
+        assert_eq!(
+            session.forward_notice.as_ref().map(|(s, _)| s.as_str()),
+            Some("Export failed")
+        );
+    }
+
+    #[test]
+    fn chat_export_successful_write_emits_finished_notice() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        let _dest = begin_chat_export_run(&mut session, &fake, false);
+        let extra = fake.last_extra_of_type("getChatHistory").unwrap();
+        session.apply(TgEvent::ChatExportPage {
+            extra,
+            raw: chat_export_raw(vec![]),
+        });
+        drain_chat_export(&mut session);
+        assert_eq!(
+            session.forward_notice.as_ref().map(|(s, _)| s.as_str()),
+            Some("Export finished")
+        );
+    }
+
+    #[test]
+    fn chat_export_successful_write_emits_finished_skipped_notice() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        let _dest = begin_chat_export_run(&mut session, &fake, true);
+        // A photo is selected and within the size limit, but its download completes with no
+        // local path, so it is counted and reported as skipped at write time.
+        let extra = fake.last_extra_of_type("getChatHistory").unwrap();
+        session.apply(TgEvent::ChatExportPage {
+            extra,
+            raw: chat_export_raw(vec![chat_export_photo_msg(1, 5, 100, 7, 1234)]),
+        });
+        let extra2 = fake.last_extra_of_type("getChatHistory").unwrap();
+        session.apply(TgEvent::ChatExportPage {
+            extra: extra2,
+            raw: chat_export_raw(vec![]),
+        });
+        // The file completes but is unavailable locally -> the entry is skipped.
+        let file = crate::telegram::preview::TdFile {
+            id: 7,
+            size: 1234,
+            local_path: None,
+            download_completed: true,
+            downloaded_prefix_size: 1234,
+            download_offset: 0,
+        };
+        session.apply(TgEvent::FileUpdate(file));
+        drain_chat_export(&mut session);
+        assert_eq!(
+            session.forward_notice.as_ref().map(|(s, _)| s.as_str()),
+            Some("Export finished, 1 files skipped")
+        );
+    }
+
     /// A raw `messageVoiceNote` value for the export collection/test seam.
     fn raw_voice_note(message_id: i64, chat_id: i64, file_id: i64, size: u64) -> serde_json::Value {
         serde_json::json!({
@@ -39909,6 +41379,7 @@ mod tests {
             last_message: None,
             order: Some(200),
             kind: ChatKind::BasicGroup,
+            supergroup_id: None,
             user_id: None,
             avatar: None,
             permissions: ChatPermissions::default(),
@@ -42859,6 +44330,7 @@ mod tests {
             last_message: None,
             order: Some(100),
             kind: ChatKind::Private,
+            supergroup_id: None,
             user_id: Some(7),
             avatar: None,
             permissions: ChatPermissions::default(),
@@ -42982,6 +44454,7 @@ mod tests {
             last_message: Some("messageText".to_string()),
             order: Some(1),
             kind: ChatKind::Private,
+            supergroup_id: None,
             user_id: Some(TG_SERVICE_USER),
             avatar: None,
             permissions: ChatPermissions::default(),
@@ -42997,6 +44470,7 @@ mod tests {
             last_message: Some("messagePhoto".to_string()),
             order: Some(2),
             kind: ChatKind::BasicGroup,
+            supergroup_id: None,
             user_id: None,
             avatar: None,
             permissions: ChatPermissions::default(),
@@ -43020,6 +44494,7 @@ mod tests {
             last_message: None,
             order: Some(200),
             kind: ChatKind::BasicGroup,
+            supergroup_id: None,
             user_id: None,
             avatar: None,
             permissions: ChatPermissions::default(),
@@ -43556,6 +45031,7 @@ mod tests {
             last_message: None,
             order: Some(100),
             kind: ChatKind::Supergroup { is_channel: true },
+            supergroup_id: None,
             user_id: None,
             avatar: None,
             permissions: ChatPermissions::default(),
@@ -44951,6 +46427,7 @@ mod tests {
             last_message: None,
             order: Some(100),
             kind: ChatKind::Supergroup { is_channel: false },
+            supergroup_id: None,
             user_id: None,
             avatar: None,
             permissions: ChatPermissions {
@@ -46128,6 +47605,7 @@ mod tests {
                 last_message: None,
                 order: Some(id),
                 kind: ChatKind::Private,
+                supergroup_id: None,
                 user_id: Some(id),
                 avatar: None,
                 permissions: ChatPermissions::default(),
@@ -46606,6 +48084,7 @@ mod tests {
             last_message: None,
             order: Some(200),
             kind: ChatKind::BasicGroup,
+            supergroup_id: None,
             user_id: None,
             avatar: None,
             permissions: ChatPermissions::default(),
@@ -47036,6 +48515,7 @@ mod tests {
             last_message: None,
             order: Some(200),
             kind: ChatKind::BasicGroup,
+            supergroup_id: None,
             user_id: None,
             avatar: None,
             permissions: ChatPermissions::default(),
@@ -47615,6 +49095,7 @@ mod tests {
             last_message: None,
             order: Some(100),
             kind: ChatKind::Private,
+            supergroup_id: None,
             user_id: Some(user_id),
             avatar: None,
             permissions: ChatPermissions {
@@ -48081,6 +49562,7 @@ mod tests {
             last_message: None,
             order: Some(100),
             kind: ChatKind::Private,
+            supergroup_id: None,
             user_id: Some(user_id),
             avatar: None,
             permissions: ChatPermissions {

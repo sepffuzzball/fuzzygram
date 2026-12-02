@@ -605,6 +605,22 @@ pub fn parse_update(raw: &str) -> Option<TgEvent> {
             slow_mode_delay: i32_at(&v, "slow_mode_delay").unwrap_or(0),
         }),
         "updateSecretChat" => Some(TgEvent::SecretChat(v.clone())),
+        // A supergroup's active public @username decides the tdesktop public/private chat type
+        // for the chat-history export. Fails closed: a missing or empty `active_usernames`
+        // records the supergroup as private; only a non-empty list marks it public.
+        "updateSupergroup" => {
+            let sg = v.get("supergroup")?;
+            let supergroup_id = i64_at(sg, "id")?;
+            let is_public = sg
+                .get("usernames")
+                .and_then(|n| n.get("active_usernames"))
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            Some(TgEvent::Supergroup {
+                supergroup_id,
+                is_public,
+            })
+        }
         "updateConnectionState" => {
             let state = v.get("state")?;
             Some(TgEvent::Connection(conn_from(state)))
@@ -917,13 +933,24 @@ pub fn parse_update(raw: &str) -> Option<TgEvent> {
         "messages" => {
             // The history reply carries no chat id, so it is correlated by
             // @extra (set on the getChatHistory request).
-            Some(TgEvent::Reply {
-                extra: v.get("@extra")?.as_str()?.to_string(),
-                result: v
-                    .get("messages")
-                    .and_then(extract_messages)
-                    .map_or(ReplyResult::Empty, ReplyResult::History),
-            })
+            let extra = v.get("@extra")?.as_str()?.to_string();
+            // A `fzyx`-tagged history page is the chat-history export lane: hand it the raw
+            // reply so the export can parse the page itself and keep the raw `content` only
+            // for the messages it collects. All other replies are parsed into typed messages.
+            if crate::telegram::chat_export::is_export_extra(&extra) {
+                Some(TgEvent::ChatExportPage {
+                    extra,
+                    raw: raw.to_string(),
+                })
+            } else {
+                Some(TgEvent::Reply {
+                    extra,
+                    result: v
+                        .get("messages")
+                        .and_then(extract_messages)
+                        .map_or(ReplyResult::Empty, ReplyResult::History),
+                })
+            }
         }
         "message" => Some(TgEvent::Reply {
             extra: v.get("@extra")?.as_str()?.to_string(),
@@ -1086,6 +1113,15 @@ pub(crate) fn chat_from(v: &Value) -> Option<ChatInfo> {
             .and_then(|t| t.get("user_id").and_then(val_i64)),
         _ => None,
     };
+    // For a supergroup/channel chat, keep the `chatTypeSupergroup.supergroup_id` so the
+    // chat can be linked to its `updateSupergroup` username state at export time. Fails
+    // closed to `None` for other kinds or a malformed `supergroup_id`.
+    let supergroup_id = match kind {
+        ChatKind::Supergroup { .. } => v
+            .get("type")
+            .and_then(|t| t.get("supergroup_id").and_then(val_i64)),
+        _ => None,
+    };
     let order = v.get("positions").and_then(positions_order);
     let positions = parse_positions(v.get("positions"));
     let avatar = v.get("photo").and_then(raster::small_avatar_file);
@@ -1106,6 +1142,7 @@ pub(crate) fn chat_from(v: &Value) -> Option<ChatInfo> {
         positions,
         kind,
         user_id,
+        supergroup_id,
         avatar,
         permissions,
         message_auto_delete_time,
@@ -2242,7 +2279,7 @@ mod tests {
             "fzs", "fzr", "fzi", "fzf", "fzip", "fzdp", "fzds", "fzpg", "fzsv", "fzsp", "fzgp",
             "fzci", "fzli", "fzft", "fzfa", "fzme", "fzmx", "fzib", "fzkb", "fzma", "fzcl", "fzcm",
             "fzcf", "fzsq", "fzq", "fzsm", "fzfw", "fzcp", "fzw", "fzx", "fzce", "fztg", "fzra",
-            "fzbm", "fzbr", "fzbot", "fzpe", "fzfs", "fzys",
+            "fzbm", "fzbr", "fzbot", "fzpe", "fzfs", "fzys", "fzyx",
         ];
         // The generic `fz:` prefix must never be prefixed by, nor prefix, any lane tag.
         for &tag in lane_tags {
@@ -4229,6 +4266,7 @@ mod tests {
         "fzfe",
         "fzfs",
         "fzys",
+        "fzyx",
     ];
     #[test]
     fn write_lane_prefixes_never_collide_with_existing_lanes() {
@@ -4261,6 +4299,43 @@ mod tests {
                 "fzys and {known:?} are not prefix-disjoint"
             );
         }
+    }
+    #[test]
+    fn chat_export_prefix_is_disjoint_from_existing_lanes() {
+        // The `fzyx` chat-history export lane must never be a prefix of, nor prefixed by,
+        // any other lane tag, so an export reply is never mis-claimed by a sibling lane.
+        // `fzyx` is itself a member of `KNOWN_PREFIXES`, so the self-comparison is excluded.
+        for known in KNOWN_PREFIXES {
+            if *known == "fzyx" {
+                continue;
+            }
+            let cand_prefix_of_known = known.starts_with("fzyx");
+            let known_prefix_of_cand = "fzyx".starts_with(known);
+            assert!(
+                !cand_prefix_of_known && !known_prefix_of_cand,
+                "fzyx and {known:?} are not prefix-disjoint"
+            );
+        }
+    }
+    #[test]
+    fn chat_export_history_replies_route_only_to_the_export_lane() {
+        // A `messages` reply carrying an `fzyx`-prefixed @extra is a chat-history export page:
+        // it routes to `ChatExportPage` (raw), never to the typed `Reply` lane, so the export
+        // can parse the page itself and keep the raw `content` only for what it collects.
+        let export_page = r#"{"@type":"messages","@extra":"fzyx1","messages":[]}"#;
+        assert!(matches!(
+            super::parse_update(export_page),
+            Some(super::TgEvent::ChatExportPage { extra, raw })
+                if extra == "fzyx1" && raw.contains("\"messages\"")
+        ));
+        // Any other history reply (e.g. the open chat's own getChatHistory) stays on the typed
+        // `Reply` lane and is never claimed by the export lane.
+        let ordinary = r#"{"@type":"messages","@extra":"ab1","messages":[]}"#;
+        assert!(matches!(
+            super::parse_update(ordinary),
+            Some(super::TgEvent::Reply { extra, result })
+                if extra == "ab1" && matches!(result, super::ReplyResult::History(_))
+        ));
     }
     #[test]
     fn new_settings_and_moderation_prefixes_never_steal_each_other() {

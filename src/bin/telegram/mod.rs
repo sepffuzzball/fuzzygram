@@ -41,6 +41,10 @@ pub mod bot_keyboard_ui;
 /// or parse dispatch — the lead owns the gate.
 pub mod bot_menu;
 mod chat_discovery;
+/// Chat-history export: tdesktop-compatible `result.json`/`messages.html` mappers, an
+/// offline HTML renderer, and the paging + bounded-download export state machine.
+/// Pure/host-independent.
+pub mod chat_export;
 mod chat_flags;
 /// Telegram chat folders (updateChatFolders) and per-folder chat lists.
 pub mod chat_folders;

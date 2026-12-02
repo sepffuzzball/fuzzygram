@@ -140,6 +140,10 @@ pub struct ChatInfo {
     pub kind: ChatKind,
     /// For private chats, the peer user id.
     pub user_id: Option<i64>,
+    /// For a supergroup/channel chat, the TDLib `supergroup_id` it maps to (`None` for
+    /// other chat kinds). Used only to look up whether the supergroup has an active public
+    /// @username (see session `supergroup_public`); never logged.
+    pub supergroup_id: Option<i64>,
     /// The small avatar file ref (chat photo), if one is positively identified.
     pub avatar: Option<RasterFileRef>,
     /// The user's current send permissions in this chat (parsed from the `chat.permissions`
@@ -796,9 +800,24 @@ pub enum TgEvent {
         supergroup_id: i64,
         slow_mode_delay: i32,
     },
+    /// An `updateSupergroup` event, carrying only what the chat-history export needs to
+    /// decide public vs private: whether the supergroup has an active public @username.
+    /// Fails closed: a missing/empty `active_usernames` is reported as private.
+    Supergroup {
+        supergroup_id: i64,
+        is_public: bool,
+    },
     Reply {
         extra: String,
         result: ReplyResult,
+    },
+    /// A `fzyx`-tagged `messages` reply (a `getChatHistory` page for the chat-history export
+    /// lane), carried as raw JSON so the export can parse the page itself and keep the raw
+    /// `content` only for the messages it exports -- never for messages held open in a chat.
+    /// `extra` is the exact `@extra` token; `raw` is the whole reply object string.
+    ChatExportPage {
+        extra: String,
+        raw: String,
     },
     /// A tagged `downloadFile` reply carrying the requested file; correlated by
     /// `extra` to an active preview request.
@@ -1224,11 +1243,20 @@ impl fmt::Debug for TgEvent {
                 .field("supergroup_id", supergroup_id)
                 .field("slow_mode_delay", slow_mode_delay)
                 .finish(),
+            TgEvent::Supergroup {
+                supergroup_id,
+                is_public,
+            } => f
+                .debug_struct("Supergroup")
+                .field("supergroup_id", supergroup_id)
+                .field("is_public", is_public)
+                .finish(),
             TgEvent::Reply { extra, result } => f
                 .debug_struct("Reply")
                 .field("extra", extra)
                 .field("result", result)
                 .finish(),
+            TgEvent::ChatExportPage { .. } => f.write_str("ChatExportPage(<redacted>)"),
             TgEvent::FileReply { extra, file } => f
                 .debug_struct("FileReply")
                 .field("extra", extra)

@@ -6403,6 +6403,7 @@ mod tests {
             order: Some(100),
             kind: ChatKind::Private,
             user_id: Some(chat_id),
+            supergroup_id: None,
             avatar: None,
             permissions: ChatPermissions::default(),
             message_auto_delete_time: None,
