@@ -383,6 +383,72 @@ their own pass.
   101/150), and a private/deleted video (100): each must offer the browser
   rather than leave a dead window.
 
+## Calls
+
+Calls use TDLib only for signalling; the actual audio/video media flows through
+the NTgCalls WebRTC engine, which is **not** bundled. NTgCalls v3.0.7 (LGPL-3.0)
+is loaded at runtime via `libloading` and driven on a dedicated worker thread;
+the library is leaked for the process lifetime so its worker threads never run
+into unmapped code. The path is resolved from `FUZZYGRAM_NTGCALLS` (which must be
+an absolute path), falling back to a documented default of
+`/usr/local/lib/libntgcalls.so`. Without the library the call buttons (and the
+group "Start video chat" entry) are hidden, never disabled. See
+[ntgcalls-spike.md](ntgcalls-spike.md) for the feasibility study, the build/load
+facts and the ABI mapping.
+
+### Real-library tests (`#[ignore]`)
+
+The `ntgcalls_*` tests are `#[ignore]`d by default because they need the real
+`libntgcalls.so`. They need no network and no credentials - they only load the
+library and exercise the ABI (group join payload, bad-join-response rejection,
+incoming video add/remove, screen presentation, p2p protocol and camera device
+enumeration). Run them with:
+
+```bash
+env FUZZYGRAM_NTGCALLS=/path/to/libntgcalls.so cargo test --locked --features desktop ntgcalls -- --ignored --nocapture
+```
+
+The filter `ntgcalls` matches the `telegram::ntgcalls` unit tests; `--ignored`
+runs the `#[ignore]`d real-library tests. With `FUZZYGRAM_NTGCALLS` unset these
+panic with a message naming the variable; the non-ignored resolver tests assert
+that clean error instead.
+
+### Voice/video note encode tests
+
+The voice and video note encode tests spawn an `ffmpeg` child, so they need
+`FUZZYGRAM_FFMPEG` to point at an `ffmpeg` build with `libopus` (voice,
+Ogg/Opus) and `libx264` plus AAC (video, H.264/AAC). When `FUZZYGRAM_FFMPEG`
+is unset the path resolver falls back to the hard-coded default
+`/usr/bin/ffmpeg` (never a PATH search; see `voice_record::ffmpeg_path`).
+If neither binary is present (or the build lacks the needed codec), the tests
+fail with a message telling you to set `FUZZYGRAM_FFMPEG`; they do not
+silently skip.
+
+### Session call tests
+
+The session call tests inject `calls::FakeCallEngine` (a headless `CallEngine`),
+so they never load NTgCalls, never touch a device, and never sleep waiting on a
+real worker. They record the dispatched ops and inject engine events directly.
+
+### Known limits
+
+- No real call has been placed: the call paths are exercised only through the
+  session/unit tests and the `#[ignore]` real-library spikes, not against a
+  live peer. There is no camera on the development host. Screen sharing has
+  only been exercised locally through the library (init_presentation plus a
+  synthetic join response and stop), never against a remote peer. The
+  end-to-end signalling plus media path still needs a real two-account call.
+- Group video layout: at most 4 camera tiles plus 1 screen tile, and the frame
+  mailbox holds at most 8 video endpoints.
+- The camera is capped at 1280x720 (larger frames are downscaled, never
+  rejected).
+- The voice note preview shows duration + waveform + Send/Discard only; it has
+  no playback and no retry.
+- Story captions are plain text (no formatting entities).
+- Known flaky tests: `drawer_preview` (timing-sensitive playback download
+  tests), `document_export::cancelling_after_staging_leaves_no_file_or_temp`,
+  and the video-note `ffmpeg` timing tests.
+
 ## Accounts and security
 
 These flows need dedicated test accounts. Never paste codes, passwords, or

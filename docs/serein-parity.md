@@ -63,4 +63,30 @@ acceptance scenario against a reference client (see the
   Save as PNG or Copy image; blocked in secret/protected chats, for hidden
   messages, and when the selection is off screen.
 
+## Calls, stories, media notes, and chat export
+
+The following behaviors are implemented on `main` and are user-facing. They
+remain **unverified** until covered by an acceptance scenario against a
+reference client (see the [desktop checklist](desktop-parity.md)). Calls
+require the runtime NTgCalls shared library (see
+[tdlib-testing.md](tdlib-testing.md)); without it the call affordances are
+hidden.
+
+- **Voice and video notes:** record and send voice notes (microphone, ffmpeg
+  Opus/OGG, waveform) and round video notes (ffmpeg H.264/AAC, round preview).
+- **Stories:** view active stories (strip, viewer, mark read on open, like,
+  replies) and post stories (privacy, active period), with own-story viewers,
+  delete and the story archive. Captions are plain text.
+- **Chat export:** chat history export to a Desktop-compatible `result.json` and
+  a simple HTML view, with media and cancellation.
+- **1:1 voice and video calls:** TDLib signalling with NTgCalls media; call
+  windows, camera, remote video and camera toggle. No real call has been
+  placed; there is no camera on the development host, and screen sharing has
+  only been exercised locally through the library (no remote peer). The camera
+  is capped at 1280x720.
+- **Group voice/video chats and screen sharing:** join/start/leave/end,
+  participants, mute; own camera and participant video tiles (at most 4 camera
+  tiles plus 1 screen tile, 8 video endpoints); screen sharing in group video
+  chats.
+
 [matrix]: https://github.com/eltavine/SereinGram/blob/f4c2cfe2af865c08f8f4e6e82d282ca0b65a3c12/docs/serein/features.md

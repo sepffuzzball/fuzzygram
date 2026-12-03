@@ -157,7 +157,9 @@ The following media tools are implemented on `main` and are user-facing:
 
 ### Deferred
 
-- **Calls and noise reduction:** deferred by decision.
+- **Noise reduction:** the call surfaces are shipped (see "Shipped: calls,
+  stories, media notes, and chat export"); noise reduction remains deferred by
+  decision.
 - **Profile music, storage statistics, cache clearing (`optimizeStorage`):**
   the TDLib schema for pinned commit `1b9efe84` is now vendored in
   `docs/td_api.tl`, but these features remain deferred.
@@ -204,6 +206,40 @@ user-facing:
 - Reminders and recent forward destinations are not persisted beyond the
   server-side scheduled message / the session.
 - Shortcuts cover only the formatting actions and Ctrl+1..3.
+
+## Shipped: calls, stories, media notes, and chat export
+
+Calls carry signalling through TDLib and media through the NTgCalls WebRTC
+engine, which is loaded at runtime from the `FUZZYGRAM_NTGCALLS` path (or the
+documented default) and is not bundled; without it the call affordances are
+hidden, never disabled. See [ntgcalls-spike.md](ntgcalls-spike.md) and
+[tdlib-testing.md](tdlib-testing.md) for the load, run and limit details.
+
+The following surfaces are implemented on `main` and are user-facing:
+
+- **Voice and video notes:** record and send voice notes (cpal microphone,
+  ffmpeg Opus/OGG, waveform) and round video notes (v4l2 + cpal, ffmpeg
+  H.264/AAC, round preview).
+- **Stories:** view active stories (strip, viewer, mark read on open, like,
+  replies); post stories (privacy, active period); own-story viewers, delete
+  and story archive.
+- **Chat export:** export a chat history to a Desktop-compatible `result.json`
+  and a simple HTML view, with media and cancellation.
+- **1:1 voice and video calls:** TDLib signalling, worker-thread NTgCalls
+  media, call windows, camera, remote video, frame mailbox and camera toggle.
+- **Group voice chats:** join/start/leave/end, participants and mute.
+- **Group video chats:** own camera and participant video tiles.
+- **Screen sharing:** screen sharing in group video chats.
+
+### Known limitations
+
+- No real call has been placed end to end; there is no camera on the
+  development host, and screen sharing has only been exercised locally through
+  the library (no remote peer).
+- Group video layout: at most 4 camera tiles plus 1 screen tile, and 8 video
+  endpoints. The camera is capped at 1280x720.
+- The voice note preview shows duration + waveform + Send/Discard only; it has
+  no playback and no retry. Story captions are plain text.
 
 [desktop]: https://github.com/telegramdesktop/tdesktop/releases/tag/v7.4.6
 [desktop-deps]: https://github.com/telegramdesktop/tdesktop/blob/v7.4.6/.gitmodules
