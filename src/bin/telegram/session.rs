@@ -60,9 +60,9 @@ use crate::telegram::mini_apps::{self, MiniApps};
 use crate::telegram::model::{
     ActionPhase, AuthState, CallDiscardReason, CallInfo, CallReady, CallState, ChatInfo, ChatKind,
     ChatPermissions, ChatUpdate, ConnectionState, ContentKind, DeleteState, EditState,
-    GroupCallInfo, GroupCallParticipantUpdate, Message, MessageAction, ParticipantSender,
-    RasterPreviewRef, ReplyResult, ReplyTarget, SearchReply, TgEvent, TimelineMedia, UserInfo,
-    UserKind,
+    GroupCallInfo, GroupCallParticipantUpdate, GroupCallVideoInfo, Message, MessageAction,
+    ParticipantSender, RasterPreviewRef, ReplyResult, ReplyTarget, SearchReply, TgEvent,
+    TimelineMedia, UserInfo, UserKind,
 };
 use crate::telegram::msg_time;
 use crate::telegram::ntgcalls;
@@ -2355,6 +2355,10 @@ const GROUP_JOIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// The maximum number of participant rows rendered in the group-call window; beyond this a
 /// single "and N more" line is shown instead of an unbounded list.
 const GROUP_PARTICIPANT_CAP: usize = 100;
+/// The maximum number of participant video tiles shown in the group-call window.
+/// Beyond this, participants with video are not registered with the engine (a
+/// fifth+ video track is simply not rendered), so the layout never grows unbounded.
+const GROUP_VIDEO_MAX_TILES: usize = 4;
 /// Whether a direct-forward/reminder notice with expiry `till` is still visible at `now`.
 /// Pure so it can be tested deterministically with injected time.
 fn notice_visible(till: Instant, now: Instant) -> bool {
@@ -2704,6 +2708,15 @@ struct GroupCallRow {
     can_unmute_self: bool,
     hand_raised: bool,
     order: i64,
+    /// The participant's declared live camera video track, if any (parsed from
+    /// `video_info`; never logged). `None` when the participant has no camera video.
+    video: Option<GroupCallVideoInfo>,
+    /// Whether this row's incoming video track has been registered with the engine
+    /// (`add_group_video`) and may be shown as a tile.
+    video_registered: bool,
+    /// The endpoint id currently registered with the engine (matches `video.endpoint`
+    /// when `video_registered`; retained so a video-away update can still unregister).
+    video_endpoint: String,
 }
 
 /// The live state of the single group-video-chat the session is joining or has
@@ -2732,6 +2745,15 @@ struct GroupCallState {
     /// The `@extra` of the in-flight `joinVideoChat` request, used to correlate the server
     /// join response (`groupCallText`) back to this call. `None` while nothing is in flight.
     join_extra: Option<String>,
+    /// Whether the local camera is on (engine-confirmed via `CommandDone`). Only
+    /// meaningful while the group video chat is live.
+    camera_on: bool,
+    /// Why the camera is off ("Camera unavailable"); shown as a hint under the toggle.
+    camera_off_reason: Option<String>,
+    /// The self-preview texture for the group video chat (small, beside the tiles).
+    self_video_tex: Option<egui::TextureHandle>,
+    /// One texture per shown participant video endpoint (never logged by key).
+    video_tex: HashMap<String, egui::TextureHandle>,
 }
 
 /// A full connected session: the client plus UI-managed state.
@@ -11250,7 +11272,7 @@ impl TelegramSession {
         let Some(engine) = self.calls.engine() else {
             return false;
         };
-        self.call_cmd_pending.push(op);
+        self.call_cmd_pending.push(op.clone());
         self.call_cmd_deadline = Some(Instant::now() + calls::COMMAND_TIMEOUT);
         match run(engine) {
             Ok(()) => true,
@@ -11356,7 +11378,7 @@ impl TelegramSession {
     /// Remove `op` from the outstanding-command set, clearing the guard when none remain.
     /// Matching uses [`calls::CallOp::same_kind`] so a `SetMute` ack (which may report an
     /// actual mic state differing from the requested one) still clears the right command.
-    fn clear_call_cmd(&mut self, op: calls::CallOp) {
+    fn clear_call_cmd(&mut self, op: &calls::CallOp) {
         if let Some(pos) = self.call_cmd_pending.iter().position(|p| op.same_kind(p)) {
             self.call_cmd_pending.remove(pos);
         }
@@ -11369,7 +11391,7 @@ impl TelegramSession {
     /// confirmed outcome, never optimistically (so a camera toggle never flips the UI to a
     /// state the engine has not actually entered).
     fn on_call_command_done(&mut self, op: calls::CallOp) {
-        self.clear_call_cmd(op);
+        self.clear_call_cmd(&op);
         match op {
             calls::CallOp::SetMute { muted } => {
                 // A SetMute ack belongs to whichever conversation call issued it. Only one
@@ -11390,6 +11412,48 @@ impl TelegramSession {
                 self.call_camera_on = on;
                 self.call_camera_off_reason = None;
             }
+            calls::CallOp::SetGroupCamera { on } => {
+                // The group camera state flips only on the engine-confirmed outcome (see
+                // `on_call_command_failed` for the non-fatal failure path), and only while the
+                // group call is Live (a late ack after a call ended or while connecting is a
+                // no-op). The camera is off by default, so a `false` ack simply confirms that.
+                if let Some(gc) = self.group_call.as_mut()
+                    && matches!(gc.phase, GroupCallPhase::Live)
+                {
+                    gc.camera_on = on;
+                    gc.camera_off_reason = None;
+                }
+            }
+            calls::CallOp::AddGroupVideo { endpoint, .. } => {
+                // A participant's incoming video track is now registered with the engine; mark
+                // it so the session stops re-enqueueing an add. Unknown endpoint is impossible
+                // here (the add was enqueued by a participant row) but is guarded anyway.
+                if let Some(gc) = self.group_call.as_mut()
+                    && let Some(row) = gc
+                        .participants
+                        .iter_mut()
+                        .find(|r| r.video.as_ref().map(|v| v.endpoint.as_str()) == Some(&endpoint))
+                {
+                    row.video_registered = true;
+                    row.video_endpoint = endpoint;
+                }
+            }
+            calls::CallOp::RemoveGroupVideo { endpoint, .. } => {
+                // The engine no longer decodes this participant's track: stop showing the tile
+                // and drop the texture. The row's `video` field is left as-is so the session
+                // can still react to a later re-add (the update stream re-parses it).
+                if let Some(gc) = self.group_call.as_mut() {
+                    gc.video_tex.remove(&endpoint);
+                    if let Some(row) = gc
+                        .participants
+                        .iter_mut()
+                        .find(|r| r.video_endpoint == endpoint)
+                    {
+                        row.video_registered = false;
+                        row.video_endpoint = String::new();
+                    }
+                }
+            }
             // `CreateGroup`/`ConnectGroup` outcomes carry no extra state here: the join flow
             // is advanced by the `GroupPayload`/`Connection` events, not by the ack.
             _ => {}
@@ -11401,11 +11465,39 @@ impl TelegramSession {
     /// continues (the camera state only flips again on a later `CommandDone`). Any other
     /// command failure ends the call (never leaves it stuck).
     fn on_call_command_failed(&mut self, op: calls::CallOp) {
-        self.clear_call_cmd(op);
+        self.clear_call_cmd(&op);
         match op {
             calls::CallOp::SetCamera { on: _ } => {
                 self.call_camera_on = false;
                 self.call_camera_off_reason = Some("Camera unavailable".to_string());
+                return;
+            }
+            // A group-camera toggle failure is non-fatal: the camera stays off, the hint is
+            // shown, and the video chat continues (the camera state only flips on a later ack).
+            calls::CallOp::SetGroupCamera { on: _ } => {
+                if let Some(gc) = self.group_call.as_mut() {
+                    gc.camera_on = false;
+                    gc.camera_off_reason = Some("Camera unavailable".to_string());
+                }
+                return;
+            }
+            // An add-incoming-video failure is non-fatal: the row's `video_registered` stays
+            // false, so a later participant update can re-attempt it. The tile (if any) keeps
+            // showing "Waiting for video...".
+            calls::CallOp::AddGroupVideo { endpoint, .. } => {
+                if let Some(gc) = self.group_call.as_mut()
+                    && let Some(row) = gc
+                        .participants
+                        .iter_mut()
+                        .find(|r| r.video.as_ref().map(|v| v.endpoint.as_str()) == Some(&endpoint))
+                {
+                    row.video_registered = false;
+                }
+                return;
+            }
+            // A remove-incoming-video failure is non-fatal: the track likely still decodes, so
+            // the tile and its texture are left in place.
+            calls::CallOp::RemoveGroupVideo { .. } => {
                 return;
             }
             // A group-call room creation/connect failure fails the group video-chat window
@@ -12076,6 +12168,10 @@ impl TelegramSession {
             join_deadline: None,
             pending_payload: None,
             join_extra: None,
+            camera_on: false,
+            camera_off_reason: None,
+            self_video_tex: None,
+            video_tex: HashMap::new(),
         }
     }
 
@@ -12128,6 +12224,10 @@ impl TelegramSession {
             join_deadline: Some(Instant::now() + GROUP_JOIN_TIMEOUT),
             pending_payload: None,
             join_extra: None,
+            camera_on: false,
+            camera_off_reason: None,
+            self_video_tex: None,
+            video_tex: HashMap::new(),
         });
         self.group_pending_start = None;
         // Ask the NTgCalls engine for the join payload up front (the room must exist before
@@ -12260,6 +12360,11 @@ impl TelegramSession {
             && let Some(engine) = self.calls.engine()
         {
             let _ = engine.stop(gc.chat_id);
+            // Clear the shared video mailbox (participant endpoints, self preview, and the
+            // routing table) so a stale frame/texture from a finished group call can never
+            // leak into a future one. `clear_frames` also resets the routing table; the real
+            // engine locks frames first then routing (the same order the callback uses).
+            engine.clear_frames();
         }
         self.group_call = None;
         self.group_pending_start = None;
@@ -12445,17 +12550,42 @@ impl TelegramSession {
 
     /// An `updateGroupCallParticipant` event: update the live participant list (never raw
     /// server text). An empty order means the user was removed from the list. A row for the
-    /// current user also records an admin mute for the mute UI.
+    /// current user also records an admin mute for the mute UI. After the list is updated the
+    /// participant-video registration is reconciled (see [`Self::reconcile_group_video`]).
     fn apply_group_participant(&mut self, p: &GroupCallParticipantUpdate) {
-        let Some(gc) = self.group_call.as_mut() else {
+        let Some(gc) = self.group_call.as_ref() else {
             return;
         };
         if gc.group_call_id != p.group_call_id {
             return;
         }
-        if p.order == 0 {
-            gc.participants.retain(|r| r.sender != p.participant_id);
+        // A participant that left while its video was registered must be unregistered; capture
+        // the endpoint here because the row is about to be dropped.
+        let leave_endpoint = if p.order == 0 {
+            gc.participants
+                .iter()
+                .find(|r| r.sender == p.participant_id)
+                .filter(|r| r.video_registered)
+                .map(|r| r.video_endpoint.clone())
         } else {
+            None
+        };
+        let mut remove_endpoint = leave_endpoint.clone();
+        if p.order == 0 {
+            if let Some(gc) = self.group_call.as_mut() {
+                gc.participants.retain(|r| r.sender != p.participant_id);
+            }
+        } else {
+            let video = p.video.clone();
+            // Preserve any existing registration state across an update so a re-enqueued add/remove
+            // is not emitted on every refresh (the endpoint may have changed between updates; the
+            // reconciliation step handles that diff).
+            let (existing_registered, existing_endpoint) = gc
+                .participants
+                .iter()
+                .find(|r| r.sender == p.participant_id)
+                .map(|r| (r.video_registered, r.video_endpoint.clone()))
+                .unwrap_or((false, String::new()));
             let row = GroupCallRow {
                 sender: p.participant_id,
                 is_current_user: p.is_current_user,
@@ -12464,22 +12594,226 @@ impl TelegramSession {
                 can_unmute_self: p.can_unmute_self,
                 hand_raised: p.is_hand_raised,
                 order: p.order,
+                video,
+                video_registered: existing_registered,
+                video_endpoint: existing_endpoint,
             };
-            if let Some(existing) = gc
-                .participants
-                .iter_mut()
-                .find(|r| r.sender == p.participant_id)
+            let existed = gc.participants.iter().any(|r| r.sender == p.participant_id);
+            if let Some(gc) = self.group_call.as_mut() {
+                if existed {
+                    if let Some(existing) = gc
+                        .participants
+                        .iter_mut()
+                        .find(|r| r.sender == p.participant_id)
+                    {
+                        *existing = row;
+                    }
+                } else {
+                    gc.participants.push(row);
+                }
+            }
+            if p.is_current_user
+                && let Some(gc) = self.group_call.as_mut()
             {
-                *existing = row;
-            } else {
-                gc.participants.push(row);
+                // The self row is the only source of truth for whether the current user can
+                // unmute themselves (an admin mute they cannot lift hides the "Unmute" button).
+                gc.muted_by_admin = p.is_muted_for_all_users;
+                gc.can_unmute_self = p.can_unmute_self;
             }
         }
-        if p.is_current_user {
-            // The self row is the only source of truth for whether the current user can
-            // unmute themselves (an admin mute they cannot lift hides the "Unmute" button).
-            gc.muted_by_admin = p.is_muted_for_all_users;
-            gc.can_unmute_self = p.can_unmute_self;
+        // A participant that left with a registered video track must have it unregistered (and its
+        // tile texture dropped) now that its row is gone. Non-fatal: a failure just leaves the
+        // registration until a later reconciliation.
+        if let Some(endpoint) = remove_endpoint.take() {
+            if let Some(gc) = self.group_call.as_mut() {
+                gc.video_tex.remove(&endpoint);
+            }
+            if let Some(gc) = self.group_call.as_ref() {
+                let chat_id = gc.chat_id;
+                let _ = self.engine_enqueue_call_cmd(
+                    calls::CallOp::RemoveGroupVideo {
+                        endpoint: endpoint.clone(),
+                    },
+                    |engine| engine.remove_group_video(chat_id, &endpoint),
+                );
+            }
+        }
+        // Recompute the participant-video registration set (cap, add, remove) for the new list.
+        self.reconcile_group_video();
+    }
+
+    /// The numeric participant id used as the engine's `user_id` for an incoming
+    /// group video track. Both a user and a chat participant contribute their raw id
+    /// (never logged); NTgCalls only needs a stable per-participant key.
+    fn participant_sender_id(sender: &ParticipantSender) -> i64 {
+        match sender {
+            ParticipantSender::User(id) => *id,
+            ParticipantSender::Chat(id) => *id,
+        }
+    }
+
+    /// The up-to-`GROUP_VIDEO_MAX_TILES` participant rows that should be shown as
+    /// video tiles, in server order: the first rows by `order` among the non-current
+    /// participants that currently publish a live camera track (not paused, not
+    /// screen-share). The current user is never a tile here (its video is the self
+    /// preview). Clones rows so the caller can render without holding a borrow.
+    fn group_video_tiles(participants: &[GroupCallRow]) -> Vec<GroupCallRow> {
+        let mut tiles: Vec<GroupCallRow> = participants
+            .iter()
+            .filter(|r| !r.is_current_user)
+            .filter(|r| {
+                r.video
+                    .as_ref()
+                    .map(|v| !v.is_paused && !v.is_screen_sharing)
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .collect();
+        // `sort_by_key` is a stable sort, so equal orders keep their participant-list
+        // position (the tie-break is irrelevant - it just must be deterministic).
+        tiles.sort_by_key(|r| r.order);
+        tiles.truncate(GROUP_VIDEO_MAX_TILES);
+        tiles
+    }
+
+    /// Whether the worker still has an outstanding group-video command for `endpoint`
+    /// of the given kind (add vs remove). Reconciliation scans the outstanding-command
+    /// set (`call_cmd_pending`) so it never enqueues a duplicate add/remove while the
+    /// worker ack is still pending - it does not flip an optimistic flag.
+    fn group_video_op_pending(&self, is_add: bool, endpoint: &str) -> bool {
+        self.call_cmd_pending.iter().any(|p| match p {
+            calls::CallOp::AddGroupVideo { endpoint: e } => is_add && e.as_str() == endpoint,
+            calls::CallOp::RemoveGroupVideo { endpoint: e } => !is_add && e.as_str() == endpoint,
+            _ => false,
+        })
+    }
+
+    /// Reconcile the participant-video registration set after a participant-list
+    /// change: register exactly the first `GROUP_VIDEO_MAX_TILES` participants by order
+    /// that publish a live camera track (see [`Self::group_video_tiles`]), and unregister
+    /// any track that is no longer among them (paused, screen-share only, ended, left, or
+    /// pushed out of the cap). The current user's own camera is never registered here (it
+    /// is a local capture rendered from the self preview).
+    ///
+    /// Registration state is never written optimistically here: `video_registered` /
+    /// `video_endpoint` reflect what the engine has actually confirmed (set only by the
+    /// `CommandDone`/`CommandFailed` handlers). To avoid re-enqueuing an add/remove while
+    /// the worker ack is still pending, this scans the outstanding-command set
+    /// ([`Self::call_cmd_pending`], via [`Self::group_video_op_pending`]). A failed add
+    /// leaves the tile unregistered so a later participant update retries it; a failed
+    /// remove is dropped. Both are non-fatal - the group video chat runs on.
+    fn reconcile_group_video(&mut self) {
+        let Some(chat_id) = self.group_call.as_ref().map(|gc| gc.chat_id) else {
+            return;
+        };
+        enum GroupVideoOp {
+            Add {
+                user_id: i64,
+                endpoint: String,
+                source_groups: Vec<ntgcalls::VideoSourceGroup>,
+            },
+            Remove {
+                endpoint: String,
+            },
+        }
+        let mut ops: Vec<GroupVideoOp> = Vec::new();
+        let mut drop_tex: Vec<String> = Vec::new();
+        {
+            let Some(gc) = self.group_call.as_ref() else {
+                return;
+            };
+            // The desired tile rows (owned) and the endpoints they publish, in display order.
+            let desired = Self::group_video_tiles(&gc.participants);
+            let desired_endpoints: HashSet<&str> = desired
+                .iter()
+                .filter_map(|r| r.video.as_ref().map(|v| v.endpoint.as_str()))
+                .collect();
+            for row in &gc.participants {
+                // The endpoint currently confirmed with the engine, if any.
+                let confirmed_ep: Option<String> =
+                    if row.video_registered && !row.video_endpoint.is_empty() {
+                        Some(row.video_endpoint.clone())
+                    } else {
+                        None
+                    };
+                // Does this row belong to a desired tile?
+                let desired_ep: Option<&str> = row
+                    .video
+                    .as_ref()
+                    .map(|v| v.endpoint.as_str())
+                    .filter(|ep| desired_endpoints.contains(ep));
+                match desired_ep {
+                    Some(ep) => {
+                        // Already confirmed under the wanted endpoint: nothing to do.
+                        if confirmed_ep.as_deref() == Some(ep) {
+                            continue;
+                        }
+                        // Confirmed under a different endpoint: unregister the old one first.
+                        if let Some(old) = &confirmed_ep
+                            && old != ep
+                            && !self.group_video_op_pending(false, old)
+                        {
+                            ops.push(GroupVideoOp::Remove {
+                                endpoint: old.clone(),
+                            });
+                            drop_tex.push(old.clone());
+                        }
+                        // Register the wanted endpoint unless an add for it is in flight.
+                        if !self.group_video_op_pending(true, ep) {
+                            let user_id = Self::participant_sender_id(&row.sender);
+                            let source_groups = row
+                                .video
+                                .as_ref()
+                                .map(|v| v.source_groups.clone())
+                                .unwrap_or_default();
+                            ops.push(GroupVideoOp::Add {
+                                user_id,
+                                endpoint: ep.to_string(),
+                                source_groups,
+                            });
+                        }
+                    }
+                    None => {
+                        // Not wanted; unregister if confirmed (and no remove is in flight).
+                        if let Some(old) = confirmed_ep
+                            && !self.group_video_op_pending(false, &old)
+                        {
+                            ops.push(GroupVideoOp::Remove {
+                                endpoint: old.clone(),
+                            });
+                            drop_tex.push(old);
+                        }
+                    }
+                }
+            }
+        }
+        // Drop the stale tile textures, then enqueue the engine ops (non-fatal on failure).
+        if let Some(gc) = self.group_call.as_mut() {
+            for endpoint in drop_tex {
+                gc.video_tex.remove(&endpoint);
+            }
+        }
+        for op in ops {
+            match op {
+                GroupVideoOp::Add {
+                    user_id,
+                    endpoint,
+                    source_groups,
+                } => {
+                    let ep = endpoint.clone();
+                    let _ = self.engine_enqueue_call_cmd(
+                        calls::CallOp::AddGroupVideo { endpoint },
+                        move |engine| engine.add_group_video(chat_id, user_id, &ep, &source_groups),
+                    );
+                }
+                GroupVideoOp::Remove { endpoint } => {
+                    let ep = endpoint.clone();
+                    let _ = self.engine_enqueue_call_cmd(
+                        calls::CallOp::RemoveGroupVideo { endpoint },
+                        move |engine| engine.remove_group_video(chat_id, &ep),
+                    );
+                }
+            }
         }
     }
 
@@ -12530,11 +12864,146 @@ impl TelegramSession {
         !(muted_by_admin && !can_unmute_self)
     }
 
+    /// Whether the own-camera toggle is shown in the group-call window. It appears only
+    /// while the group video chat is Live and is hidden (never disabled) otherwise,
+    /// matching the 1:1 call behavior.
+    fn group_camera_button_visible(is_live: bool) -> bool {
+        is_live
+    }
+
     /// Whether the "End video chat" button is shown in the group-call window. Only a user who
     /// can manage the call (admin/creator) may end it for all; a regular member only sees
     /// Leave. Hidden, never disabled.
     fn group_end_button_visible(&self) -> bool {
         self.group_call.as_ref().is_some_and(|g| g.can_be_managed)
+    }
+
+    /// Toggle the local camera in the live group video chat. This enqueues the engine
+    /// `set_group_camera` (enqueue-only) AND sends `toggleGroupCallIsMyVideoEnabled`,
+    /// so the engine and the server track the flag together. The `camera_on` state only
+    /// flips on the engine's `CommandDone` ack; a failure (no camera device / worker
+    /// gone) leaves the camera off with the "Camera unavailable" hint and the chat keeps
+    /// running.
+    fn toggle_group_camera(&mut self) {
+        let Some((chat_id, group_call_id, camera_on, is_live)) =
+            self.group_call.as_ref().map(|gc| {
+                (
+                    gc.chat_id,
+                    gc.group_call_id,
+                    gc.camera_on,
+                    matches!(gc.phase, GroupCallPhase::Live),
+                )
+            })
+        else {
+            return;
+        };
+        if !is_live {
+            return;
+        }
+        let new_on = !camera_on;
+        // Turning the camera on with no camera device is non-fatal: stay off with the
+        // unavailable hint, do not enqueue an engine command (there is nothing to switch),
+        // and do not tell the server we are sending video. The chat continues.
+        if new_on
+            && !self
+                .calls
+                .engine()
+                .is_some_and(|engine| engine.camera_available())
+        {
+            if let Some(gc) = self.group_call.as_mut() {
+                gc.camera_on = false;
+                gc.camera_off_reason = Some("Camera unavailable".to_string());
+            }
+            return;
+        }
+        let ok = self
+            .engine_enqueue_call_cmd(calls::CallOp::SetGroupCamera { on: new_on }, |engine| {
+                engine.set_group_camera(chat_id, new_on)
+            });
+        if !ok {
+            // The worker is gone: the camera can't be confirmed. Leave it off with the
+            // unavailable hint (non-fatal); the chat continues.
+            if let Some(gc) = self.group_call.as_mut() {
+                gc.camera_on = false;
+                gc.camera_off_reason = Some("Camera unavailable".to_string());
+            }
+        }
+        if group_call_id != 0 {
+            let extra = self.fresh_group_extra();
+            let request =
+                calls::toggle_group_call_video_enabled_request(group_call_id, new_on, &extra);
+            self.client.send(request);
+        }
+    }
+
+    /// Refresh the group video-chat textures: one per shown participant tile, plus the
+    /// local self preview while the camera is on. Reads only the newest frame per source
+    /// out of the shared engine mailbox under a short lock, then uploads. Called each
+    /// frame while the call is live; a missing frame leaves the existing texture in
+    /// place so a tile keeps showing "Waiting for video..." until the first one arrives.
+    fn upload_group_video_textures(&mut self, ctx: &egui::Context) {
+        let Some(engine) = self.calls.engine() else {
+            return;
+        };
+        let (camera_on, endpoints) = {
+            let Some(gc) = self.group_call.as_ref() else {
+                return;
+            };
+            let camera_on = gc.camera_on;
+            let tiles = Self::group_video_tiles(&gc.participants);
+            let endpoints: Vec<String> = tiles
+                .iter()
+                .map(|r| {
+                    r.video
+                        .as_ref()
+                        .map(|v| v.endpoint.clone())
+                        .unwrap_or_default()
+                })
+                .collect();
+            (camera_on, endpoints)
+        };
+        if endpoints.is_empty() && !camera_on {
+            return;
+        }
+        let frames = engine.frame_views();
+        let (self_frame, group_frames) = {
+            let mut guard = frames.lock().unwrap_or_else(|e| e.into_inner());
+            let self_frame = if camera_on {
+                guard.self_view.take()
+            } else {
+                None
+            };
+            let mut group_frames: Vec<(String, Option<calls::VideoFrame>)> =
+                Vec::with_capacity(endpoints.len());
+            for ep in &endpoints {
+                group_frames.push((ep.clone(), guard.group.remove(ep)));
+            }
+            (self_frame, group_frames)
+        };
+        if let Some(gc) = self.group_call.as_mut() {
+            if camera_on && let Some(frame) = &self_frame {
+                Self::upload_call_video_texture(ctx, &mut gc.self_video_tex, "fzvg-self", frame);
+            }
+            for (ep, frame) in group_frames {
+                if let Some(f) = frame {
+                    let w = f.width as usize;
+                    let h = f.height as usize;
+                    if w == 0 || h == 0 {
+                        continue;
+                    }
+                    let image = egui::ColorImage::from_rgba_unmultiplied([w, h], &f.rgba);
+                    match gc.video_tex.get_mut(&ep) {
+                        Some(tex) => tex.set(image, egui::TextureOptions::LINEAR),
+                        None => {
+                            gc.video_tex.insert(
+                                ep,
+                                ctx.load_texture("fzvg-tile", image, egui::TextureOptions::LINEAR),
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Render the group video-chat window: participant list, mute (unless admin-muted and the
@@ -12544,6 +13013,9 @@ impl TelegramSession {
     /// (the "Waiting for the call to start..." line was removed, so "Connecting..." alone carries
     /// the pre-Live state).
     fn group_call_window_ui(&mut self, ctx: &egui::Context) {
+        // Refresh the tile and self-preview textures for this frame (no-op while no group
+        // call or engine is up); must run before the immutable borrow below is taken.
+        self.upload_group_video_textures(ctx);
         let Some(gc) = self.group_call.as_ref() else {
             return;
         };
@@ -12558,9 +13030,14 @@ impl TelegramSession {
         };
         let can_manage = self.group_end_button_visible();
         let (shown, more) = Self::group_participant_cap(gc.participants.len());
+        let camera_on = gc.camera_on;
+        let camera_off_reason = gc.camera_off_reason.clone();
+        // The tile rows that may be shown this frame (up to GROUP_VIDEO_MAX_TILES, in order).
+        let tiles = Self::group_video_tiles(&gc.participants);
         let mut leave = false;
         let mut end = false;
         let mut toggle_mute = false;
+        let mut toggle_camera = false;
         egui::Window::new("Video chat")
             .id(egui::Id::new("fzvg-group"))
             .collapsible(false)
@@ -12599,6 +13076,63 @@ impl TelegramSession {
                     if more > 0 {
                         ui.label(format!("and {more} more"));
                     }
+                    // Participant video tiles: up to GROUP_VIDEO_MAX_TILES live camera tracks
+                    // among the non-current participants, each labelled with the participant
+                    // name under the video, plus a small self preview while the camera is on.
+                    // A tile with no decoded frame yet shows "Waiting for video..." in place of
+                    // the video. The current user's own camera is never a tile here (it is the
+                    // self preview).
+                    if is_live && (!tiles.is_empty() || camera_on) {
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            for row in &tiles {
+                                ui.vertical(|ui| {
+                                    let ep = row
+                                        .video
+                                        .as_ref()
+                                        .map(|v| v.endpoint.as_str())
+                                        .unwrap_or("");
+                                    match gc.video_tex.get(ep) {
+                                        Some(tex) => {
+                                            ui.add(
+                                                egui::Image::new(tex)
+                                                    .max_size(egui::vec2(160.0, 120.0)),
+                                            );
+                                        }
+                                        None => {
+                                            ui.add_space(6.0);
+                                            ui.label(
+                                                egui::RichText::new("Waiting for video...")
+                                                    .color(palette.muted),
+                                            );
+                                        }
+                                    }
+                                    let name = self.group_participant_name(row);
+                                    ui.label(egui::RichText::new(name).color(palette.muted));
+                                });
+                            }
+                            if camera_on {
+                                ui.vertical(|ui| {
+                                    match &gc.self_video_tex {
+                                        Some(tex) => {
+                                            ui.add(
+                                                egui::Image::new(tex)
+                                                    .max_size(egui::vec2(128.0, 96.0)),
+                                            );
+                                        }
+                                        None => {
+                                            ui.add_space(6.0);
+                                            ui.label(
+                                                egui::RichText::new("Starting camera...")
+                                                    .color(palette.muted),
+                                            );
+                                        }
+                                    }
+                                    ui.label(egui::RichText::new("You").color(palette.muted));
+                                });
+                            }
+                        });
+                    }
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         // An admin mute the user cannot lift hides the toggle and shows a label.
@@ -12610,6 +13144,14 @@ impl TelegramSession {
                         } else {
                             ui.label("Muted by admin");
                         }
+                        // Own-camera toggle: only while the group video chat is live. Hidden
+                        // (never disabled) outside Live, matching the 1:1 call behaviour.
+                        if Self::group_camera_button_visible(is_live) {
+                            let cam_label = if camera_on { "Camera off" } else { "Camera on" };
+                            if ui.button(cam_label).clicked() {
+                                toggle_camera = true;
+                            }
+                        }
                         if ui.button("Leave").clicked() {
                             leave = true;
                         }
@@ -12617,10 +13159,19 @@ impl TelegramSession {
                             end = true;
                         }
                     });
+                    if camera_off_reason.is_some() && !camera_on {
+                        ui.label(
+                            egui::RichText::new(camera_off_reason.as_deref().unwrap_or(""))
+                                .color(palette.muted),
+                        );
+                    }
                 });
             });
         if toggle_mute {
             self.toggle_group_mute();
+        }
+        if toggle_camera {
+            self.toggle_group_camera();
         }
         if leave {
             self.leave_group_call();
@@ -32378,6 +32929,7 @@ where
 mod tests {
     use super::*;
     use crate::telegram::account_catalog::catalog_path;
+    use crate::telegram::calls::CallEngine;
     use crate::telegram::client::TgClient;
     use crate::telegram::message_prefs::Replacement;
     use crate::telegram::message_prefs::TimeFormat;
@@ -54731,6 +55283,10 @@ mod tests {
             join_deadline: None,
             pending_payload: None,
             join_extra: None,
+            camera_on: false,
+            camera_off_reason: None,
+            self_video_tex: None,
+            video_tex: HashMap::new(),
         });
         // Mute: the engine command is enqueued (never optimistic) and the server is told
         // (authoritative). `muted` stays false until the engine acks.
@@ -54783,6 +55339,10 @@ mod tests {
             join_deadline: None,
             pending_payload: None,
             join_extra: None,
+            camera_on: false,
+            camera_off_reason: None,
+            self_video_tex: None,
+            video_tex: HashMap::new(),
         });
         // Two participant rows for call 7.
         session.apply(TgEvent::GroupCallParticipant(GroupCallParticipantUpdate {
@@ -54794,6 +55354,8 @@ mod tests {
             can_unmute_self: true,
             is_hand_raised: false,
             order: 10,
+            video: None,
+            screen_sharing: None,
         }));
         session.apply(TgEvent::GroupCallParticipant(GroupCallParticipantUpdate {
             group_call_id: 7,
@@ -54804,6 +55366,8 @@ mod tests {
             can_unmute_self: false,
             is_hand_raised: true,
             order: 20,
+            video: None,
+            screen_sharing: None,
         }));
         {
             let gc = session.group_call.as_ref().unwrap();
@@ -54820,6 +55384,8 @@ mod tests {
             can_unmute_self: false,
             is_hand_raised: false,
             order: 30,
+            video: None,
+            screen_sharing: None,
         }));
         session.apply(TgEvent::GroupCallParticipant(GroupCallParticipantUpdate {
             group_call_id: 7,
@@ -54830,6 +55396,8 @@ mod tests {
             can_unmute_self: false,
             is_hand_raised: false,
             order: 0,
+            video: None,
+            screen_sharing: None,
         }));
         let gc = session.group_call.as_ref().unwrap();
         assert_eq!(
@@ -54862,11 +55430,45 @@ mod tests {
             join_deadline: None,
             pending_payload: None,
             join_extra: None,
+            camera_on: false,
+            camera_off_reason: None,
+            self_video_tex: None,
+            video_tex: HashMap::new(),
         }
     }
 
     /// A session with a live group call for `chat_id` and a fake engine whose ops are
     /// recorded. The caller drives events through the returned `records` handle.
+    /// A live group-call session with the given camera-device availability, plus
+    /// shared handles to the fake engine's op records, video-frame mailbox, and
+    /// ssrc -> endpoint routing table. Tests that do not need the camera or the
+    /// engine internals use [`Self::group_live_session`] instead.
+    #[allow(clippy::type_complexity)]
+    fn group_live_session_full(
+        handle: &FakeClient,
+        chat_id: i64,
+        group_call_id: i32,
+        can_manage: bool,
+        camera_available: bool,
+    ) -> (
+        TelegramSession,
+        std::sync::Arc<std::sync::Mutex<Vec<calls::FakeOp>>>,
+        std::sync::Arc<std::sync::Mutex<calls::VideoFrames>>,
+        std::sync::Arc<std::sync::Mutex<calls::VideoRouting>>,
+    ) {
+        let mut session = bot_chat_session(handle, UserKind::Regular);
+        session.apply(group_chat_with_video(chat_id, group_call_id));
+        session.calls.set_available(true);
+        let mut fake_engine = calls::FakeCallEngine::new();
+        fake_engine.set_camera_available(camera_available);
+        let records = fake_engine.records_handle();
+        let frames = fake_engine.frame_views();
+        let routing = fake_engine.routing_handle();
+        session.calls.set_engine(Box::new(fake_engine));
+        session.group_call = Some(group_state(chat_id, group_call_id, can_manage));
+        (session, records, frames, routing)
+    }
+
     fn group_live_session(
         handle: &FakeClient,
         chat_id: i64,
@@ -54876,13 +55478,8 @@ mod tests {
         TelegramSession,
         std::sync::Arc<std::sync::Mutex<Vec<calls::FakeOp>>>,
     ) {
-        let mut session = bot_chat_session(handle, UserKind::Regular);
-        session.apply(group_chat_with_video(chat_id, group_call_id));
-        session.calls.set_available(true);
-        let fake_engine = calls::FakeCallEngine::new();
-        let records = fake_engine.records_handle();
-        session.calls.set_engine(Box::new(fake_engine));
-        session.group_call = Some(group_state(chat_id, group_call_id, can_manage));
+        let (session, records, _frames, _routing) =
+            group_live_session_full(handle, chat_id, group_call_id, can_manage, false);
         (session, records)
     }
 
@@ -55085,6 +55682,9 @@ mod tests {
             can_unmute_self: true,
             hand_raised: raised,
             order: 1,
+            video: None,
+            video_registered: false,
+            video_endpoint: String::new(),
         };
         assert_eq!(
             TelegramSession::group_participant_tags(&row(true, true, true)),
@@ -55793,6 +56393,504 @@ mod tests {
                 camera_on: true,
             }
         );
+    }
+
+    // ------------------------------------------------------------- D8b group video
+
+    /// A `groupCallParticipantVideoInfo` live camera track. The endpoint and source-group
+    /// ids are internal keys (never logged); tests use fixed values regardless.
+    fn live_video(endpoint: &str) -> GroupCallVideoInfo {
+        GroupCallVideoInfo {
+            endpoint: endpoint.to_string(),
+            source_groups: vec![ntgcalls::VideoSourceGroup {
+                semantics: "FID".to_string(),
+                source_ids: vec![1001],
+            }],
+            is_paused: false,
+            is_screen_sharing: false,
+        }
+    }
+
+    /// The same track with the participant's camera paused.
+    fn paused_video(endpoint: &str) -> GroupCallVideoInfo {
+        GroupCallVideoInfo {
+            endpoint: endpoint.to_string(),
+            source_groups: vec![ntgcalls::VideoSourceGroup {
+                semantics: "FID".to_string(),
+                source_ids: vec![1001],
+            }],
+            is_paused: true,
+            is_screen_sharing: false,
+        }
+    }
+
+    fn group_participant_update(
+        group_call_id: i32,
+        user_id: i64,
+        order: i64,
+        video: Option<GroupCallVideoInfo>,
+        is_current_user: bool,
+    ) -> GroupCallParticipantUpdate {
+        GroupCallParticipantUpdate {
+            group_call_id,
+            participant_id: ParticipantSender::User(user_id),
+            is_current_user,
+            is_speaking: false,
+            is_muted_for_all_users: false,
+            can_unmute_self: true,
+            is_hand_raised: false,
+            order,
+            video,
+            screen_sharing: None,
+        }
+    }
+
+    /// A live participant video row (never the current user) used to exercise the
+    /// tile-cap helper; each is a distinct endpoint/order.
+    fn tile_row(order: i64, endpoint: &str) -> GroupCallRow {
+        GroupCallRow {
+            sender: ParticipantSender::User(1000 + order),
+            is_current_user: false,
+            speaking: false,
+            muted_for_all: false,
+            can_unmute_self: true,
+            hand_raised: false,
+            order,
+            video: Some(live_video(endpoint)),
+            video_registered: false,
+            video_endpoint: String::new(),
+        }
+    }
+
+    /// A real (unrendered) egui texture so tests can assert a tile texture was kept
+    /// or dropped by endpoint.
+    fn dummy_texture() -> egui::TextureHandle {
+        let ctx = egui::Context::default();
+        ctx.load_texture(
+            "fzvg-test",
+            egui::ColorImage::filled([2, 2], egui::Color32::RED),
+            egui::TextureOptions::LINEAR,
+        )
+    }
+
+    #[test]
+    fn group_camera_button_only_while_live() {
+        // The own-camera toggle is only offered while Live; hidden (never disabled) outside it.
+        assert!(TelegramSession::group_camera_button_visible(true));
+        assert!(!TelegramSession::group_camera_button_visible(false));
+        // And the toggle action itself is a no-op when not Live: no engine op, no server
+        // request, camera stays off.
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let (mut session, records) = group_live_session(&handle, 42, 7, false);
+        session.group_call.as_mut().unwrap().phase = GroupCallPhase::Connecting;
+        session.toggle_group_camera();
+        assert!(records.lock().unwrap().is_empty());
+        assert!(
+            handle
+                .sent_bodies_of_type("toggleGroupCallIsMyVideoEnabled")
+                .is_empty()
+        );
+        assert!(!session.group_call.as_ref().unwrap().camera_on);
+    }
+
+    #[test]
+    fn group_camera_toggle_enqueues_and_sends_video_enabled_then_flips_on_ack() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let camera_available = true;
+        let (mut session, records, _frames, _routing) =
+            group_live_session_full(&handle, 42, 7, false, camera_available);
+        // Camera starts off; toggling enqueues the engine op AND tells the server the flag is
+        // now enabled, but does NOT optimistically flip the UI.
+        session.toggle_group_camera();
+        assert_eq!(
+            records.lock().unwrap().clone(),
+            vec![calls::FakeOp::SetGroupCamera {
+                chat_id: 42,
+                on: true
+            }]
+        );
+        let enabled = handle.sent_bodies_of_type("toggleGroupCallIsMyVideoEnabled");
+        assert_eq!(enabled.len(), 1);
+        assert_eq!(enabled[0]["group_call_id"], 7);
+        assert_eq!(enabled[0]["is_my_video_enabled"], true);
+        assert!(!session.group_call.as_ref().unwrap().camera_on);
+        // Only the engine's CommandDone ack flips the camera on.
+        session.poll_calls_at(Instant::now());
+        assert!(session.group_call.as_ref().unwrap().camera_on);
+        assert!(
+            session
+                .group_call
+                .as_ref()
+                .unwrap()
+                .camera_off_reason
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn group_camera_command_failed_is_non_fatal() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.apply(group_chat_with_video(42, 7));
+        session.calls.set_available(true);
+        let mut engine = calls::FakeCallEngine::new();
+        engine.set_camera_available(true);
+        engine.set_fail(Some("boom".to_string()));
+        let events = engine.events_handle();
+        session.calls.set_engine(Box::new(engine));
+        session.group_call = Some(group_state(42, 7, false));
+        session.toggle_group_camera();
+        session.poll_calls_at(Instant::now());
+        // A SetGroupCamera failure is non-fatal: camera off, "Camera unavailable", and the
+        // group video chat keeps running (never reaches fail_group_call).
+        assert!(session.group_call.is_some());
+        assert!(session.forward_notice.is_none());
+        let gc = session.group_call.as_ref().unwrap();
+        assert!(!gc.camera_on);
+        assert_eq!(gc.camera_off_reason.as_deref(), Some("Camera unavailable"));
+        assert!(events.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn group_camera_no_device_shows_unavailable_and_continues() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        // FakeCallEngine's camera_available defaults to false: no camera device exists.
+        let (mut session, records) = group_live_session(&handle, 42, 7, false);
+        session.toggle_group_camera();
+        // No device: nothing is enqueued, no server request, and the chat continues with the
+        // camera off and the unavailable hint.
+        assert!(records.lock().unwrap().is_empty());
+        assert!(
+            handle
+                .sent_bodies_of_type("toggleGroupCallIsMyVideoEnabled")
+                .is_empty()
+        );
+        assert!(session.group_call.is_some());
+        let gc = session.group_call.as_ref().unwrap();
+        assert!(!gc.camera_on);
+        assert_eq!(gc.camera_off_reason.as_deref(), Some("Camera unavailable"));
+    }
+
+    #[test]
+    fn group_participant_video_adds_incoming_video() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let (mut session, records) = group_live_session(&handle, 42, 7, false);
+        session.apply(TgEvent::GroupCallParticipant(group_participant_update(
+            7,
+            5,
+            10,
+            Some(live_video("ep-a")),
+            false,
+        )));
+        // The reconcile step enqueues exactly one AddGroupVideo for the participant's endpoint
+        // with its declared source groups. The row is NOT marked registered until the ack.
+        assert_eq!(
+            records.lock().unwrap().clone(),
+            vec![calls::FakeOp::AddGroupVideo {
+                chat_id: 42,
+                user_id: 5,
+                endpoint: "ep-a".to_string(),
+                source_groups: 1,
+            }]
+        );
+        let gc = session.group_call.as_ref().unwrap();
+        let row = gc
+            .participants
+            .iter()
+            .find(|r| r.sender == ParticipantSender::User(5))
+            .unwrap();
+        assert!(!row.video_registered);
+    }
+
+    #[test]
+    fn group_participant_video_removed_on_pause_gone_or_leave() {
+        // Paused: the track is no longer a live camera tile -> RemoveGroupVideo, texture dropped.
+        {
+            let fake = FakeClient::new();
+            let handle = fake.clone();
+            let (mut session, records) = group_live_session(&handle, 42, 7, false);
+            session.apply(TgEvent::GroupCallParticipant(group_participant_update(
+                7,
+                5,
+                10,
+                Some(live_video("ep-a")),
+                false,
+            )));
+            session.poll_calls_at(Instant::now());
+            session
+                .group_call
+                .as_mut()
+                .unwrap()
+                .video_tex
+                .insert("ep-a".to_string(), dummy_texture());
+            session.apply(TgEvent::GroupCallParticipant(group_participant_update(
+                7,
+                5,
+                10,
+                Some(paused_video("ep-a")),
+                false,
+            )));
+            assert!(
+                records
+                    .lock()
+                    .unwrap()
+                    .contains(&calls::FakeOp::RemoveGroupVideo {
+                        chat_id: 42,
+                        endpoint: "ep-a".to_string(),
+                    })
+            );
+            assert!(
+                !session
+                    .group_call
+                    .as_ref()
+                    .unwrap()
+                    .video_tex
+                    .contains_key("ep-a")
+            );
+        }
+        // Gone (video_info absent): same removal, texture dropped.
+        {
+            let fake = FakeClient::new();
+            let handle = fake.clone();
+            let (mut session, records) = group_live_session(&handle, 42, 7, false);
+            session.apply(TgEvent::GroupCallParticipant(group_participant_update(
+                7,
+                5,
+                10,
+                Some(live_video("ep-a")),
+                false,
+            )));
+            session.poll_calls_at(Instant::now());
+            session
+                .group_call
+                .as_mut()
+                .unwrap()
+                .video_tex
+                .insert("ep-a".to_string(), dummy_texture());
+            session.apply(TgEvent::GroupCallParticipant(group_participant_update(
+                7, 5, 10, None, false,
+            )));
+            assert!(
+                records
+                    .lock()
+                    .unwrap()
+                    .contains(&calls::FakeOp::RemoveGroupVideo {
+                        chat_id: 42,
+                        endpoint: "ep-a".to_string(),
+                    })
+            );
+            assert!(
+                !session
+                    .group_call
+                    .as_ref()
+                    .unwrap()
+                    .video_tex
+                    .contains_key("ep-a")
+            );
+        }
+        // Leave (order 0): the row is dropped, the track unregistered, texture dropped.
+        {
+            let fake = FakeClient::new();
+            let handle = fake.clone();
+            let (mut session, records) = group_live_session(&handle, 42, 7, false);
+            session.apply(TgEvent::GroupCallParticipant(group_participant_update(
+                7,
+                5,
+                10,
+                Some(live_video("ep-a")),
+                false,
+            )));
+            session.poll_calls_at(Instant::now());
+            session
+                .group_call
+                .as_mut()
+                .unwrap()
+                .video_tex
+                .insert("ep-a".to_string(), dummy_texture());
+            session.apply(TgEvent::GroupCallParticipant(group_participant_update(
+                7,
+                5,
+                0,
+                Some(live_video("ep-a")),
+                false,
+            )));
+            assert!(
+                records
+                    .lock()
+                    .unwrap()
+                    .contains(&calls::FakeOp::RemoveGroupVideo {
+                        chat_id: 42,
+                        endpoint: "ep-a".to_string(),
+                    })
+            );
+            assert!(session.group_call.as_ref().unwrap().video_tex.is_empty());
+        }
+    }
+
+    #[test]
+    fn group_current_user_video_never_added() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let (mut session, records) = group_live_session(&handle, 42, 7, false);
+        // The current user's camera is the local self preview, never an incoming tile, so no
+        // AddGroupVideo is enqueued for it.
+        session.apply(TgEvent::GroupCallParticipant(group_participant_update(
+            7,
+            42,
+            1,
+            Some(live_video("ep-self")),
+            true,
+        )));
+        assert!(records.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn group_video_tile_cap_is_four() {
+        // Six live camera participants -> exactly the first four (by order) shown as tiles.
+        let rows: Vec<GroupCallRow> = (1..=6).map(|i| tile_row(i, &format!("ep-{i}"))).collect();
+        let tiles = TelegramSession::group_video_tiles(&rows);
+        assert_eq!(tiles.len(), 4);
+        assert_eq!(tiles[0].order, 1);
+        assert_eq!(tiles[1].order, 2);
+        assert_eq!(tiles[2].order, 3);
+        assert_eq!(tiles[3].order, 4);
+    }
+
+    #[test]
+    fn group_add_video_failure_is_silent() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.apply(group_chat_with_video(42, 7));
+        session.calls.set_available(true);
+        let mut engine = calls::FakeCallEngine::new();
+        engine.set_fail(Some("boom".to_string()));
+        let records = engine.records_handle();
+        session.calls.set_engine(Box::new(engine));
+        session.group_call = Some(group_state(42, 7, false));
+        session.apply(TgEvent::GroupCallParticipant(group_participant_update(
+            7,
+            5,
+            10,
+            Some(live_video("ep-a")),
+            false,
+        )));
+        // An AddGroupVideo failure is non-fatal and silent: no fail_group_call, no notice, and
+        // the row is never marked registered (a later participant update may retry it).
+        assert!(session.group_call.is_some());
+        assert!(session.forward_notice.is_none());
+        let gc = session.group_call.as_ref().unwrap();
+        let row = gc
+            .participants
+            .iter()
+            .find(|r| r.sender == ParticipantSender::User(5))
+            .unwrap();
+        assert!(!row.video_registered);
+        assert_eq!(
+            records.lock().unwrap().clone(),
+            vec![calls::FakeOp::AddGroupVideo {
+                chat_id: 42,
+                user_id: 5,
+                endpoint: "ep-a".to_string(),
+                source_groups: 1,
+            }]
+        );
+    }
+
+    /// Populate the group video state (registered row, textures, mailbox, routing) so a
+    /// clear-on-end trigger can be asserted to wipe it all.
+    fn populate_group_video(
+        session: &mut TelegramSession,
+        frames: &std::sync::Arc<std::sync::Mutex<calls::VideoFrames>>,
+    ) {
+        session.apply(TgEvent::GroupCallParticipant(group_participant_update(
+            7,
+            5,
+            10,
+            Some(live_video("ep-a")),
+            false,
+        )));
+        session.poll_calls_at(Instant::now());
+        let gc = session.group_call.as_mut().unwrap();
+        gc.camera_on = true;
+        gc.self_video_tex = Some(dummy_texture());
+        gc.video_tex.insert("ep-a".to_string(), dummy_texture());
+        let mut f = frames.lock().unwrap_or_else(|e| e.into_inner());
+        f.group.insert(
+            "ep-a".to_string(),
+            calls::VideoFrame {
+                width: 4,
+                height: 4,
+                rgba: vec![0; 4 * 4 * 4],
+            },
+        );
+        f.self_view = Some(calls::VideoFrame {
+            width: 4,
+            height: 4,
+            rgba: vec![0; 4 * 4 * 4],
+        });
+    }
+
+    fn assert_group_video_cleared(
+        session: &TelegramSession,
+        frames: &std::sync::Arc<std::sync::Mutex<calls::VideoFrames>>,
+        routing: &std::sync::Arc<std::sync::Mutex<calls::VideoRouting>>,
+    ) {
+        assert!(session.group_call.is_none());
+        let f = frames.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(f.group.is_empty());
+        assert!(f.self_view.is_none());
+        assert!(f.remote.is_none());
+        drop(f);
+        assert!(routing.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+    }
+
+    #[test]
+    fn group_video_state_cleared_on_end_auth_loss_and_account_switch() {
+        // leave
+        {
+            let fake = FakeClient::new();
+            let handle = fake.clone();
+            let (mut session, _records, frames, routing) =
+                group_live_session_full(&handle, 42, 7, false, true);
+            populate_group_video(&mut session, &frames);
+            assert!(!routing.lock().unwrap().is_empty());
+            session.leave_group_call();
+            assert_group_video_cleared(&session, &frames, &routing);
+        }
+        // AuthState::Closed
+        {
+            let fake = FakeClient::new();
+            let handle = fake.clone();
+            let (mut session, _records, frames, routing) =
+                group_live_session_full(&handle, 42, 7, false, true);
+            populate_group_video(&mut session, &frames);
+            session.apply(TgEvent::auth(AuthState::Closed));
+            assert_group_video_cleared(&session, &frames, &routing);
+        }
+        // Account switch
+        {
+            let fake = FakeClient::new();
+            let handle = fake.clone();
+            let (mut session, _records, frames, routing) =
+                group_live_session_full(&handle, 42, 7, false, true);
+            populate_group_video(&mut session, &frames);
+            session.pending_me = Some(PendingMe {
+                extra: "acct".to_string(),
+                started_at: Instant::now(),
+            });
+            session.apply(TgEvent::Me {
+                account: AccountId::new(8).unwrap(),
+                extra: "acct".to_string(),
+                info: me_user("B"),
+            });
+            assert_group_video_cleared(&session, &frames, &routing);
+        }
     }
 }
 /// Non-content sidebar affordance that lets the user pick a gated recognized

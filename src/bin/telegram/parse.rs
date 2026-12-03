@@ -26,11 +26,12 @@ use crate::telegram::media;
 use crate::telegram::model::{
     AuthState, ChatInfo, ChatKind, ChatPermissions, ChatUpdate, ChatVideoChat, ConnectionState,
     ContentKind, EmojiSpan, ForwardOrigin, ForwardOriginKind, GroupCallInfo,
-    GroupCallParticipantUpdate, Message, ParticipantSender, RasterPreviewRef, ReplyRef,
-    ReplyResult, TgEvent, TimelineMedia, UserInfo, UserKind,
+    GroupCallParticipantUpdate, GroupCallVideoInfo, Message, ParticipantSender, RasterPreviewRef,
+    ReplyRef, ReplyResult, TgEvent, TimelineMedia, UserInfo, UserKind,
 };
 use crate::telegram::moderation::is_moderation_extra;
 use crate::telegram::network_stats::is_network_stats_extra;
+use crate::telegram::ntgcalls::VideoSourceGroup;
 use crate::telegram::pack_transfer::is_pack_transfer_extra;
 use crate::telegram::packs_write::is_packs_write_extra;
 use crate::telegram::pins::is_pins_extra;
@@ -852,6 +853,11 @@ pub fn parse_update(raw: &str) -> Option<TgEvent> {
                 can_unmute_self: bool_at(p, "can_unmute_self").unwrap_or(false),
                 is_hand_raised: bool_at(p, "is_hand_raised").unwrap_or(false),
                 order: i64_at(p, "order").unwrap_or(0),
+                video: parse_group_call_video_info(p.get("video_info"), false),
+                screen_sharing: parse_group_call_video_info(
+                    p.get("screen_sharing_video_info"),
+                    true,
+                ),
             }))
         }
         "updateChatPosition" => {
@@ -1265,6 +1271,64 @@ fn parse_participant_sender(v: Option<&Value>) -> Option<ParticipantSender> {
         _ => None,
     }
 }
+
+/// Parse a participant's `video_info` / `screen_sharing_video_info`
+/// (`groupCallParticipantVideoInfo`). Fails closed to `None` on any malformed
+/// object, and to an empty endpoint when `endpoint_id` is absent (so a bad track
+/// is never shown as a real video tile). `is_screen_sharing` flags which of the
+/// two fields produced this object (the app never renders screen sharing, but
+/// still parses it so its presence never breaks the row).
+fn parse_group_call_video_info(
+    v: Option<&Value>,
+    is_screen_sharing: bool,
+) -> Option<GroupCallVideoInfo> {
+    let v = v?;
+    let endpoint = str_at(v, "endpoint_id").unwrap_or("").to_string();
+    let is_paused = bool_at(v, "is_paused").unwrap_or(false);
+    let source_groups = parse_video_source_groups(v.get("source_groups"));
+    Some(GroupCallVideoInfo {
+        endpoint,
+        source_groups,
+        is_paused,
+        is_screen_sharing,
+    })
+}
+
+/// Parse the `source_groups` array of a `groupCallParticipantVideoInfo`. Each
+/// `groupCallVideoSourceGroup` carries a `semantics` string and the participant's
+/// source ids; the ids are TDLib `int32` but are ssrcs, so they are reinterpreted
+/// as `u32` (the library's `ntg_ssrc_group` type). Any malformed entry is dropped;
+/// a malformed array yields an empty list (never a parse failure).
+fn parse_video_source_groups(v: Option<&Value>) -> Vec<VideoSourceGroup> {
+    let Some(arr) = v.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        // Read the semantics as a plain JSON value (it may be a string).
+        let semantics = match obj.get("semantics").and_then(Value::as_str) {
+            Some(s) => s.to_string(),
+            None => String::new(),
+        };
+        let mut source_ids = Vec::new();
+        if let Some(ids) = obj.get("source_ids").and_then(Value::as_array) {
+            for id in ids {
+                if let Some(n) = id.as_i64() {
+                    source_ids.push(n as u32);
+                }
+            }
+        }
+        out.push(VideoSourceGroup {
+            semantics,
+            source_ids,
+        });
+    }
+    out
+}
+
 /// Parse the `can_send_polls` permission and the derived `can_send_messages` from a
 /// `chatPermissions` object (present on a `chat` as `permissions`, or on an
 /// `updateChatPermissions` update). Missing or malformed defaults to `false` so a chat never
@@ -4975,5 +5039,120 @@ mod tests {
             Some(super::TgEvent::Reply { extra, result: super::ReplyResult::GroupCallId { id: 123 } })
                 if extra == "fzvg7"
         ));
+    }
+
+    #[test]
+    fn group_participant_video_info_parse() {
+        use crate::telegram::model::GroupCallVideoInfo;
+
+        // A participant with a live camera track: video_info parses to a `video` Some with the
+        // endpoint, source-group semantics/ids, and the not-paused flag.
+        let with_video = r#"{
+            "@type":"updateGroupCallParticipant",
+            "group_call_id":99,
+            "participant":{
+                "@type":"groupCallParticipant",
+                "participant_id":{"@type":"messageSenderUser","user_id":77},
+                "is_current_user":false,
+                "order":"100",
+                "video_info":{
+                    "@type":"groupCallParticipantVideoInfo",
+                    "endpoint_id":"ep-a",
+                    "is_paused":false,
+                    "source_groups":[
+                        {"@type":"groupCallVideoSourceGroup","semantics":"FID","source_ids":[1001,1002]}
+                    ]
+                }
+            }
+        }"#;
+        let p = match super::parse_update(with_video) {
+            Some(super::TgEvent::GroupCallParticipant(p)) => p,
+            other => panic!("expected GroupCallParticipant, got {other:?}"),
+        };
+        let video = p.video.expect("video_info should parse to a track");
+        assert_eq!(video.endpoint, "ep-a");
+        assert!(!video.is_paused);
+        assert!(!video.is_screen_sharing);
+        assert_eq!(video.source_groups.len(), 1);
+        assert_eq!(video.source_groups[0].semantics, "FID");
+        assert_eq!(video.source_groups[0].source_ids, vec![1001, 1002]);
+        assert!(p.screen_sharing.is_none(), "no screen share track");
+
+        // A paused camera track is preserved as paused (never rendered as live).
+        let paused = with_video.replace("\"is_paused\":false", "\"is_paused\":true");
+        let p = match super::parse_update(&paused) {
+            Some(super::TgEvent::GroupCallParticipant(p)) => p,
+            other => panic!("expected GroupCallParticipant, got {other:?}"),
+        };
+        assert!(p.video.unwrap().is_paused);
+
+        // Absent video_info -> `video` is None (fail closed), so no tile is ever shown.
+        let no_video = r#"{
+            "@type":"updateGroupCallParticipant",
+            "group_call_id":99,
+            "participant":{
+                "@type":"groupCallParticipant",
+                "participant_id":{"@type":"messageSenderUser","user_id":77},
+                "is_current_user":false,
+                "order":"100"
+            }
+        }"#;
+        let p = match super::parse_update(no_video) {
+            Some(super::TgEvent::GroupCallParticipant(p)) => p,
+            other => panic!("expected GroupCallParticipant, got {other:?}"),
+        };
+        assert!(p.video.is_none());
+
+        // A screen-share-only participant: `screen_sharing` is parsed separately and marked
+        // is_screen_sharing, while `video` stays None.
+        let screen_only = r#"{
+            "@type":"updateGroupCallParticipant",
+            "group_call_id":99,
+            "participant":{
+                "@type":"groupCallParticipant",
+                "participant_id":{"@type":"messageSenderUser","user_id":77},
+                "is_current_user":false,
+                "order":"100",
+                "screen_sharing_video_info":{
+                    "@type":"groupCallParticipantVideoInfo",
+                    "endpoint_id":"ep-s",
+                    "is_paused":false,
+                    "source_groups":[
+                        {"@type":"groupCallVideoSourceGroup","semantics":"SIM","source_ids":[3001]}
+                    ]
+                }
+            }
+        }"#;
+        let p = match super::parse_update(screen_only) {
+            Some(super::TgEvent::GroupCallParticipant(p)) => p,
+            other => panic!("expected GroupCallParticipant, got {other:?}"),
+        };
+        assert!(p.video.is_none());
+        let ss = p
+            .screen_sharing
+            .expect("screen_sharing video_info should parse");
+        let _: GroupCallVideoInfo = ss.clone();
+        assert!(ss.is_screen_sharing);
+        assert_eq!(ss.endpoint, "ep-s");
+        assert_eq!(ss.source_groups.len(), 1);
+
+        // A malformed video_info (no endpoint_id) still yields a track (endpoint empty), never
+        // a parse failure, and never a real tile (an empty endpoint is not in the routing set).
+        let malformed = r#"{
+            "@type":"updateGroupCallParticipant",
+            "group_call_id":99,
+            "participant":{
+                "@type":"groupCallParticipant",
+                "participant_id":{"@type":"messageSenderUser","user_id":77},
+                "is_current_user":false,
+                "order":"100",
+                "video_info":{"@type":"groupCallParticipantVideoInfo","is_paused":false}
+            }
+        }"#;
+        let p = match super::parse_update(malformed) {
+            Some(super::TgEvent::GroupCallParticipant(p)) => p,
+            other => panic!("expected GroupCallParticipant, got {other:?}"),
+        };
+        assert_eq!(p.video.as_ref().unwrap().endpoint, "");
     }
 }

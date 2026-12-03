@@ -4,6 +4,7 @@ use crate::telegram::chat_folders::{ChatListId, FolderSet};
 use crate::telegram::chat_mute::ChatNotificationSettings;
 use crate::telegram::document::DocumentMeta;
 use crate::telegram::media::StickerFormat;
+use crate::telegram::ntgcalls::VideoSourceGroup;
 use crate::telegram::playback_source::InlineSource;
 use crate::telegram::polls;
 use crate::telegram::raster::RasterFileRef;
@@ -893,6 +894,32 @@ pub enum ParticipantSender {
     Chat(i64),
 }
 
+/// A participant's `groupCallParticipantVideoInfo`/`screen_sharing_video_info`
+/// object, parsed fail-closed. The endpoint is redacted in `Debug` (never a user
+/// name), and the source-group ids (ssrcs) are never logged either.
+#[derive(Clone, PartialEq, Eq)]
+pub struct GroupCallVideoInfo {
+    /// The remote media endpoint id (an internal key, never logged).
+    pub endpoint: String,
+    /// The participant's declared ssrc source groups.
+    pub source_groups: Vec<VideoSourceGroup>,
+    /// Whether this video track is currently paused by the participant.
+    pub is_paused: bool,
+    /// Whether this is the screen-share track (never rendered here).
+    pub is_screen_sharing: bool,
+}
+
+impl fmt::Debug for GroupCallVideoInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GroupCallVideoInfo")
+            .field("endpoint", &"<redacted>")
+            .field("source_groups", &format!("<{}>", self.source_groups.len()))
+            .field("is_paused", &self.is_paused)
+            .field("is_screen_sharing", &self.is_screen_sharing)
+            .finish()
+    }
+}
+
 /// A parsed `updateGroupCallParticipant` update: one participant's live state in
 /// a group call. The participant id and sort order are redacted in `Debug` (the
 /// id is never a name, and the order is an internal sort key).
@@ -906,6 +933,11 @@ pub struct GroupCallParticipantUpdate {
     pub can_unmute_self: bool,
     pub is_hand_raised: bool,
     pub order: i64,
+    /// The participant's live camera video track, if it has one. `None` when the
+    /// `video_info` object is absent or malformed (parsed fail-closed).
+    pub video: Option<GroupCallVideoInfo>,
+    /// The participant's screen-share track, if any. Never rendered in this app.
+    pub screen_sharing: Option<GroupCallVideoInfo>,
 }
 
 impl fmt::Debug for GroupCallParticipantUpdate {
@@ -919,6 +951,11 @@ impl fmt::Debug for GroupCallParticipantUpdate {
             .field("can_unmute_self", &self.can_unmute_self)
             .field("is_hand_raised", &self.is_hand_raised)
             .field("order", &"<redacted>")
+            .field("video", &self.video.as_ref().map(|v| format!("{v:?}")))
+            .field(
+                "screen_sharing",
+                &self.screen_sharing.as_ref().map(|v| format!("{v:?}")),
+            )
             .finish()
     }
 }

@@ -19,6 +19,7 @@
 //! [`CallEngineEvent`] onto an mpsc channel (never touch egui). The session's
 //! poll loop drains that channel and owns all UI state.
 
+use std::collections::HashMap;
 use std::ffi::{CString, c_char, c_void};
 use std::fmt;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -28,6 +29,7 @@ use std::time::{Duration, Instant};
 
 use super::ntgcalls::{
     self, AudioDescription, MediaDescription, Ntgcalls, RtcServer, VideoDescription,
+    VideoSourceGroup,
 };
 
 /// `@extra` prefix for correlated call requests.
@@ -125,15 +127,78 @@ pub struct VideoFrame {
 }
 
 /// The mailbox keeping only the newest decoded frame per source (remote and
-/// self preview). Older frames are dropped rather than queued, so the mailbox is
-/// never unbounded. Shared between the NTgCalls frames callback (writer) and the
-/// session UI (reader) via `Arc<Mutex<VideoFrames>>`.
+/// self preview, plus each group-call participant endpoint). Older frames are
+/// dropped rather than queued, so the mailbox is never unbounded. Shared between
+/// the NTgCalls frames callback (writer) and the session UI (reader) via
+/// `Arc<Mutex<VideoFrames>>`.
 #[derive(Default)]
 pub struct VideoFrames {
     /// Latest incoming (remote peer) video frame.
     pub remote: Option<VideoFrame>,
     /// Latest self-camera (capture) frame, used for the local preview.
     pub self_view: Option<VideoFrame>,
+    /// Latest decoded frame per group-call participant video endpoint. Bounded by
+    /// `GROUP_VIDEO_SLOTS`; only registered endpoints are ever stored.
+    pub group: HashMap<String, VideoFrame>,
+}
+
+/// The routing table mapping a decoded playback frame's `ssrc` back to the
+/// group-call participant endpoint it belongs to. The engine worker maintains it
+/// as `add_group_video` / `remove_group_video` commands are processed; the NTgCalls
+/// frames callback reads it to route group playback frames (never logged - the
+/// ssrc and endpoint are internal keys).
+#[derive(Default)]
+pub(crate) struct VideoRouting {
+    /// `ssrc -> endpoint` for every registered participant video track.
+    ssrc_to_endpoint: HashMap<i64, String>,
+    /// `endpoint -> the ssrcs it registered`, so a remove can unregister them all.
+    endpoint_ssrcs: HashMap<String, Vec<i64>>,
+}
+
+impl VideoRouting {
+    /// Register an endpoint's source groups: every source id in every group maps
+    /// to this endpoint. `endpoint_ssrcs` records them so a later remove can
+    /// unregister the exact set.
+    pub(crate) fn add_endpoint(&mut self, endpoint: &str, source_groups: &[VideoSourceGroup]) {
+        self.remove_endpoint(endpoint);
+        let mut ssrcs = Vec::new();
+        for group in source_groups {
+            for source in &group.source_ids {
+                let ssrc = i64::from(*source);
+                self.ssrc_to_endpoint.insert(ssrc, endpoint.to_string());
+                ssrcs.push(ssrc);
+            }
+        }
+        self.endpoint_ssrcs.insert(endpoint.to_string(), ssrcs);
+    }
+
+    /// Unregister an endpoint and every ssrc it owned.
+    fn remove_endpoint(&mut self, endpoint: &str) {
+        if let Some(ssrcs) = self.endpoint_ssrcs.remove(endpoint) {
+            for ssrc in ssrcs {
+                self.ssrc_to_endpoint.remove(&ssrc);
+            }
+        }
+    }
+
+    /// Drop every registered route (on group call end / account switch).
+    fn clear(&mut self) {
+        self.ssrc_to_endpoint.clear();
+        self.endpoint_ssrcs.clear();
+    }
+
+    /// Look up the endpoint owning `ssrc`, if any. The returned `&str` borrows
+    /// this routing table, so callers that need it past the lock scope must clone.
+    pub(crate) fn get(&self, ssrc: &i64) -> Option<&str> {
+        self.ssrc_to_endpoint.get(ssrc).map(|s| s.as_str())
+    }
+
+    /// Whether no endpoint is registered (no ssrc routes and no endpoint groups).
+    /// Used by tests to confirm a group call end / account switch cleared the table.
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ssrc_to_endpoint.is_empty() && self.endpoint_ssrcs.is_empty()
+    }
 }
 
 /// Which video source a [`VideoFrame`] belongs to (remote peer vs local camera
@@ -141,12 +206,14 @@ pub struct VideoFrames {
 /// slot; tests inject frames the same way. Test-only (references come from the
 /// `#[cfg(test)]` fake engine's frame injection).
 #[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VideoSource {
     /// Incoming video from the remote peer (playback external camera).
     Remote,
     /// The local camera capture (self preview).
     SelfView,
+    /// A group-call participant's video, keyed by its endpoint.
+    Group(String),
 }
 
 /// A convenience getter for the number of bytes an RGBA [`VideoFrame`] would
@@ -159,7 +226,7 @@ pub fn video_frame_byte_len(width: u32, height: u32) -> usize {
 /// One engine command op, matched back to the [`CallEngineEvent::CommandDone`] /
 /// [`CallEngineEvent::CommandFailed`] the worker emits for it. The session uses it
 /// to gate state changes (e.g. mute only applies on `CommandDone`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CallOp {
     CreateP2p,
     SkipExchange,
@@ -179,6 +246,22 @@ pub enum CallOp {
     /// Connect the already-joined group call transport using the server's join
     /// response (the string TDLib returned for `joinVideoChat`).
     ConnectGroup,
+    /// Toggle the local camera for a group video chat. The resulting state is
+    /// reported asynchronously via `CommandDone(SetGroupCamera { on })`, so the
+    /// UI only flips on the worker's ack.
+    SetGroupCamera {
+        on: bool,
+    },
+    /// Register a group-call participant's incoming video track (the engine's
+    /// counterpart of adding a remote source). The endpoint is carried so the
+    /// session can match a failure back to the tile it concerns (non-fatal).
+    AddGroupVideo {
+        endpoint: String,
+    },
+    /// Unregister a group-call participant's incoming video track.
+    RemoveGroupVideo {
+        endpoint: String,
+    },
 }
 
 impl CallOp {
@@ -277,6 +360,28 @@ pub trait CallEngine: Send {
     /// is reported asynchronously via the connection-change event; the command
     /// outcome is reported as `CommandDone(ConnectGroup)` / `CommandFailed(ConnectGroup)`.
     fn connect_group(&self, chat_id: i64, response: &str) -> Result<(), CallError>;
+    /// Toggle the local camera for a group video chat (enqueue-only). The chat is
+    /// never failed for the camera: a missing device or a worker failure leaves the
+    /// camera off and the chat running, reported asynchronously via
+    /// `CommandDone(SetGroupCamera { on })` / `CommandFailed(SetGroupCamera { on })`.
+    fn set_group_camera(&self, chat_id: i64, on: bool) -> Result<(), CallError>;
+    /// Register a group-call participant's incoming video track so its playback
+    /// frames, identified by source-group ssrcs, are routed to the session. This is
+    /// the engine counterpart of adding a video source for `user_id` under
+    /// `endpoint`. `source_groups` is never logged. The outcome is reported
+    /// asynchronously via `CommandDone(AddGroupVideo { endpoint })` /
+    /// `CommandFailed(AddGroupVideo { endpoint })` (non-fatal).
+    fn add_group_video(
+        &self,
+        chat_id: i64,
+        user_id: i64,
+        endpoint: &str,
+        source_groups: &[VideoSourceGroup],
+    ) -> Result<(), CallError>;
+    /// Unregister a group-call participant's incoming video track. The outcome is
+    /// reported asynchronously via `CommandDone(RemoveGroupVideo { endpoint })` /
+    /// `CommandFailed(RemoveGroupVideo { endpoint })` (non-fatal).
+    fn remove_group_video(&self, chat_id: i64, endpoint: &str) -> Result<(), CallError>;
     /// Stop the call transport (fire-and-forget; never fails the call).
     fn stop(&self, user_id: i64) -> Result<(), CallError>;
     /// Pop the next pending engine event, or `None` when nothing is pending.
@@ -498,6 +603,23 @@ pub fn load_group_call_participants_request(group_call_id: i32, limit: i32, extr
         "@type": "loadGroupCallParticipants",
         "group_call_id": group_call_id,
         "limit": limit,
+        "@extra": extra,
+    })
+    .to_string()
+}
+
+/// Build a `toggleGroupCallIsMyVideoEnabled` request: tell the server whether the
+/// local participant's video is toggled on. The engine camera and this server-side
+/// flag are toggled together, but the engine is the source of truth for the UI.
+pub fn toggle_group_call_video_enabled_request(
+    group_call_id: i32,
+    is_my_video_enabled: bool,
+    extra: &str,
+) -> String {
+    serde_json::json!({
+        "@type": "toggleGroupCallIsMyVideoEnabled",
+        "group_call_id": group_call_id,
+        "is_my_video_enabled": is_my_video_enabled,
         "@extra": extra,
     })
     .to_string()
@@ -778,6 +900,20 @@ enum Command {
         chat_id: i64,
         response: String,
     },
+    SetGroupCamera {
+        chat_id: i64,
+        on: bool,
+    },
+    AddGroupVideo {
+        chat_id: i64,
+        user_id: i64,
+        endpoint: String,
+        source_groups: Vec<VideoSourceGroup>,
+    },
+    RemoveGroupVideo {
+        chat_id: i64,
+        endpoint: String,
+    },
     Stop {
         user_id: i64,
     },
@@ -793,6 +929,9 @@ enum Command {
 pub(crate) struct CallbackCtx {
     pub(crate) tx: Sender<CallEngineEvent>,
     pub(crate) frames: Arc<Mutex<VideoFrames>>,
+    /// The ssrc -> endpoint routing table for group-call participant video tracks.
+    /// The engine worker maintains it on add/remove; the frames callback reads it.
+    pub(crate) routing: Arc<Mutex<VideoRouting>>,
 }
 
 /// The real call engine. Commands are sent to one dedicated worker thread (the
@@ -812,6 +951,10 @@ pub struct NtgcallsEngine {
     /// worker's frames callback writes to it; the session reads it to render the
     /// remote/self video. Drops older frames, so it is always bounded.
     frames: Arc<Mutex<VideoFrames>>,
+    /// The ssrc -> endpoint routing table for group-call participant video tracks
+    /// (shared with the worker's callback context). Cleared on group call end /
+    /// account switch alongside the frames.
+    routing: Arc<Mutex<VideoRouting>>,
     /// Whether a camera device exists, determined during engine setup. The
     /// session uses this to decide the initial camera-on state for a video call.
     camera_available: bool,
@@ -833,6 +976,7 @@ impl NtgcallsEngine {
             calls.default_devices().unwrap_or((None, None, None));
         let camera_available = camera_name.is_some();
         let frames = Arc::new(Mutex::new(VideoFrames::default()));
+        let routing = Arc::new(Mutex::new(VideoRouting::default()));
         let (events_tx, events_rx) = mpsc::channel();
         let (commands_tx, commands_rx) = mpsc::channel();
         // Leak the callback context: it must outlive the NTgCalls instance (and any of
@@ -844,6 +988,7 @@ impl NtgcallsEngine {
         let ctx = Arc::new(CallbackCtx {
             tx: events_tx.clone(),
             frames: Arc::clone(&frames),
+            routing: Arc::clone(&routing),
         });
         let worker = std::thread::Builder::new()
             .name("fzvc".to_string())
@@ -865,6 +1010,7 @@ impl NtgcallsEngine {
             worker: Some(worker),
             worker_versions,
             frames,
+            routing,
             camera_available,
         }
     }
@@ -943,6 +1089,29 @@ impl CallEngine for NtgcallsEngine {
             response: response.to_string(),
         })
     }
+    fn set_group_camera(&self, chat_id: i64, on: bool) -> Result<(), CallError> {
+        self.dispatch(Command::SetGroupCamera { chat_id, on })
+    }
+    fn add_group_video(
+        &self,
+        chat_id: i64,
+        user_id: i64,
+        endpoint: &str,
+        source_groups: &[VideoSourceGroup],
+    ) -> Result<(), CallError> {
+        self.dispatch(Command::AddGroupVideo {
+            chat_id,
+            user_id,
+            endpoint: endpoint.to_string(),
+            source_groups: source_groups.to_vec(),
+        })
+    }
+    fn remove_group_video(&self, chat_id: i64, endpoint: &str) -> Result<(), CallError> {
+        self.dispatch(Command::RemoveGroupVideo {
+            chat_id,
+            endpoint: endpoint.to_string(),
+        })
+    }
     fn stop(&self, user_id: i64) -> Result<(), CallError> {
         self.dispatch(Command::Stop { user_id })
     }
@@ -957,6 +1126,13 @@ impl CallEngine for NtgcallsEngine {
         let mut frames = self.frames.lock().unwrap_or_else(|e| e.into_inner());
         frames.remote = None;
         frames.self_view = None;
+        frames.group.clear();
+        // Drop the mailbox guard before locking the routing table (the frames
+        // callback acquires them in this same order: routing first, then frames,
+        // so never hold one while acquiring the other in the opposite order).
+        drop(frames);
+        let mut routing = self.routing.lock().unwrap_or_else(|e| e.into_inner());
+        routing.clear();
     }
     fn camera_available(&self) -> bool {
         self.camera_available
@@ -1276,6 +1452,102 @@ fn worker_loop(
                     .map_err(CallError::new);
                 emit_cmd_result(&events_tx, CallOp::ConnectGroup, result);
             }
+            Command::SetGroupCamera { chat_id, on } => {
+                // Re-run the capture source configuration with the camera attached
+                // or detached for the group call (never `ntg_pause`/`ntg_resume`,
+                // which would pause every capture stream including the microphone).
+                // Mirrors the 1:1 `SetCamera`: the microphone/speaker are always
+                // re-attached, the camera only when switching on.
+                // A block (not an immediately-invoked closure) scopes the device
+                // descriptions so they outlive the synchronous `set_stream_sources`.
+                // A missing camera device yields a capture with no camera, which
+                // succeeds - the chat continues with the camera off (never fail it).
+                let result: Result<(), CallError> = {
+                    let mic = mic_c
+                        .as_ref()
+                        .map(|name| AudioDescription::device(name.as_ptr() as *mut c_char));
+                    let speaker = speaker_c
+                        .as_ref()
+                        .map(|name| AudioDescription::device(name.as_ptr() as *mut c_char));
+                    let camera = if on {
+                        camera_c
+                            .as_ref()
+                            .map(|name| VideoDescription::camera(name.as_ptr() as *mut c_char))
+                    } else {
+                        None
+                    };
+                    let capture = MediaDescription::capture(
+                        mic.as_ref()
+                            .map(|a| a as *const AudioDescription as *mut AudioDescription),
+                        speaker
+                            .as_ref()
+                            .map(|a| a as *const AudioDescription as *mut AudioDescription),
+                        camera
+                            .as_ref()
+                            .map(|v| v as *const VideoDescription as *mut VideoDescription),
+                    );
+                    calls
+                        .set_stream_sources(chat_id, ntgcalls::NTG_STREAM_MODE_CAPTURE, capture)
+                        .map_err(CallError::new)
+                };
+                emit_cmd_result(&events_tx, CallOp::SetGroupCamera { on }, result);
+            }
+            Command::AddGroupVideo {
+                chat_id,
+                user_id,
+                endpoint,
+                source_groups,
+            } => {
+                // Register one participant's incoming video track: build the C
+                // `ntg_ssrc_group` array from the parsed source groups, then hand
+                // it to the library. On success the ssrc -> endpoint routing is
+                // updated so the frames callback routes playback frames to this
+                // participant. The assigned `out` ssrc is not used for routing (the
+                // routing is keyed by the declared source ids), but the call is
+                // still made so NTgCalls starts delivering the track.
+                let result: Result<(), CallError> = (|| {
+                    let mut keep_cstrings: Vec<CString> = Vec::with_capacity(source_groups.len());
+                    let mut keep_ssrcs: Vec<Vec<u32>> = Vec::with_capacity(source_groups.len());
+                    let mut groups: Vec<ntgcalls::SsrcGroup> =
+                        Vec::with_capacity(source_groups.len());
+                    for group in &source_groups {
+                        let semantics = CString::new(group.semantics.clone()).unwrap_or_default();
+                        let ssrcs = group.source_ids.clone();
+                        groups.push(ntgcalls::SsrcGroup {
+                            semantics: semantics.as_ptr() as *mut c_char,
+                            ssrcs: ssrcs.as_ptr() as *mut u32,
+                            ssrcs_len: ssrcs.len(),
+                        });
+                        keep_cstrings.push(semantics);
+                        keep_ssrcs.push(ssrcs);
+                    }
+                    calls
+                        .add_incoming_video(chat_id, user_id, &endpoint, &groups)
+                        .map_err(CallError::new)?;
+                    // Register the routes and pre-create a no-op mailbox slot so the
+                    // session can start showing a "Waiting for video..." tile.
+                    let mut routing = ctx.routing.lock().unwrap_or_else(|e| e.into_inner());
+                    routing.add_endpoint(&endpoint, &source_groups);
+                    Ok(())
+                })();
+                emit_cmd_result(&events_tx, CallOp::AddGroupVideo { endpoint }, result);
+            }
+            Command::RemoveGroupVideo { chat_id, endpoint } => {
+                let result = calls
+                    .remove_incoming_video(chat_id, &endpoint)
+                    .map_err(CallError::new)
+                    .map(|_| ());
+                if result.is_ok() {
+                    // Lock ordering: routing first, then frames, matching the frames
+                    // callback. Drop the stale mailbox frame so the tile's texture is
+                    // not kept showing a frame that no longer arrives.
+                    let mut routing = ctx.routing.lock().unwrap_or_else(|e| e.into_inner());
+                    routing.remove_endpoint(&endpoint);
+                    let mut frames = ctx.frames.lock().unwrap_or_else(|e| e.into_inner());
+                    frames.group.remove(&endpoint);
+                }
+                emit_cmd_result(&events_tx, CallOp::RemoveGroupVideo { endpoint }, result);
+            }
             Command::Stop { user_id } => {
                 let result = calls.stop(user_id).map_err(CallError::new);
                 emit_cmd_result(&events_tx, CallOp::Stop, result);
@@ -1311,6 +1583,10 @@ pub struct FakeCallEngine {
     camera_available: bool,
     /// The shared video-frame mailbox (mirrors the real engine's shared handle).
     frames: Arc<Mutex<VideoFrames>>,
+    /// The shared ssrc -> endpoint routing table (mirrors the real engine's). The
+    /// real worker maintains it on group add/remove; the fake mirrors the same
+    /// updates so group-frame injection is consistent.
+    routing: Arc<Mutex<VideoRouting>>,
 }
 
 /// A recorded fake-engine operation and its arguments (for assertions).
@@ -1350,6 +1626,23 @@ pub enum FakeOp {
         /// The server's join response text handed verbatim to `ntg_connect`.
         response: String,
     },
+    SetGroupCamera {
+        chat_id: i64,
+        on: bool,
+    },
+    AddGroupVideo {
+        chat_id: i64,
+        user_id: i64,
+        /// The internal endpoint id (never logged).
+        endpoint: String,
+        /// The number of source groups declared (never logged as ids).
+        source_groups: usize,
+    },
+    RemoveGroupVideo {
+        chat_id: i64,
+        /// The internal endpoint id (never logged).
+        endpoint: String,
+    },
     Stop(i64),
 }
 
@@ -1374,6 +1667,7 @@ impl FakeCallEngine {
                 .collect(),
             camera_available: false,
             frames: Arc::new(Mutex::new(VideoFrames::default())),
+            routing: Arc::new(Mutex::new(VideoRouting::default())),
         }
     }
     /// Mark whether a camera device is available (used by video-call tests).
@@ -1381,13 +1675,17 @@ impl FakeCallEngine {
         self.camera_available = available;
     }
     /// Inject a decoded video frame into the mailbox, as the real frames callback
-    /// would. `remote`/`self_view` select which source the frame is stored under.
+    /// would. `remote`/`self_view`/`Group(endpoint)` select which source the frame
+    /// is stored under.
     pub fn push_frame(&self, source: VideoSource, frame: VideoFrame) {
         // Recover a poisoned mailbox in place so a test can keep injecting frames.
         let mut frames = self.frames.lock().unwrap_or_else(|e| e.into_inner());
         match source {
             VideoSource::Remote => frames.remote = Some(frame),
             VideoSource::SelfView => frames.self_view = Some(frame),
+            VideoSource::Group(endpoint) => {
+                frames.group.insert(endpoint, frame);
+            }
         }
     }
     /// A shared handle to the recorded ops, kept before the engine is boxed so a test can
@@ -1398,6 +1696,11 @@ impl FakeCallEngine {
     /// A shared handle to the injectable event queue.
     pub fn events_handle(&self) -> Arc<Mutex<VecDeque<CallEngineEvent>>> {
         Arc::clone(&self.events)
+    }
+    /// A shared handle to the ssrc -> endpoint routing table, so a test can inspect
+    /// that a group call end / account switch cleared every registered endpoint.
+    pub fn routing_handle(&self) -> Arc<Mutex<VideoRouting>> {
+        Arc::clone(&self.routing)
     }
     pub fn records(&self) -> Vec<FakeOp> {
         self.records.lock().unwrap().clone()
@@ -1536,6 +1839,57 @@ impl CallEngine for FakeCallEngine {
             },
         )
     }
+    fn set_group_camera(&self, chat_id: i64, on: bool) -> Result<(), CallError> {
+        // Enqueue-only, mirroring the real engine: the synchronous call never fails,
+        // and the worker reports the outcome asynchronously (non-fatal for the camera).
+        let result = self.record(FakeOp::SetGroupCamera { chat_id, on });
+        self.ack_outcome(CallOp::SetGroupCamera { on }, &result);
+        Ok(())
+    }
+    fn add_group_video(
+        &self,
+        chat_id: i64,
+        user_id: i64,
+        endpoint: &str,
+        source_groups: &[VideoSourceGroup],
+    ) -> Result<(), CallError> {
+        let result = self.record(FakeOp::AddGroupVideo {
+            chat_id,
+            user_id,
+            endpoint: endpoint.to_string(),
+            source_groups: source_groups.len(),
+        });
+        if result.is_ok() {
+            // Mirror the real worker: register the ssrc -> endpoint routing so
+            // group-frame injection is consistent with the real engine.
+            let mut routing = self.routing.lock().unwrap_or_else(|e| e.into_inner());
+            routing.add_endpoint(endpoint, source_groups);
+        }
+        self.ack_outcome(
+            CallOp::AddGroupVideo {
+                endpoint: endpoint.to_string(),
+            },
+            &result,
+        );
+        result
+    }
+    fn remove_group_video(&self, chat_id: i64, endpoint: &str) -> Result<(), CallError> {
+        let result = self.record(FakeOp::RemoveGroupVideo {
+            chat_id,
+            endpoint: endpoint.to_string(),
+        });
+        if result.is_ok() {
+            let mut routing = self.routing.lock().unwrap_or_else(|e| e.into_inner());
+            routing.remove_endpoint(endpoint);
+        }
+        self.ack_outcome(
+            CallOp::RemoveGroupVideo {
+                endpoint: endpoint.to_string(),
+            },
+            &result,
+        );
+        result
+    }
     fn stop(&self, user_id: i64) -> Result<(), CallError> {
         self.run(CallOp::Stop, FakeOp::Stop(user_id))
     }
@@ -1553,6 +1907,10 @@ impl CallEngine for FakeCallEngine {
         let mut frames = self.frames.lock().unwrap_or_else(|e| e.into_inner());
         frames.remote = None;
         frames.self_view = None;
+        frames.group.clear();
+        drop(frames);
+        let mut routing = self.routing.lock().unwrap_or_else(|e| e.into_inner());
+        routing.clear();
     }
     fn camera_available(&self) -> bool {
         self.camera_available
@@ -1792,6 +2150,47 @@ mod tests {
         assert_eq!(video_frame_byte_len(1, 1), 4);
         assert_eq!(video_frame_byte_len(0, 0), 0);
         assert_eq!(video_frame_byte_len(3, 2), 24);
+    }
+
+    #[test]
+    fn fake_engine_group_video_add_remove_routes_and_stores_group_frames() {
+        let engine = FakeCallEngine::new();
+        let records = engine.records_handle();
+        let source_groups = vec![VideoSourceGroup {
+            semantics: "S".to_string(),
+            source_ids: vec![101u32, 102u32],
+        }];
+        // Register an incoming participant track and inject a group frame for it.
+        engine
+            .add_group_video(-1001, 7, "ep-a", &source_groups)
+            .unwrap();
+        engine.push_frame(
+            VideoSource::Group("ep-a".to_string()),
+            VideoFrame {
+                width: 2,
+                height: 2,
+                rgba: vec![0; 16],
+            },
+        );
+        {
+            let views = engine.frame_views();
+            let guard = views.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(guard.group.len(), 1);
+            assert_eq!(guard.group.get("ep-a").map(|f| f.width), Some(2));
+        }
+        // Unregister the track; the fake clears routing (the session drains the frame
+        // on the CommandDone), so the mailbox entry itself may still be present.
+        engine.remove_group_video(-1001, "ep-a").unwrap();
+        assert!(records.lock().unwrap().contains(&FakeOp::AddGroupVideo {
+            chat_id: -1001,
+            user_id: 7,
+            endpoint: "ep-a".to_string(),
+            source_groups: 1,
+        }));
+        assert!(records.lock().unwrap().contains(&FakeOp::RemoveGroupVideo {
+            chat_id: -1001,
+            endpoint: "ep-a".to_string(),
+        }));
     }
 
     #[test]

@@ -71,6 +71,12 @@ const NTG_VIDEO_ROTATION_270: c_int = 3;
 /// conversion so the UI never allocates more than 1280x720x4 bytes per source.
 const VIDEO_MAX_WIDTH: u32 = 1280;
 const VIDEO_MAX_HEIGHT: u32 = 720;
+/// The hard cap on distinct group-call participant video endpoints the frame
+/// mailbox will hold at once. Only the (at most 4) shown participant tiles are
+/// ever registered, so this is a safety bound never reached in normal use;
+/// frames for any endpoint beyond it are dropped rather than growing unbounded.
+#[allow(dead_code)]
+const GROUP_VIDEO_SLOTS: usize = 8;
 /// `ntg_connection_state` constants (see ntgcalls.h). Public so the call engine
 /// maps a C state into a typed lifecycle event.
 #[allow(dead_code)]
@@ -350,6 +356,31 @@ pub(crate) struct Frame {
     pub(crate) frame_data: FrameData,
 }
 
+/// `ntg_ssrc_group` (see ntgcalls.h v3.0.7): one source group describing an
+/// incoming group-call video track - a semantics tag (e.g. `"FID"`, `"SIM"`)
+/// and the raw ssrc ids that make the group up. Handed to
+/// `ntg_add_incoming_video`; the string and array pointers are owned by the
+/// caller (the engine worker) for the duration of that call only. Transcribed
+/// `#[repr(C)]` so it matches the C layout exactly.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct SsrcGroup {
+    pub(crate) semantics: *mut c_char,
+    pub(crate) ssrcs: *mut u32,
+    pub(crate) ssrcs_len: usize,
+}
+
+/// The owned (non-FFI) form of one source group from a participant's
+/// `video_info`. The engine worker owns the semantics string and the raw ssrc
+/// array; it builds the [`SsrcGroup`] C token pointing at them only for the
+/// duration of the synchronous `ntg_add_incoming_video` call. Sent across the
+/// command channel (so it must own its data), and never logged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VideoSourceGroup {
+    pub(crate) semantics: String,
+    pub(crate) source_ids: Vec<u32>,
+}
+
 /// `ntg_frames_callback_cb` (see ntgcalls.h v3.0.7). Fires on an NTgCalls worker
 /// thread with an array of in-flight frames; it converts the I420 frames to RGBA
 /// (off the UI thread), caps the resolution, and stores only the latest frame per
@@ -392,6 +423,21 @@ type GetMediaDevices = unsafe extern "C" fn(*mut MediaDevices) -> c_int;
 type ProtocolFree = unsafe extern "C" fn(*mut Protocol);
 type MediaDevicesFree = unsafe extern "C" fn(*mut MediaDevices);
 type OnFramesCallback = unsafe extern "C" fn(*mut c_void, FramesCb, *mut c_void) -> c_int;
+/// `ntg_add_incoming_video` (see ntgcalls.h v3.0.7): register an incoming
+/// group-call video track, returning the ssrc NTgCalls assigned for it in `out`.
+type AddIncomingVideo = unsafe extern "C" fn(
+    *mut c_void,
+    i64,
+    i64,
+    *const c_char,
+    *const SsrcGroup,
+    usize,
+    *mut u32,
+) -> c_int;
+/// `ntg_remove_incoming_video` (see ntgcalls.h v3.0.7): unregister an incoming
+/// group-call video track by endpoint, returning whether it was removed in `out`.
+type RemoveIncomingVideo =
+    unsafe extern "C" fn(*mut c_void, i64, *const c_char, *mut bool) -> c_int;
 
 /// The (microphone, speaker, camera) device names reported by the library's first
 /// matching entries, each `None` when that device kind is absent. Factored into a
@@ -424,6 +470,8 @@ pub struct Ntgcalls {
     mute: Mute,
     unmute: Unmute,
     connect: Connect,
+    add_incoming_video: AddIncomingVideo,
+    remove_incoming_video: RemoveIncomingVideo,
     get_media_devices: GetMediaDevices,
     protocol_free: ProtocolFree,
     media_devices_free: MediaDevicesFree,
@@ -471,6 +519,8 @@ impl Ntgcalls {
             mute,
             unmute,
             connect,
+            add_incoming_video,
+            remove_incoming_video,
             get_media_devices,
             protocol_free,
             media_devices_free,
@@ -529,6 +579,12 @@ impl Ntgcalls {
                 *library.get::<Unmute>(b"ntg_unmute\0").map_err(missing)?,
                 *library.get::<Connect>(b"ntg_connect\0").map_err(missing)?,
                 *library
+                    .get::<AddIncomingVideo>(b"ntg_add_incoming_video\0")
+                    .map_err(missing)?,
+                *library
+                    .get::<RemoveIncomingVideo>(b"ntg_remove_incoming_video\0")
+                    .map_err(missing)?,
+                *library
                     .get::<GetMediaDevices>(b"ntg_get_media_devices\0")
                     .map_err(missing)?,
                 *library
@@ -581,6 +637,8 @@ impl Ntgcalls {
             mute,
             unmute,
             connect,
+            add_incoming_video,
+            remove_incoming_video,
             get_media_devices,
             protocol_free,
             media_devices_free,
@@ -635,6 +693,62 @@ impl Ntgcalls {
             return Err(self.map_error(rc));
         }
         Ok(())
+    }
+
+    /// Register an incoming group-call video track for `user_id` at `endpoint`,
+    /// handing NTgCalls the `ssrc_groups` that identify the track. `ssrc_groups`
+    /// is a borrowed slice the caller keeps alive for the duration of this single
+    /// call (NTgCalls copies what it needs). On success `out` receives the ssrc
+    /// NTgCalls assigned for the new track, which the caller must remember so it
+    /// can map incoming frames back to this participant.
+    pub fn add_incoming_video(
+        &self,
+        chat_id: i64,
+        user_id: i64,
+        endpoint: &str,
+        ssrc_groups: &[SsrcGroup],
+    ) -> Result<u32, String> {
+        let endpoint_c = std::ffi::CString::new(endpoint).unwrap_or_default();
+        let mut out: u32 = 0;
+        // SAFETY: signature matches ntgcalls.h. `endpoint_c` points to a
+        // NUL-terminated string and `ssrc_groups` to a borrowed array, both kept
+        // alive by the caller for this call; the library reads them synchronously
+        // and does not retain the pointers after returning. `out` is written by
+        // the library and read here only after the call returned.
+        let rc = unsafe {
+            (self.add_incoming_video)(
+                self.instance,
+                chat_id,
+                user_id,
+                endpoint_c.as_ptr(),
+                ssrc_groups.as_ptr(),
+                ssrc_groups.len(),
+                &mut out,
+            )
+        };
+        if rc != NTG_OK {
+            return Err(self.map_error(rc));
+        }
+        Ok(out)
+    }
+
+    /// Stop receiving an incoming group-call video track at `endpoint`. `out`
+    /// reports whether a track was actually removed (the library may already have
+    /// dropped it if the track ended on its own, in which case this is a no-op).
+    pub fn remove_incoming_video(&self, chat_id: i64, endpoint: &str) -> Result<bool, String> {
+        let endpoint_c = std::ffi::CString::new(endpoint).unwrap_or_default();
+        let mut out: bool = false;
+        // SAFETY: signature matches ntgcalls.h. `endpoint_c` is a NUL-terminated
+        // string the caller keeps alive for this call; the library reads it
+        // synchronously and does not retain it. `out` is written by the library
+        // and read here only after the call returned.
+        let rc = unsafe {
+            (self.remove_incoming_video)(self.instance, chat_id, endpoint_c.as_ptr(), &mut out)
+        };
+        if rc != NTG_OK {
+            return Err(self.map_error(rc));
+        }
+        Ok(out)
     }
 
     /// Set stream sources for a call in the given `mode` (`NTG_STREAM_MODE_CAPTURE`
@@ -1074,7 +1188,7 @@ pub(crate) unsafe extern "C" fn frames_cb(
     // conversion is the expensive and potentially fallible step, so keeping it
     // out of the critical section minimizes lock hold-time and ensures a panic
     // during conversion can neither block other callbacks nor poison the lock.
-    let mut converted: Vec<VideoFrame> = Vec::new();
+    let mut converted: Vec<(i64, VideoFrame)> = Vec::new();
     for i in 0..frames_len {
         let frame = unsafe { &*frames.add(i) };
         if frame.data.is_null() || frame.data_len == 0 {
@@ -1088,11 +1202,14 @@ pub(crate) unsafe extern "C" fn frames_cb(
         if let Some((out_w, out_h, rgba)) =
             convert_i420_to_rgba(data, width, height, frame.frame_data.rotation)
         {
-            converted.push(VideoFrame {
-                width: out_w,
-                height: out_h,
-                rgba,
-            });
+            converted.push((
+                frame.ssrc,
+                VideoFrame {
+                    width: out_w,
+                    height: out_h,
+                    rgba,
+                },
+            ));
         }
     }
     if converted.is_empty() {
@@ -1101,11 +1218,29 @@ pub(crate) unsafe extern "C" fn frames_cb(
     // A panic must never cross the FFI boundary, so a poisoned mailbox is recovered
     // in-place rather than unwrapped (the frames themselves are always valid). The
     // lock is taken only after conversion, and the last frame per source wins.
+    //
+    // Lock ordering: the routing table is locked first, then the frame mailbox,
+    // matching the engine worker's add/remove path. The routing lock is held only
+    // to read the ssrc->endpoint mapping for this batch and is dropped together
+    // with the mailbox guard at the end of this scope.
+    let routing = ctx.routing.lock().unwrap_or_else(|e| e.into_inner());
     let mut mailbox = ctx.frames.lock().unwrap_or_else(|e| e.into_inner());
-    for video in converted {
+    for (ssrc, video) in converted {
         if is_self {
             mailbox.self_view = Some(video);
+        } else if let Some(endpoint) = routing.get(&ssrc) {
+            // A group-call playback frame for a registered participant video track.
+            // Route it under the participant's endpoint (bounded by
+            // GROUP_VIDEO_SLOTS: a new endpoint is only stored when there is room;
+            // endpoints already present are updated in place). The endpoint string
+            // is cloned because the mailbox outlives the routing lock.
+            let endpoint = endpoint.to_string();
+            if mailbox.group.contains_key(&endpoint) || mailbox.group.len() < GROUP_VIDEO_SLOTS {
+                mailbox.group.insert(endpoint, video);
+            }
         } else {
+            // No routing for this playback ssrc: it is either the 1:1 remote peer
+            // or an unmatched frame - keep only the latest (never unbounded).
             mailbox.remote = Some(video);
         }
     }
@@ -1189,6 +1324,7 @@ fn convert_i420_to_rgba(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::telegram::calls::{VideoFrames, VideoRouting};
     use std::ffi::CString;
     use std::path::Path;
 
@@ -1331,6 +1467,65 @@ mod tests {
             !err.is_empty(),
             "the native error must be mapped to a message"
         );
+        calls.stop(chat_id).expect("stop the group call");
+    }
+
+    /// Requires FUZZYGRAM_NTGCALLS to point at the v3.0.7 libntgcalls.so. No
+    /// network and no credentials: we create a group room, register an incoming
+    /// video track (a `FID` source group with two ssrc ids) for a placeholder
+    /// participant, remove it, and stop. This exercises the
+    /// `ntg_add_incoming_video` / `ntg_remove_incoming_video` ABI exactly as the
+    /// app's participant-video tiles do: register the endpoint + source groups,
+    /// then unregister by endpoint. The returned ssrc (the track ssrc NTgCalls
+    /// assigns) is discarded here, but the calls must not panic or return an
+    /// error.
+    #[test]
+    #[ignore = "requires FUZZYGRAM_NTGCALLS pointing at the v3.0.7 libntgcalls.so; no network or credentials"]
+    fn ntgcalls_group_video_spike_adds_and_removes_incoming_video() {
+        let path = resolve_library_path()
+            .expect("set FUZZYGRAM_NTGCALLS to the absolute path of the v3.0.7 libntgcalls.so");
+        let calls = Ntgcalls::load(&path).expect("load the NTgCalls shared library");
+        let chat_id: i64 = -1001755228712;
+        let _payload = calls
+            .create_group_call(chat_id)
+            .expect("create a group call join payload");
+        // Surface any incoming video to the frames callback (playback external
+        // camera) and keep the capture lane deviceless.
+        calls
+            .set_stream_sources(
+                chat_id,
+                NTG_STREAM_MODE_CAPTURE,
+                MediaDescription::default(),
+            )
+            .expect("set no-device capture sources");
+        let external = VideoDescription::external();
+        calls
+            .set_stream_sources(
+                chat_id,
+                NTG_STREAM_MODE_PLAYBACK,
+                MediaDescription::playback_external_camera(
+                    &external as *const VideoDescription as *mut VideoDescription,
+                ),
+            )
+            .expect("set playback external camera");
+
+        // A participant video track: one `FID` source group with two ssrc ids.
+        // The C-string and ssrc array must outlive the synchronous call only.
+        let semantics = CString::new("FID").expect("build the semantics string");
+        let ssrcs: Vec<u32> = vec![100_001, 100_002];
+        let group = SsrcGroup {
+            semantics: semantics.as_ptr() as *mut c_char,
+            ssrcs: ssrcs.as_ptr() as *mut u32,
+            ssrcs_len: ssrcs.len(),
+        };
+        let endpoint = "participant-endpoint";
+        let _assigned = calls
+            .add_incoming_video(chat_id, 987654321, endpoint, &[group])
+            .expect("register the incoming video track");
+        let removed = calls
+            .remove_incoming_video(chat_id, endpoint)
+            .expect("unregister the incoming video track");
+        assert!(removed, "removing a registered track must report removal");
         calls.stop(chat_id).expect("stop the group call");
     }
 
@@ -1501,5 +1696,140 @@ mod tests {
         assert!(convert_i420_to_rgba(&[], 0, 0, 0).is_none());
         // Too-short buffer for the claimed dimensions.
         assert!(convert_i420_to_rgba(&[0u8; 3], 4, 4, 0).is_none());
+    }
+
+    #[test]
+    fn group_frames_mailbox_latest_wins_unknown_dropped_capped_at_8() {
+        use std::sync::{Arc, Mutex};
+
+        // Build a 4x4 I420 buffer and the FFI `Frame` token pointing at it; the buffer
+        // must outlive the `frames_cb` call, so callers keep both alive together.
+        fn make_frame(ssrc: i64, value: u8) -> (Frame, Vec<u8>) {
+            let w: u16 = 4;
+            let h: u16 = 4;
+            let y_size = (w as usize) * (h as usize);
+            let uv_w = (w as usize / 2).max(1);
+            let uv_h = (h as usize / 2).max(1);
+            let uv_size = uv_w * uv_h;
+            let mut buf = vec![value; y_size + 2 * uv_size];
+            // Neutral chroma so the conversion succeeds to a grayscale RGBA frame.
+            for b in buf[y_size..].iter_mut() {
+                *b = 128;
+            }
+            let frame = Frame {
+                ssrc,
+                data: buf.as_mut_ptr(),
+                data_len: buf.len(),
+                frame_data: FrameData {
+                    absolute_capture_timestamp_ms: 0,
+                    rotation: 0,
+                    width: w,
+                    height: h,
+                },
+            };
+            (frame, buf)
+        }
+
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let frames = Arc::new(Mutex::new(VideoFrames::default()));
+        let routing = Arc::new(Mutex::new(VideoRouting::default()));
+        // Register nine participant endpoints (ssrc 1000..1008); the mailbox caps at eight,
+        // so the ninth is pushed out of the routed set.
+        for i in 0..9u32 {
+            routing.lock().unwrap().add_endpoint(
+                &format!("ep-{i}"),
+                &[VideoSourceGroup {
+                    semantics: "FID".to_string(),
+                    source_ids: vec![1000 + i],
+                }],
+            );
+        }
+        let ctx = CallbackCtx {
+            tx,
+            frames: Arc::clone(&frames),
+            routing,
+        };
+
+        // One playback frame per registered endpoint, plus an unknown ssrc (9999) that must
+        // never be routed into the group map.
+        let mut buffers: Vec<Vec<u8>> = Vec::new();
+        let mut frame_vec: Vec<Frame> = Vec::new();
+        for i in 0..9u32 {
+            let (f, buf) = make_frame(1000 + i as i64, (i as u8) + 1);
+            buffers.push(buf);
+            frame_vec.push(f);
+        }
+        let (f, buf) = make_frame(9999, 100);
+        buffers.push(buf);
+        frame_vec.push(f);
+
+        unsafe {
+            frames_cb(
+                std::ptr::null_mut(),
+                0,
+                NTG_STREAM_MODE_PLAYBACK,
+                NTG_STREAM_DEVICE_CAMERA,
+                frame_vec.as_ptr(),
+                frame_vec.len(),
+                &ctx as *const CallbackCtx as *mut c_void,
+            );
+        }
+
+        // The group mailbox is capped at GROUP_VIDEO_SLOTS: only the first eight endpoints
+        // are stored; the ninth (ep-8) is dropped. The unknown ssrc goes to `remote`.
+        {
+            let guard = frames.lock().unwrap();
+            assert_eq!(guard.group.len(), 8);
+            assert!(guard.group.len() <= GROUP_VIDEO_SLOTS);
+            for i in 0..8u32 {
+                assert!(guard.group.contains_key(&format!("ep-{i}")));
+            }
+            assert!(!guard.group.contains_key("ep-8"));
+            assert!(guard.remote.is_some());
+        }
+
+        // A second batch updates endpoints in place (latest wins): ep-0 and ep-4 are
+        // overwritten, not duplicated, so the group map stays at eight entries.
+        let (f, buf) = make_frame(1000, 200);
+        buffers.push(buf);
+        let mut second: Vec<Frame> = vec![f];
+        let (f2, buf2) = make_frame(1004, 210);
+        buffers.push(buf2);
+        second.push(f2);
+        let (f3, buf3) = make_frame(9999, 220);
+        buffers.push(buf3);
+        second.push(f3);
+        unsafe {
+            frames_cb(
+                std::ptr::null_mut(),
+                0,
+                NTG_STREAM_MODE_PLAYBACK,
+                NTG_STREAM_DEVICE_CAMERA,
+                second.as_ptr(),
+                second.len(),
+                &ctx as *const CallbackCtx as *mut c_void,
+            );
+        }
+        {
+            let guard = frames.lock().unwrap();
+            assert_eq!(
+                guard.group.len(),
+                8,
+                "endpoints update in place, never duplicated"
+            );
+            assert!(guard.group.contains_key("ep-0"));
+            assert!(guard.group.contains_key("ep-4"));
+            assert!(!guard.group.contains_key("ep-8"));
+            assert!(guard.remote.is_some());
+        }
+
+        // Taking every group frame empties the map (the UI reads the latest then drains),
+        // leaving only the remote slot's single latest frame.
+        {
+            let mut guard = frames.lock().unwrap();
+            assert_eq!(guard.group.drain().count(), 8);
+            assert!(guard.group.is_empty());
+            assert!(guard.remote.is_some());
+        }
     }
 }
