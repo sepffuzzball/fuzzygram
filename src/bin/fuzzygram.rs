@@ -68,6 +68,8 @@ fn start_fznotify(
 ) -> (Arc<notify_service::SharedState>, notify_service::NotifyTap) {
     let (notify_tx, notify_rx) = std::sync::mpsc::channel::<(u32, notify_service::NotifyInput)>();
     let shared = Arc::new(notify_service::SharedState::new());
+    // Wire the real toast sink to forward resolved actions back through the tap.
+    notify_service::set_toast_tap(&shared, notify_tx.clone());
     let service = notify_service::spawn(notify_rx, shared.clone(), wake);
     // Detach: the thread owns its sink/player and keeps processing until the
     // channel(s) close (the last client sender dropped).
@@ -1984,6 +1986,11 @@ impl TelegramApp {
                     .map(|client| (cfg, client))
             }) {
                 Ok((cfg, client)) => {
+                    notify_service::set_command_sink(
+                        &notify_shared,
+                        id,
+                        Arc::new(client.command_handle()),
+                    );
                     sessions.insert(id, TelegramSession::new(Box::new(client), &cfg));
                 }
                 Err(e) => {
@@ -2096,6 +2103,11 @@ impl TelegramApp {
         match &self.hub {
             Some(hub) => {
                 let client = hub.create_client(config, slot, Some(self.notify_tx.clone()))?;
+                notify_service::set_command_sink(
+                    &self.notify_shared,
+                    slot,
+                    Arc::new(client.command_handle()),
+                );
                 Ok(TelegramSession::new(Box::new(client), config))
             }
             None => self.make_test_session(config),
@@ -5277,6 +5289,33 @@ impl TelegramApp {
         self.was_minimized = minimized;
     }
 
+    /// Drain the background notification service's request queue (toast actions
+    /// that open a chat). Each request switches the active account to the target
+    /// slot if needed, shows the window, opens the chat, and focuses the composer
+    /// when requested. An unknown slot is ignored. Never blocks.
+    fn drain_ui_requests(&mut self, ctx: &egui::Context) {
+        while let Some(req) = notify_service::pop_ui_request(&self.notify_shared) {
+            let notify_service::UiRequest::OpenChat {
+                slot,
+                chat_id,
+                focus_composer,
+            } = req;
+            if !self.sessions.contains_key(&slot) {
+                continue;
+            }
+            if self.registry.active() != slot {
+                self.switch_account(slot);
+            }
+            self.show_window(ctx);
+            if let Some(session) = self.sessions.get_mut(&slot) {
+                session.open_chat(chat_id);
+                if focus_composer {
+                    session.set_composer_focus_pending(true);
+                }
+            }
+        }
+    }
+
     /// Compact account selector for the left rail. Reuses the same registry-backed
     /// switch path as [`Self::account_switcher_ui`] (colour dot, switch, theme).
     fn rail_account_switcher_ui(&mut self, ui: &mut egui::Ui) {
@@ -5343,6 +5382,10 @@ impl eframe::App for TelegramApp {
         self.sync_local_chats();
         self.handle_tray(ctx);
         self.handle_window_commands(ctx);
+        // Drain background toast-action requests (open chat / reply) next to the
+        // window commands so a toast click can restore and steer the window even
+        // while it is hidden or minimized.
+        self.drain_ui_requests(ctx);
         // Publish the UI notification state AFTER window commands so a frame that
         // hides, minimizes or shows the window publishes the post-command presence
         // (the service never keeps a stale "focused" snapshot). The service runs
@@ -7720,6 +7763,75 @@ mod tests {
         assert_eq!(
             message_menu::effective_order(&prefs),
             message_menu::default_order().to_vec()
+        );
+    }
+
+    #[test]
+    fn drain_ui_requests_switches_account_and_opens_chat() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 1); // slots 0, 1
+        let ctx = egui::Context::default();
+        assert_eq!(app.registry.active(), 0);
+        crate::telegram::notify_service::push_ui_request(
+            &app.notify_shared,
+            crate::telegram::notify_service::UiRequest::OpenChat {
+                slot: 1,
+                chat_id: 777_000_123,
+                focus_composer: false,
+            },
+        );
+        app.drain_ui_requests(&ctx);
+        assert_eq!(app.registry.active(), 1);
+        assert_eq!(
+            app.sessions.get(&1).unwrap().open_chat_id(),
+            Some(777_000_123)
+        );
+        // The queue is drained.
+        assert_eq!(
+            crate::telegram::notify_service::pop_ui_request(&app.notify_shared),
+            None
+        );
+    }
+
+    #[test]
+    fn drain_ui_requests_focuses_composer_when_requested() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 0);
+        let ctx = egui::Context::default();
+        crate::telegram::notify_service::push_ui_request(
+            &app.notify_shared,
+            crate::telegram::notify_service::UiRequest::OpenChat {
+                slot: 0,
+                chat_id: 42,
+                focus_composer: true,
+            },
+        );
+        app.drain_ui_requests(&ctx);
+        assert_eq!(app.sessions.get(&0).unwrap().open_chat_id(), Some(42));
+        assert!(app.sessions.get(&0).unwrap().composer_focus_pending());
+    }
+
+    #[test]
+    fn drain_ui_requests_ignores_unknown_slot() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 0);
+        let ctx = egui::Context::default();
+        crate::telegram::notify_service::push_ui_request(
+            &app.notify_shared,
+            crate::telegram::notify_service::UiRequest::OpenChat {
+                slot: 999,
+                chat_id: 42,
+                focus_composer: false,
+            },
+        );
+        app.drain_ui_requests(&ctx);
+        // No session exists for 999: the request is dropped without a panic or
+        // an account switch, and the queue is drained.
+        assert_eq!(app.registry.active(), 0);
+        assert!(app.sessions.get(&0).unwrap().open_chat_id().is_none());
+        assert_eq!(
+            crate::telegram::notify_service::pop_ui_request(&app.notify_shared),
+            None
         );
     }
 }

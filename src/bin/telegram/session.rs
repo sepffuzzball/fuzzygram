@@ -5073,6 +5073,17 @@ impl TelegramSession {
     pub fn open_chat_id(&self) -> Option<i64> {
         self.selected_chat
     }
+    /// Set whether the composer should request focus on the next frame it renders
+    /// (used by a background toast action that opens a chat to reply).
+    pub fn set_composer_focus_pending(&mut self, pending: bool) {
+        self.composer_focus_pending = pending;
+    }
+    /// Whether the composer is pending focus on the next frame it renders.
+    #[cfg(test)]
+    #[must_use]
+    pub fn composer_focus_pending(&self) -> bool {
+        self.composer_focus_pending
+    }
     /// Build a [`super::notify_service::NotifyPrefs`] snapshot of this session's
     /// notification-relevant settings: the slot string, the alias map (keyed
     /// `"{slot}:{user_id}"`), the compiled filter/keyword-alert rules, the locally

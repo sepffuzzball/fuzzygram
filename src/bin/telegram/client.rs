@@ -17,8 +17,7 @@ use serde_json::{Value, json};
 
 use crate::telegram::base64;
 use crate::telegram::model::{AuthState, ReplyTarget, TgEvent};
-use crate::telegram::notify_service::NotifyTap;
-use crate::telegram::notify_service::notify_input;
+use crate::telegram::notify_service::{NotifyTap, TdCommandSink, notify_input};
 use crate::telegram::parse::parse_update;
 use crate::telegram::raw::TdJson;
 use crate::telegram::td_hub::TdHub;
@@ -310,6 +309,20 @@ enum Cmd {
     Shutdown,
 }
 
+/// A cloneable handle onto a client's command queue, usable from the background
+/// notification service to issue TDLib requests (read marks, inline replies) off
+/// the UI thread. Implements [`TdCommandSink`].
+#[derive(Clone)]
+pub struct TdCommandHandle {
+    cmd_tx: Sender<Cmd>,
+}
+
+impl TdCommandSink for TdCommandHandle {
+    fn send_json(&self, json: String) {
+        let _ = self.cmd_tx.send(Cmd::Json(json));
+    }
+}
+
 /// A connected TDLib client. Safe to use from the UI thread; the hub's receive
 /// thread (not this client) does the `td_receive` work, and this client's own
 /// worker thread does all the per-client FFI sends and event processing. Dropping
@@ -402,6 +415,15 @@ impl TdClient {
             hub: hub.clone(),
             client_id,
         })
+    }
+
+    /// A cloneable handle onto this client's command queue for the background
+    /// notification service.
+    #[must_use]
+    pub fn command_handle(&self) -> TdCommandHandle {
+        TdCommandHandle {
+            cmd_tx: self.cmd_tx.clone(),
+        }
     }
 
     /// Graceful, bounded shutdown: ask TDLib to close, then join the worker.

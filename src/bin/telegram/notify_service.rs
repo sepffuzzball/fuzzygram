@@ -32,14 +32,15 @@
 //!
 //! No chat id, title, name, message text, alias or path is ever logged here.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use crate::telegram::chat_mute::ChatNotificationSettings;
 use crate::telegram::desktop_notify::{
-    ToastInput, ToastRequest, ToastSink, coalesce_key, compose_toast,
+    DbusToasts, ToastAction, ToastInput, ToastRequest, ToastSink, ToastTarget, coalesce_key,
+    compose_toast,
 };
 use crate::telegram::filters::{CompiledAlerts, CompiledFilters, FilterVerdict};
 use crate::telegram::model::{
@@ -62,6 +63,31 @@ pub type NotifyTap = std::sync::mpsc::Sender<(u32, NotifyInput)>;
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
+
+/// A sink that can issue a raw JSON command to a per-account client, used by the
+/// notification service to drive `viewMessages`/`sendMessage` off the UI thread.
+/// A slot without a registered handle simply has no sink, so commands are
+/// dropped. Implemented by the client command handle (see `client.rs`).
+pub trait TdCommandSink: Send + Sync {
+    /// Send `json` as a TDLib request on the client's command queue.
+    fn send_json(&self, json: String);
+}
+
+/// A request the background notification service pushes to the UI thread, read
+/// once per frame by the host.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UiRequest {
+    /// Open a chat on the given account slot. When `focus_composer` is set, the
+    /// chat is opened with the composer focused (for a non-inline reply).
+    OpenChat {
+        slot: u32,
+        chat_id: i64,
+        focus_composer: bool,
+    },
+}
+
+/// The bound on the service -> UI request queue (drop oldest when full).
+const MAX_UI_QUEUE: usize = 16;
 
 // ------------------------------------------------------------------ inputs
 
@@ -120,9 +146,17 @@ pub enum NotifyInput {
     },
     /// A user name changed (`updateUser` or a `user` reply).
     UserNameChanged { user_id: i64, name: String },
-    /// The account logged out / authorization closed; drop the slot cache.
+    /// A resolved toast action, forwarded from the desktop worker when the user
+    /// clicks a toast, or enters an inline reply.
+    ToastAction {
+        target: ToastTarget,
+        action: ToastAction,
+    },
+    /// The account logged out / authorization closed; drop the slot cache and
+    /// command handle.
     AuthClosed,
-    /// Explicitly forget a slot's cache (account removed). Sent by the host.
+    /// Explicitly forget a slot's cache and command handle (account removed).
+    /// Sent by the host.
     ForgetSlot,
 }
 
@@ -298,6 +332,12 @@ pub struct SharedState {
     pub notifier: Mutex<Notifier>,
     pub sink: Mutex<Box<dyn ToastSink>>,
     pub player: Mutex<Box<dyn SoundPlayer>>,
+    /// Per-slot raw JSON command sinks, used by the service to drive
+    /// `viewMessages`/`sendMessage` off the UI thread. Registered when a client
+    /// is created and removed on `ForgetSlot`/`AuthClosed`/teardown.
+    pub cmd_sinks: Mutex<HashMap<u32, Arc<dyn TdCommandSink>>>,
+    /// A bounded service -> UI request queue (see [`UiRequest`]).
+    pub ui_requests: Mutex<VecDeque<UiRequest>>,
     /// Monotonic count of inputs the service has processed (any variant). Used by
     /// tests to await deterministic completion; never observed by the UI.
     pub processed: Mutex<u64>,
@@ -324,6 +364,8 @@ impl SharedState {
             player: Mutex::new(Box::new(
                 crate::telegram::notifications::AudioSoundPlayer::new(),
             )),
+            cmd_sinks: Mutex::new(HashMap::new()),
+            ui_requests: Mutex::new(VecDeque::new()),
             processed: Mutex::new(0),
         }
     }
@@ -381,6 +423,38 @@ pub fn pending_badge(shared: &SharedState, slot: u32) -> u64 {
 /// Clear a slot's pending badge count (the user viewed that account's chats).
 pub fn clear_badge(shared: &SharedState, slot: u32) {
     lock(&shared.notifier).clear(slot);
+}
+
+/// Replace the toast sink with a real [`DbusToasts`] wired to forward resolved
+/// actions back through `tap`. Called by the host once the tap channel exists.
+pub fn set_toast_tap(shared: &SharedState, tap: NotifyTap) {
+    *lock(&shared.sink) = Box::new(DbusToasts::with_tap(tap));
+}
+
+/// Register (or replace) the per-account raw JSON command sink for `slot`.
+pub fn set_command_sink(shared: &SharedState, slot: u32, sink: Arc<dyn TdCommandSink>) {
+    lock(&shared.cmd_sinks).insert(slot, sink);
+}
+
+/// Remove the per-account raw JSON command sink for `slot`, if any.
+pub fn remove_command_sink(shared: &SharedState, slot: u32) {
+    lock(&shared.cmd_sinks).remove(&slot);
+}
+
+/// Push a request to the UI thread, dropping the oldest entry when the bounded
+/// queue is full (never blocks).
+pub fn push_ui_request(shared: &SharedState, req: UiRequest) {
+    let mut queue = lock(&shared.ui_requests);
+    if queue.len() >= MAX_UI_QUEUE {
+        queue.pop_front();
+    }
+    queue.push_back(req);
+}
+
+/// Pop the next pending request for the UI thread, if any.
+#[must_use]
+pub fn pop_ui_request(shared: &SharedState) -> Option<UiRequest> {
+    lock(&shared.ui_requests).pop_front()
 }
 
 /// Wait (bounded) until the service has processed at least `min` inputs, or
@@ -566,6 +640,7 @@ pub fn decide(
         | NotifyInput::ChatTitleChanged { .. }
         | NotifyInput::ChatSettingsChanged { .. }
         | NotifyInput::UserNameChanged { .. }
+        | NotifyInput::ToastAction { .. }
         | NotifyInput::AuthClosed
         | NotifyInput::ForgetSlot => empty_decision(),
     }
@@ -589,7 +664,7 @@ fn decide_new_message(
 ) -> NotifyDecision {
     let NotifyInput::NewMessage {
         chat_id,
-        message_id: _,
+        message_id,
         is_outgoing,
         content_kind,
         text,
@@ -704,6 +779,13 @@ fn decide_new_message(
                     chat_hidden_locally,
                     keyword_alert,
                     show_preview: true,
+                    target: ToastTarget {
+                        slot: slot_prefs.slot,
+                        chat_id,
+                        message_id: *message_id,
+                        is_private: !is_group,
+                        topic: *topic_id,
+                    },
                 },
                 privacy,
             )
@@ -755,6 +837,7 @@ fn decide_notification(
     ) {
         return empty_decision();
     }
+    let message_id = notification_message_id(item).unwrap_or_default();
     let (
         is_outgoing,
         text,
@@ -889,6 +972,13 @@ fn decide_notification(
                     chat_hidden_locally,
                     keyword_alert,
                     show_preview,
+                    target: ToastTarget {
+                        slot: slot_prefs.slot,
+                        chat_id,
+                        message_id,
+                        is_private: !is_group,
+                        topic: topic_id,
+                    },
                 },
                 privacy,
             )
@@ -955,6 +1045,147 @@ fn dispatch(
 fn close_toast(slot: u32, chat_id: i64, shared: &SharedState) {
     let key = coalesce_key(&slot.to_string(), chat_id);
     lock(&shared.sink).close(&key);
+}
+
+/// The maximum characters an inline reply may carry before it falls back to
+/// opening the chat with the composer focused (matching TDLib's message limit).
+const MAX_INLINE_REPLY_CHARS: usize = 4096;
+
+/// Handle a resolved toast action from the desktop worker. `Open`/`Reply` push a
+/// UI request; `MarkRead` (and any `InlineReply`) send client commands and close
+/// the toast. A slot with no registered command handle silently sends nothing and
+/// never panics.
+fn toast_action(
+    target: ToastTarget,
+    action: &ToastAction,
+    shared: &SharedState,
+    wake: &Arc<dyn Fn() + Send + Sync>,
+) {
+    match action {
+        ToastAction::Open => {
+            push_ui_request(
+                shared,
+                UiRequest::OpenChat {
+                    slot: target.slot,
+                    chat_id: target.chat_id,
+                    focus_composer: false,
+                },
+            );
+            wake();
+        }
+        ToastAction::Reply => {
+            push_ui_request(
+                shared,
+                UiRequest::OpenChat {
+                    slot: target.slot,
+                    chat_id: target.chat_id,
+                    focus_composer: true,
+                },
+            );
+            wake();
+        }
+        ToastAction::MarkRead => {
+            send_command(
+                shared,
+                target.slot,
+                view_messages_json(target.chat_id, target.message_id),
+            );
+            close_toast(target.slot, target.chat_id, shared);
+        }
+        ToastAction::InlineReply(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                // An empty reply sends nothing and does not navigate.
+                return;
+            }
+            if trimmed.chars().count() > MAX_INLINE_REPLY_CHARS {
+                // Too long for an inline reply: open the chat with the composer
+                // focused so the user can send it there.
+                push_ui_request(
+                    shared,
+                    UiRequest::OpenChat {
+                        slot: target.slot,
+                        chat_id: target.chat_id,
+                        focus_composer: true,
+                    },
+                );
+                wake();
+                return;
+            }
+            send_command(shared, target.slot, inline_reply_json(&target, trimmed));
+            // Mark the message read, then close the toast.
+            send_command(
+                shared,
+                target.slot,
+                view_messages_json(target.chat_id, target.message_id),
+            );
+            close_toast(target.slot, target.chat_id, shared);
+        }
+    }
+}
+
+/// Send `json` to the per-account command sink, if one is registered. A slot
+/// with no live client simply drops the command (no panic).
+fn send_command(shared: &SharedState, slot: u32, json: String) {
+    let sink = { lock(&shared.cmd_sinks).get(&slot).cloned() };
+    if let Some(sink) = sink {
+        sink.send_json(json);
+    }
+}
+
+/// The `viewMessages` request body marking `message_id` read, attributed to the
+/// TDLib notification source and forced (a toast click is an explicit read).
+fn view_messages_json(chat_id: i64, message_id: i64) -> String {
+    serde_json::json!({
+        "@type": "viewMessages",
+        "chat_id": chat_id,
+        "message_ids": [message_id],
+        "source": {"@type": "messageSourceNotification"},
+        "force_read": true,
+    })
+    .to_string()
+}
+
+/// The `sendMessage` request body for an inline reply. Never parses markdown:
+/// the text is sent verbatim with no entities. `reply_to` is
+/// `inputMessageReplyToMessage` only for a non-private (group) chat, else `null`.
+/// The forum topic is built with the same `messageTopicForum` shape the session
+/// uses for topic sends.
+fn inline_reply_json(target: &ToastTarget, text: &str) -> String {
+    let topic_id = match target.topic {
+        Some(forum_topic_id) => serde_json::json!({
+            "@type": "messageTopicForum",
+            "forum_topic_id": forum_topic_id,
+        }),
+        None => serde_json::Value::Null,
+    };
+    let reply_to = if target.is_private {
+        serde_json::Value::Null
+    } else {
+        serde_json::json!({
+            "@type": "inputMessageReplyToMessage",
+            "message_id": target.message_id,
+            "quote": null,
+            "checklist_task_id": 0,
+            "poll_option_id": "",
+        })
+    };
+    serde_json::json!({
+        "@type": "sendMessage",
+        "@extra": "fznotify",
+        "chat_id": target.chat_id,
+        "topic_id": topic_id,
+        "reply_to": reply_to,
+        "options": null,
+        "reply_markup": null,
+        "input_message_content": {
+            "@type": "inputMessageText",
+            "text": {"@type": "formattedText", "text": text, "entities": []},
+            "link_preview_options": null,
+            "clear_draft": false,
+        },
+    })
+    .to_string()
 }
 
 /// Read the per-slot decision context from shared state. Guards are held only
@@ -1172,8 +1403,12 @@ fn service_loop(
                     .users
                     .insert(*user_id, name.clone());
             }
+            NotifyInput::ToastAction { target, action } => {
+                toast_action(*target, action, &shared, &wake);
+            }
             NotifyInput::AuthClosed | NotifyInput::ForgetSlot => {
                 cache.remove(&slot);
+                remove_command_sink(&shared, slot);
             }
         }
         *lock(&shared.processed) += 1;
@@ -3060,5 +3295,363 @@ mod tests {
         );
         drop(tx);
         let _ = thread.join();
+    }
+
+    /// A test [`TdCommandSink`] that captures raw JSON payloads for assertions.
+    #[derive(Default)]
+    struct FakeCommandSink {
+        commands: Mutex<Vec<String>>,
+    }
+
+    impl FakeCommandSink {
+        fn new() -> Arc<Self> {
+            Arc::new(Self::default())
+        }
+
+        /// The JSON payloads captured so far.
+        fn commands(&self) -> Vec<String> {
+            self.commands
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        }
+    }
+
+    impl TdCommandSink for FakeCommandSink {
+        fn send_json(&self, json: String) {
+            self.commands
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(json);
+        }
+    }
+
+    /// A group-chat routing target; private chats use `target_private`.
+    fn target_group(slot: u32, chat_id: i64, message_id: i64, topic: Option<i32>) -> ToastTarget {
+        ToastTarget {
+            slot,
+            chat_id,
+            message_id,
+            is_private: false,
+            topic,
+        }
+    }
+
+    /// A private-chat routing target.
+    fn target_private(slot: u32, chat_id: i64, message_id: i64) -> ToastTarget {
+        ToastTarget {
+            slot,
+            chat_id,
+            message_id,
+            is_private: true,
+            topic: None,
+        }
+    }
+
+    /// A [`NotifyInput::ToastAction`] for the given target/action.
+    fn toast_action_input(target: ToastTarget, action: ToastAction) -> NotifyInput {
+        NotifyInput::ToastAction { target, action }
+    }
+
+    #[test]
+    fn toast_action_open_pushes_open_chat_ui_request() {
+        let (tx, shared, thread) = service_with_recording_sink();
+        let target = target_private(0, 777_000_123, 2_097_152);
+        tx.send((0, toast_action_input(target, ToastAction::Open)))
+            .unwrap();
+        wait_processed(&shared, 1, Duration::from_millis(2000));
+        assert_eq!(
+            pop_ui_request(&shared),
+            Some(UiRequest::OpenChat {
+                slot: 0,
+                chat_id: 777_000_123,
+                focus_composer: false,
+            })
+        );
+        assert_eq!(pop_ui_request(&shared), None);
+        drop(tx);
+        let _ = thread.join();
+    }
+
+    #[test]
+    fn toast_action_reply_pushes_focus_composer_ui_request() {
+        let (tx, shared, thread) = service_with_recording_sink();
+        let target = target_private(0, 777_000_123, 2_097_152);
+        tx.send((0, toast_action_input(target, ToastAction::Reply)))
+            .unwrap();
+        wait_processed(&shared, 1, Duration::from_millis(2000));
+        assert_eq!(
+            pop_ui_request(&shared),
+            Some(UiRequest::OpenChat {
+                slot: 0,
+                chat_id: 777_000_123,
+                focus_composer: true,
+            })
+        );
+        drop(tx);
+        let _ = thread.join();
+    }
+
+    #[test]
+    fn toast_action_mark_read_sends_view_messages_and_closes() {
+        let (tx, shared, thread) = service_with_recording_sink();
+        let sink = FakeCommandSink::new();
+        set_command_sink(&shared, 0, sink.clone());
+        let target = target_private(0, 777_000_123, 2_097_152);
+        tx.send((0, toast_action_input(target, ToastAction::MarkRead)))
+            .unwrap();
+        wait_processed(&shared, 1, Duration::from_millis(2000));
+        let cmds = sink.commands();
+        assert_eq!(cmds.len(), 1);
+        let parsed: serde_json::Value = serde_json::from_str(&cmds[0]).expect("valid json");
+        assert_eq!(parsed["@type"], "viewMessages");
+        assert_eq!(parsed["chat_id"], 777_000_123);
+        assert_eq!(parsed["message_ids"][0], 2_097_152);
+        assert_eq!(parsed["source"]["@type"], "messageSourceNotification");
+        assert_eq!(parsed["force_read"], true);
+        // Marking read closes the toast for the chat.
+        assert_eq!(
+            recorded_closes(&shared),
+            vec![coalesce_key("0", 777_000_123)]
+        );
+        // No UI request is pushed.
+        assert_eq!(pop_ui_request(&shared), None);
+        drop(tx);
+        let _ = thread.join();
+    }
+
+    #[test]
+    fn toast_action_empty_inline_reply_sends_nothing() {
+        let (tx, shared, thread) = service_with_recording_sink();
+        let sink = FakeCommandSink::new();
+        set_command_sink(&shared, 0, sink.clone());
+        let target = target_private(0, 777_000_123, 2_097_152);
+        tx.send((
+            0,
+            toast_action_input(target, ToastAction::InlineReply("   ".to_string())),
+        ))
+        .unwrap();
+        wait_processed(&shared, 1, Duration::from_millis(2000));
+        // No command, no close, no navigation.
+        assert!(sink.commands().is_empty());
+        assert!(recorded_closes(&shared).is_empty());
+        assert_eq!(pop_ui_request(&shared), None);
+        drop(tx);
+        let _ = thread.join();
+    }
+
+    #[test]
+    fn toast_action_overlong_inline_reply_falls_back_to_composer() {
+        let (tx, shared, thread) = service_with_recording_sink();
+        let sink = FakeCommandSink::new();
+        set_command_sink(&shared, 0, sink.clone());
+        let long = "x".repeat(MAX_INLINE_REPLY_CHARS + 1);
+        let target = target_private(0, 777_000_123, 2_097_152);
+        tx.send((
+            0,
+            toast_action_input(target, ToastAction::InlineReply(long)),
+        ))
+        .unwrap();
+        wait_processed(&shared, 1, Duration::from_millis(2000));
+        // No command is sent; the chat opens with the composer focused.
+        assert!(sink.commands().is_empty());
+        assert_eq!(
+            pop_ui_request(&shared),
+            Some(UiRequest::OpenChat {
+                slot: 0,
+                chat_id: 777_000_123,
+                focus_composer: true,
+            })
+        );
+        drop(tx);
+        let _ = thread.join();
+    }
+
+    #[test]
+    fn toast_action_inline_reply_group_replies_to_message() {
+        let (tx, shared, thread) = service_with_recording_sink();
+        let sink = FakeCommandSink::new();
+        set_command_sink(&shared, 0, sink.clone());
+        let target = target_group(0, -1_001_234_567_890, 1_048_576, Some(9));
+        tx.send((
+            0,
+            toast_action_input(target, ToastAction::InlineReply("  hi there  ".to_string())),
+        ))
+        .unwrap();
+        wait_processed(&shared, 1, Duration::from_millis(2000));
+        let cmds = sink.commands();
+        assert_eq!(cmds.len(), 2);
+        let send: serde_json::Value = serde_json::from_str(&cmds[0]).expect("valid json");
+        assert_eq!(send["@type"], "sendMessage");
+        assert_eq!(send["chat_id"], -1_001_234_567_890i64);
+        assert_eq!(send["topic_id"]["@type"], "messageTopicForum");
+        assert_eq!(send["topic_id"]["forum_topic_id"], 9);
+        // A group reply always attaches the exact reply_to payload for the source
+        // message (never null).
+        assert_eq!(
+            send["reply_to"],
+            serde_json::json!({
+                "@type": "inputMessageReplyToMessage",
+                "message_id": 1_048_576,
+                "quote": null,
+                "checklist_task_id": 0,
+                "poll_option_id": "",
+            })
+        );
+        assert_eq!(send["input_message_content"]["@type"], "inputMessageText");
+        assert_eq!(
+            send["input_message_content"]["text"]["text"], "hi there",
+            "the reply is trimmed and sent verbatim"
+        );
+        // The reply marks the source message read, never parses markdown.
+        let view: serde_json::Value = serde_json::from_str(&cmds[1]).expect("valid json");
+        assert_eq!(view["@type"], "viewMessages");
+        assert_eq!(view["message_ids"][0], 1_048_576);
+        assert_eq!(
+            recorded_closes(&shared),
+            vec![coalesce_key("0", -1_001_234_567_890)]
+        );
+        assert_eq!(pop_ui_request(&shared), None);
+        drop(tx);
+        let _ = thread.join();
+    }
+
+    #[test]
+    fn toast_action_inline_reply_forum_topic_sets_topic_id() {
+        let (tx, shared, thread) = service_with_recording_sink();
+        let sink = FakeCommandSink::new();
+        set_command_sink(&shared, 0, sink.clone());
+        // A group message inside a forum topic routes the reply with topic_id set.
+        let target = target_group(0, -1_001_234_567_890, 1_048_576, Some(42));
+        tx.send((
+            0,
+            toast_action_input(target, ToastAction::InlineReply("hi".to_string())),
+        ))
+        .unwrap();
+        wait_processed(&shared, 1, Duration::from_millis(2000));
+        let cmds = sink.commands();
+        assert_eq!(cmds.len(), 2);
+        let send: serde_json::Value = serde_json::from_str(&cmds[0]).expect("valid json");
+        assert_eq!(send["topic_id"]["@type"], "messageTopicForum");
+        assert_eq!(send["topic_id"]["forum_topic_id"], 42);
+        assert_eq!(
+            send["reply_to"]["message_id"], 1_048_576,
+            "a forum reply still quotes the source message"
+        );
+        drop(tx);
+        let _ = thread.join();
+    }
+
+    #[test]
+    fn toast_action_inline_reply_private_omits_reply_to() {
+        let (tx, shared, thread) = service_with_recording_sink();
+        let sink = FakeCommandSink::new();
+        set_command_sink(&shared, 0, sink.clone());
+        let target = target_private(0, 777_000_123, 2_097_152);
+        tx.send((
+            0,
+            toast_action_input(target, ToastAction::InlineReply("hi".to_string())),
+        ))
+        .unwrap();
+        wait_processed(&shared, 1, Duration::from_millis(2000));
+        let cmds = sink.commands();
+        assert_eq!(cmds.len(), 2);
+        let send: serde_json::Value = serde_json::from_str(&cmds[0]).expect("valid json");
+        assert_eq!(send["chat_id"], 777_000_123);
+        assert_eq!(send["topic_id"], serde_json::Value::Null);
+        assert_eq!(send["reply_to"], serde_json::Value::Null);
+        drop(tx);
+        let _ = thread.join();
+    }
+
+    #[test]
+    fn toast_action_without_command_sink_sends_nothing() {
+        let (tx, shared, thread) = service_with_recording_sink();
+        // No command sink is registered for slot 0.
+        let target = target_private(0, 777_000_123, 2_097_152);
+        tx.send((0, toast_action_input(target, ToastAction::MarkRead)))
+            .unwrap();
+        wait_processed(&shared, 1, Duration::from_millis(2000));
+        // The close still happens; the command send is silently dropped.
+        assert_eq!(
+            recorded_closes(&shared),
+            vec![coalesce_key("0", 777_000_123)]
+        );
+        drop(tx);
+        let _ = thread.join();
+    }
+
+    #[test]
+    fn toast_action_forget_slot_removes_command_sink() {
+        let (tx, shared, thread) = service_with_recording_sink();
+        let sink = FakeCommandSink::new();
+        set_command_sink(&shared, 0, sink.clone());
+        tx.send((0, NotifyInput::ForgetSlot)).unwrap();
+        wait_processed(&shared, 1, Duration::from_millis(2000));
+        assert!(
+            lock(&shared.cmd_sinks).get(&0).is_none(),
+            "ForgetSlot must drop the slot command sink"
+        );
+        drop(tx);
+        let _ = thread.join();
+    }
+
+    #[test]
+    fn compose_toast_carries_target_on_keyword_alert() {
+        // A keyword-alert toast from a muted group routes to its chat with actions.
+        let privacy = privacy(true);
+        // "hi" in a muted group with an open unfocused slot -> a toast is composed.
+        let input = crate::telegram::desktop_notify::ToastInput {
+            slot: "0".to_string(),
+            chat_id: -1_001_234_567_890,
+            chat_title: "Group".to_string(),
+            sender_name: Some("Alice".to_string()),
+            text: "hi there".to_string(),
+            chat_hidden_locally: false,
+            keyword_alert: true,
+            show_preview: true,
+            target: target_group(0, -1_001_234_567_890, 1_048_576, Some(9)),
+        };
+        let req = crate::telegram::desktop_notify::compose_toast(&input, &privacy).expect("toast");
+        assert_eq!(
+            req.target,
+            Some(target_group(0, -1_001_234_567_890, 1_048_576, Some(9)))
+        );
+    }
+
+    #[test]
+    fn toast_target_carries_message_id_from_group() {
+        // A group notification with a small notification id (5) must route to the
+        // real message id (2097152), never to the notification id.
+        let prefs = prefs_with(Vec::new(), Vec::new());
+        let cache = SlotCache::default();
+        let slot = NotifySlot {
+            slot: 0,
+            notify_muted: false,
+            sound: Some("chime".to_string()),
+        };
+        let input = group_input_with_item(
+            -1_001_234_567_890,
+            NotificationGroupKind::Messages,
+            1,
+            item_with_message(5, 2_097_152),
+            vec![],
+        );
+        let decision = decide(
+            &input,
+            &cache,
+            &prefs,
+            &unfocused(),
+            slot,
+            &privacy(true),
+            Instant::now(),
+        );
+        let req = decision.toast.expect("an unmuted chat must toast");
+        let target = req.target.expect("a toast must carry a routing target");
+        assert_eq!(
+            target.message_id, 2_097_152,
+            "the toast must route to the message id, not the notification id"
+        );
+        assert_eq!(target.chat_id, -1_001_234_567_890);
     }
 }

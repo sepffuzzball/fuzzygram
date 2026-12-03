@@ -20,8 +20,11 @@
 //! [`CoalesceMap`] id map (pure), and the [`RecordingToasts`] fake.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::telegram::notify_service::{NotifyInput, NotifyTap};
 use crate::telegram::privacy_prefs::{NotificationRedaction, PrivacyPrefs};
 use crate::telegram::sfw::sfw_title;
 use crate::telegram::streamer::mask_phones_in_text;
@@ -44,6 +47,11 @@ const MAX_COALESCE_IDS: usize = 256;
 const RETRY_INTERVAL: Duration = Duration::from_secs(60);
 /// The bound on the queued toast requests between the UI thread and the worker.
 const QUEUE_CAPACITY: usize = 32;
+/// The maximum number of daemon notification ids retained for action routing
+/// (id -> ToastTarget), evicting the oldest entry when at the cap.
+const MAX_ACTION_IDS: usize = 256;
+/// The minimum number of queued D-Bus signals the listener thread buffers.
+const SIGNAL_QUEUE: Option<usize> = Some(16);
 
 /// The coalesce key format: `"{slot}:{chat_id}"`. A second notification for the
 /// same slot/chat replaces the earlier toast instead of stacking.
@@ -80,6 +88,42 @@ pub struct ToastInput {
     /// `show_preview`). `false` redacts the body (stricter of the two wins over
     /// any notification redaction) while leaving the summary intact.
     pub show_preview: bool,
+    /// The entity this toast routes to (account slot, chat, message). Used to
+    /// attach actions that open the chat, mark the message read or reply to it.
+    pub target: ToastTarget,
+}
+
+/// The entity a toast routes to, carried on every composed toast so the action
+/// worker can open the chat, mark the message read or reply to it from the
+/// background. Pure data; never a reference into a [`TgEvent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToastTarget {
+    /// The account slot the toast belongs to.
+    pub slot: u32,
+    /// The chat id.
+    pub chat_id: i64,
+    /// The message id the toast represents.
+    pub message_id: i64,
+    /// Whether the chat is a private (non-group) chat. Drives whether an inline
+    /// reply attaches `inputMessageReplyToMessage`.
+    pub is_private: bool,
+    /// The forum topic id, when the message is inside a forum topic.
+    pub topic: Option<i32>,
+}
+
+/// The daemon capabilities relevant to toast actions, queried once per
+/// connection via `GetCapabilities`. All fields fail closed: an unknown daemon
+/// defaults to no actions and no inline reply, while body markup still defaults
+/// to escaping (the safe default).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DaemonCaps {
+    /// The daemon advertises `body-markup`: the worker escapes `&`/`<`/`>` in
+    /// the body before sending.
+    pub body_markup_escape: bool,
+    /// The daemon advertises `actions` (clickable action buttons).
+    pub actions: bool,
+    /// The daemon advertises `inline-reply` (a text field on the toast).
+    pub inline_reply: bool,
 }
 
 /// A fully-composed toast ready to hand to a [`ToastSink`].
@@ -91,6 +135,9 @@ pub struct ToastRequest {
     pub summary: String,
     /// The notification body line.
     pub body: String,
+    /// The entity this toast routes to, when one is known; `None` yields no
+    /// actions (nothing to route).
+    pub target: Option<ToastTarget>,
 }
 
 /// A command to the toast worker: show a toast, or close the toast for a key.
@@ -159,7 +206,12 @@ pub fn compose_toast(input: &ToastInput, prefs: &PrivacyPrefs) -> Option<ToastRe
                 truncate_body(&line)
             }
         };
-        return Some(ToastRequest { key, summary, body });
+        return Some(ToastRequest {
+            key,
+            summary,
+            body,
+            target: Some(input.target),
+        });
     }
     let summary = if hide_sender {
         APP_NAME.to_string()
@@ -198,7 +250,12 @@ pub fn compose_toast(input: &ToastInput, prefs: &PrivacyPrefs) -> Option<ToastRe
         }
     };
 
-    Some(ToastRequest { key, summary, body })
+    Some(ToastRequest {
+        key,
+        summary,
+        body,
+        target: Some(input.target),
+    })
 }
 
 /// Escape `&`, `<` and `>` in `s` so a notification daemon that interprets body
@@ -262,6 +319,117 @@ fn truncate_body(s: &str) -> String {
     format!("{truncated}{ELLIPSIS}")
 }
 
+/// A resolved toast action, produced either by a ToastSink click (via the
+/// daemon `ActionInvoked` / `NotificationReplied` signals) or derived from an
+/// action key by the worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToastAction {
+    /// Open the chat (default action).
+    Open,
+    /// Mark the message as read and close the toast.
+    MarkRead,
+    /// Open the chat with the composer focused (non-inline reply fallback).
+    Reply,
+    /// Send an inline reply with the given text (and then mark read + close).
+    InlineReply(String),
+}
+
+/// A parsed toast signal, as emitted by the notification daemon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToastSignal {
+    /// An action button was clicked (`ActionInvoked`).
+    Action { id: u32, key: String },
+    /// An inline reply was submitted (`NotificationReplied`).
+    Replied { id: u32, text: String },
+    /// The toast was dismissed (`NotificationClosed`).
+    Closed { id: u32 },
+}
+
+/// The action buttons to attach to a toast, as `(action key, label)` pairs.
+///
+/// Only when the daemon advertises the `actions` capability *and* the toast has
+/// a routing target are any actions attached. The default action key is `default`
+/// (the freedesktop convention); the other keys are private to Fuzzygram. Pure
+/// and side-effect free.
+#[must_use]
+pub fn toast_actions(caps: &DaemonCaps, has_target: bool) -> Vec<(&'static str, &'static str)> {
+    if !caps.actions || !has_target {
+        return Vec::new();
+    }
+    // KDE shows the inline reply field only for the "inline-reply" action key;
+    // the "reply" key renders as a plain button. When the daemon advertises
+    // `inline-reply`, the third action must therefore use "inline-reply" so the
+    // text entry appears; otherwise fall back to a plain "reply" button.
+    if caps.inline_reply {
+        vec![
+            ("default", "Open"),
+            ("mark-read", "Mark as read"),
+            ("inline-reply", "Reply"),
+        ]
+    } else {
+        vec![
+            ("default", "Open"),
+            ("mark-read", "Mark as read"),
+            ("reply", "Reply"),
+        ]
+    }
+}
+
+/// The D-Bus hint pairs attached to a toast. Only the inline-reply hints are
+/// ever set, and only when the daemon advertises `inline-reply`. Pure and
+/// side-effect free.
+#[must_use]
+pub fn toast_hints(caps: &DaemonCaps) -> Vec<(&'static str, &'static str)> {
+    if !caps.inline_reply {
+        return Vec::new();
+    }
+    vec![
+        ("x-kde-reply-placeholder-text", "Type a reply..."),
+        ("x-kde-reply-submit-button-text", "Send"),
+    ]
+}
+
+/// Map a clicked action key to a [`ToastAction`]. The `inline-reply` key carries
+/// no action of its own: the daemon emits `NotificationReplied` with the text, and
+/// that is routed as an [`ToastAction::InlineReply`]. A plain `reply` button (the
+/// daemon lacking `inline-reply`) opens the chat with the composer focused.
+fn action_for_key(key: &str) -> Option<ToastAction> {
+    match key {
+        "default" => Some(ToastAction::Open),
+        "mark-read" => Some(ToastAction::MarkRead),
+        "reply" => Some(ToastAction::Reply),
+        "inline-reply" => None,
+        _ => None,
+    }
+}
+
+/// Parse a daemon toast signal into a [`ToastSignal`], or `None` when the member
+/// is not a toast signal or the body does not deserialize. Reads the member from
+/// the message header and deserializes the body straight into the typed tuple
+/// expected for that member, so a real (non-`v`) body is handled directly. Pure
+/// and side-effect free.
+#[must_use]
+pub fn parse_signal(msg: &zbus::Message) -> Option<ToastSignal> {
+    let header = msg.header();
+    let member = header.member().map(|m| m.as_str()).unwrap_or("");
+    let body = msg.body();
+    match member {
+        "ActionInvoked" => {
+            let (id, key): (u32, String) = body.deserialize().ok()?;
+            Some(ToastSignal::Action { id, key })
+        }
+        "NotificationReplied" => {
+            let (id, text): (u32, String) = body.deserialize().ok()?;
+            Some(ToastSignal::Replied { id, text })
+        }
+        "NotificationClosed" => {
+            let (id, _reason): (u32, u32) = body.deserialize().ok()?;
+            Some(ToastSignal::Closed { id })
+        }
+        _ => None,
+    }
+}
+
 /// The channel over which toast commands are handed to the worker.
 type ToastChannel = std::sync::mpsc::SyncSender<ToastCommand>;
 
@@ -317,6 +485,54 @@ impl CoalesceMap {
     }
 }
 
+/// A bounded, FIFO map of the last daemon notification id -> [`ToastTarget`].
+/// Used so a toast action signal (identified only by daemon id) can be routed to
+/// the toast's chat/message. Pure and testable without D-Bus.
+#[derive(Debug, Default)]
+struct TargetMap {
+    targets: HashMap<u32, ToastTarget>,
+    order: VecDeque<u32>,
+}
+
+impl TargetMap {
+    fn new() -> Self {
+        Self {
+            targets: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    /// The target for a daemon id, or `None` when unknown.
+    fn get(&self, id: u32) -> Option<ToastTarget> {
+        self.targets.get(&id).copied()
+    }
+
+    /// Record the target for `id`, evicting the oldest entry when the map would
+    /// exceed [`MAX_ACTION_IDS`].
+    fn insert(&mut self, id: u32, target: ToastTarget) {
+        if let std::collections::hash_map::Entry::Occupied(mut e) = self.targets.entry(id) {
+            e.insert(target);
+            return;
+        }
+        if self.targets.len() >= MAX_ACTION_IDS
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.targets.remove(&oldest);
+        }
+        self.targets.insert(id, target);
+        self.order.push_back(id);
+    }
+
+    /// Forget `id` (a toast was closed or dismissed).
+    fn remove(&mut self, id: u32) {
+        if self.targets.remove(&id).is_some()
+            && let Some(pos) = self.order.iter().position(|v| v == &id)
+        {
+            self.order.remove(pos);
+        }
+    }
+}
+
 /// A sink that raises a desktop toast.
 pub trait ToastSink: Send {
     /// Show `req`. Must not block the UI thread.
@@ -339,12 +555,26 @@ pub trait ToastSink: Send {
 /// only ever does a non-blocking `try_send` into a bounded channel.
 pub struct DbusToasts {
     sender: Option<ToastChannel>,
+    tap: Option<NotifyTap>,
 }
 
 impl DbusToasts {
     /// A sink with no worker thread yet; the worker is spawned on first show.
     pub fn new() -> Self {
-        Self { sender: None }
+        Self {
+            sender: None,
+            tap: None,
+        }
+    }
+
+    /// A sink wired to forward resolved toast actions back into the notification
+    /// service through `tap`.
+    #[must_use]
+    pub fn with_tap(tap: NotifyTap) -> Self {
+        Self {
+            sender: None,
+            tap: Some(tap),
+        }
     }
 
     /// Lazily spawn the background worker and open its send channel.
@@ -352,7 +582,8 @@ impl DbusToasts {
         if self.sender.is_none() {
             let (tx, rx) = std::sync::mpsc::sync_channel::<ToastCommand>(QUEUE_CAPACITY);
             self.sender = Some(tx);
-            std::thread::spawn(move || worker_loop(rx));
+            let tap = self.tap.clone();
+            std::thread::spawn(move || worker_loop(rx, tap));
         }
     }
 }
@@ -386,15 +617,23 @@ impl ToastSink for DbusToasts {
     }
 }
 
-/// The worker thread: drains commands, keeps one lazy connection, and coalesces
-/// by key. Never logs message content.
-fn worker_loop(rx: std::sync::mpsc::Receiver<ToastCommand>) {
+/// The worker thread: drains commands, keeps one lazy connection, coalesces by
+/// key, attaches actions/hints, and routes action signals back to the service.
+/// Never logs message content.
+fn worker_loop(rx: std::sync::mpsc::Receiver<ToastCommand>, tap: Option<NotifyTap>) {
     let mut conn: Option<zbus::blocking::Connection> = None;
-    // Cached `GetCapabilities` result for the live connection: whether the daemon
-    // advertises `body-markup`. Reset to `false` whenever the connection is
-    // dropped; it is re-fetched once on the next connect.
-    let mut body_markup = false;
+    // Cached `GetCapabilities` result for the live connection. Reset on a drop,
+    // and re-fetched once on the next connect.
+    let mut caps = DaemonCaps {
+        body_markup_escape: false,
+        actions: false,
+        inline_reply: false,
+    };
     let mut ids = CoalesceMap::new();
+    // The daemon-id -> target map is shared with the (single) signal-listener
+    // thread so a toast action can be routed back from a background signal.
+    let targets: Arc<Mutex<TargetMap>> = Arc::new(Mutex::new(TargetMap::new()));
+    let listener_running: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
     let mut last_failure: Option<Instant> = None;
     while let Ok(cmd) = rx.recv() {
         match cmd {
@@ -409,9 +648,12 @@ fn worker_loop(rx: std::sync::mpsc::Receiver<ToastCommand>) {
                     }
                     match zbus::blocking::Connection::session() {
                         Ok(c) => {
-                            body_markup = fetch_body_markup(&c);
+                            caps = fetch_caps(&c);
                             conn = Some(c);
                             last_failure = None;
+                            // Start the action-listener thread as soon as the daemon
+                            // advertises actions (it will not run otherwise).
+                            ensure_listener(&targets, &listener_running, tap.clone(), &caps);
                         }
                         Err(_) => {
                             log_once("desktop notifications unavailable");
@@ -422,19 +664,40 @@ fn worker_loop(rx: std::sync::mpsc::Receiver<ToastCommand>) {
                 }
                 let connection = conn.as_ref().expect("connection set above");
                 let replaces_id = ids.get(&req.key);
+                let has_target = req.target.is_some();
+                let actions = toast_actions(&caps, has_target);
+                let hints = toast_hints(&caps);
                 // The summary is plain text and never escaped; the body is escaped only
                 // when the daemon advertises `body-markup` (fail-closed default is to
                 // escape, so a literal `&`/`<`/`>` is never mis-rendered).
-                let body = body_for_server(&req.body, body_markup);
-                match notify_dbus(connection, replaces_id, &req.summary, &body) {
+                let body = body_for_server(&req.body, caps.body_markup_escape);
+                match notify_dbus(
+                    connection,
+                    replaces_id,
+                    &req.summary,
+                    &body,
+                    &actions,
+                    &hints,
+                ) {
                     Ok(id) => {
+                        // A replace drops the previous toast's routing entry.
+                        if replaces_id != 0 {
+                            lock(&targets).remove(replaces_id);
+                        }
                         ids.insert(req.key, id);
+                        if let Some(target) = req.target {
+                            lock(&targets).insert(id, target);
+                        }
                     }
                     Err(_) => {
                         log_once("desktop notification call failed");
                         last_failure = Some(Instant::now());
                         conn = None;
-                        body_markup = false;
+                        caps = DaemonCaps {
+                            body_markup_escape: false,
+                            actions: false,
+                            inline_reply: false,
+                        };
                     }
                 }
             }
@@ -445,12 +708,115 @@ fn worker_loop(rx: std::sync::mpsc::Receiver<ToastCommand>) {
                     let id = ids.get(&key);
                     if id != 0 {
                         let _ = close_notification_dbus(connection, id);
+                        lock(&targets).remove(id);
                     }
                 }
                 ids.remove(&key);
             }
         }
     }
+}
+
+/// A poison-safe lock helper for the worker's shared target map.
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Start the single toast-action listener thread, unless it is already running,
+/// the daemon lacks the `actions` capability, or there is no tap to route to.
+/// The `AtomicBool` flag is cleared by the listener thread when its iterator
+/// ends or errors, so a later call can restart it.
+fn ensure_listener(
+    targets: &Arc<Mutex<TargetMap>>,
+    listener_running: &Arc<AtomicBool>,
+    tap: Option<NotifyTap>,
+    caps: &DaemonCaps,
+) {
+    if !caps.actions {
+        return;
+    }
+    let Some(tap) = tap else {
+        return;
+    };
+    if listener_running.load(Ordering::SeqCst) {
+        return;
+    }
+    listener_running.store(true, Ordering::SeqCst);
+    let targets = targets.clone();
+    let listener_running = listener_running.clone();
+    std::thread::spawn(move || signal_listener(targets, tap, listener_running));
+}
+
+/// The action-listener thread: opens its own session connection, matches toast
+/// signals, and routes resolved actions back into the notification service. The
+/// `running` flag is cleared when the iterator ends or errors so the worker can
+/// restart it.
+fn signal_listener(targets: Arc<Mutex<TargetMap>>, tap: NotifyTap, running: Arc<AtomicBool>) {
+    let conn = match zbus::blocking::Connection::session() {
+        Ok(c) => c,
+        Err(_) => {
+            running.store(false, Ordering::SeqCst);
+            return;
+        }
+    };
+    // Match only the notification daemon's signals: the well-known sender name
+    // resolves to the daemon's unique owner, so any other process emitting a
+    // guessable `ActionInvoked`/`NotificationReplied` cannot spoof an action.
+    // A failed rule is handled (never panics): clear the running flag and return.
+    let built = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender(NOTIFY_BUS)
+        .and_then(|b| b.path(NOTIFY_PATH))
+        .and_then(|b| b.interface(NOTIFY_IFACE));
+    let rule = match built {
+        Ok(b) => b.build(),
+        Err(_) => {
+            running.store(false, Ordering::SeqCst);
+            return;
+        }
+    };
+    let iter = match zbus::blocking::MessageIterator::for_match_rule(rule, &conn, SIGNAL_QUEUE) {
+        Ok(iter) => iter,
+        Err(_) => {
+            running.store(false, Ordering::SeqCst);
+            return;
+        }
+    };
+    for res in iter {
+        let Ok(msg) = res else {
+            continue;
+        };
+        let Some(signal) = parse_signal(&msg) else {
+            continue;
+        };
+        match signal {
+            ToastSignal::Action { id, key } => {
+                let Some(target) = lock(&targets).get(id) else {
+                    continue;
+                };
+                let Some(action) = action_for_key(&key) else {
+                    continue;
+                };
+                let _ = tap.send((target.slot, NotifyInput::ToastAction { target, action }));
+            }
+            ToastSignal::Replied { id, text } => {
+                let Some(target) = lock(&targets).get(id) else {
+                    continue;
+                };
+                let _ = tap.send((
+                    target.slot,
+                    NotifyInput::ToastAction {
+                        target,
+                        action: ToastAction::InlineReply(text),
+                    },
+                ));
+            }
+            ToastSignal::Closed { id } => {
+                lock(&targets).remove(id);
+            }
+        }
+    }
+    running.store(false, Ordering::SeqCst);
 }
 
 /// Issue the freedesktop `CloseNotification` call for a daemon notification id.
@@ -465,11 +831,12 @@ fn close_notification_dbus(conn: &zbus::blocking::Connection, id: u32) -> zbus::
     Ok(())
 }
 
-/// Query the daemon's `GetCapabilities` once and report whether it advertises the
-/// `body-markup` capability. A failed call or a failed body is treated as
-/// markup-capable (`true`), because escaping is the safe default: it never lets a
-/// literal `&`/`<`/`>` be mis-rendered.
-fn fetch_body_markup(conn: &zbus::blocking::Connection) -> bool {
+/// Query the daemon's `GetCapabilities` once and report the capabilities relevant
+/// to toast actions. Fails closed: a failed call or body yields
+/// `body_markup_escape` true (escaping is the safe default so a literal
+/// `&`/`<`/`>` is never mis-rendered) and `actions`/`inline_reply` false (no
+/// clickable actions).
+fn fetch_caps(conn: &zbus::blocking::Connection) -> DaemonCaps {
     let Ok(reply) = conn.call_method(
         Some(NOTIFY_BUS),
         NOTIFY_PATH,
@@ -477,12 +844,24 @@ fn fetch_body_markup(conn: &zbus::blocking::Connection) -> bool {
         "GetCapabilities",
         &(),
     ) else {
-        return true;
+        return DaemonCaps {
+            body_markup_escape: true,
+            actions: false,
+            inline_reply: false,
+        };
     };
     let Ok(caps) = reply.body().deserialize::<Vec<String>>() else {
-        return true;
+        return DaemonCaps {
+            body_markup_escape: true,
+            actions: false,
+            inline_reply: false,
+        };
     };
-    caps.iter().any(|c| c == "body-markup")
+    DaemonCaps {
+        body_markup_escape: caps.iter().any(|c| c == "body-markup"),
+        actions: caps.iter().any(|c| c == "actions"),
+        inline_reply: caps.iter().any(|c| c == "inline-reply"),
+    }
 }
 
 /// Log a single, content-free line to stderr.
@@ -497,17 +876,28 @@ fn notify_dbus(
     replaces_id: u32,
     summary: &str,
     body: &str,
+    actions: &[(&'static str, &'static str)],
+    hints: &[(&str, &str)],
 ) -> zbus::Result<u32> {
-    let actions: Vec<&str> = Vec::new();
-    let hints: HashMap<&str, zbus::zvariant::Value> = HashMap::new();
+    // The freedesktop `actions` argument is a flat `as`: [key1, label1, ...].
+    let mut action_values: Vec<&str> = Vec::new();
+    for (key, label) in actions {
+        action_values.push(key);
+        action_values.push(label);
+    }
+    // Hints are `a{sv}`; the inline-reply hints carry a string value.
+    let mut hint_values: HashMap<&str, zbus::zvariant::Value> = HashMap::new();
+    for (key, value) in hints {
+        hint_values.insert(key, zbus::zvariant::Value::from(*value));
+    }
     let args = (
         APP_NAME,
         replaces_id,
         "", // app_icon
         summary,
         body,
-        &actions,
-        &hints,
+        &action_values,
+        &hint_values,
         -1i32, // expire_timeout: -1 means "server default", not "never expire"
     );
     let reply = conn.call_method(
@@ -570,6 +960,13 @@ mod tests {
             chat_hidden_locally: false,
             keyword_alert: false,
             show_preview: true,
+            target: ToastTarget {
+                slot: 0,
+                chat_id: 42,
+                message_id: 1048576,
+                is_private: true,
+                topic: None,
+            },
         }
     }
 
@@ -856,5 +1253,260 @@ mod tests {
         let prefs = prefs_with(true, true, false, NotificationRedaction::Off);
         let req = compose_toast(&input_with_keyword_alert(), &prefs).expect("toast");
         assert_eq!(req.summary, "Keyword alert: RLC");
+    }
+
+    #[test]
+    fn toast_request_carries_routing_target() {
+        let prefs = prefs_with(true, false, false, NotificationRedaction::Off);
+        let req = compose_toast(&input(), &prefs).expect("toast");
+        assert_eq!(
+            req.target,
+            Some(ToastTarget {
+                slot: 0,
+                chat_id: 42,
+                message_id: 1_048_576,
+                is_private: true,
+                topic: None,
+            })
+        );
+    }
+
+    #[test]
+    fn toast_actions_empty_without_actions_capability() {
+        let caps = DaemonCaps {
+            body_markup_escape: true,
+            actions: false,
+            inline_reply: false,
+        };
+        assert!(toast_actions(&caps, true).is_empty());
+    }
+
+    #[test]
+    fn toast_actions_empty_without_target() {
+        let caps = DaemonCaps {
+            body_markup_escape: true,
+            actions: true,
+            inline_reply: false,
+        };
+        assert!(toast_actions(&caps, false).is_empty());
+    }
+
+    #[test]
+    fn toast_actions_plain_reply_fallback() {
+        // Without `inline-reply`, the third action is a plain "reply" button.
+        let caps = DaemonCaps {
+            body_markup_escape: true,
+            actions: true,
+            inline_reply: false,
+        };
+        assert_eq!(
+            toast_actions(&caps, true),
+            vec![
+                ("default", "Open"),
+                ("mark-read", "Mark as read"),
+                ("reply", "Reply")
+            ]
+        );
+    }
+
+    #[test]
+    fn toast_actions_inline_reply_when_supported() {
+        // With `inline-reply`, the third action uses the "inline-reply" key so
+        // KDE presents the inline text field instead of a plain button.
+        let caps = DaemonCaps {
+            body_markup_escape: true,
+            actions: true,
+            inline_reply: true,
+        };
+        assert_eq!(
+            toast_actions(&caps, true),
+            vec![
+                ("default", "Open"),
+                ("mark-read", "Mark as read"),
+                ("inline-reply", "Reply")
+            ]
+        );
+    }
+
+    #[test]
+    fn toast_hints_empty_without_inline_reply() {
+        let caps = DaemonCaps {
+            body_markup_escape: true,
+            actions: true,
+            inline_reply: false,
+        };
+        assert!(toast_hints(&caps).is_empty());
+    }
+
+    #[test]
+    fn toast_hints_inline_reply_placeholder_and_submit() {
+        let caps = DaemonCaps {
+            body_markup_escape: true,
+            actions: true,
+            inline_reply: true,
+        };
+        assert_eq!(
+            toast_hints(&caps),
+            vec![
+                ("x-kde-reply-placeholder-text", "Type a reply..."),
+                ("x-kde-reply-submit-button-text", "Send"),
+            ]
+        );
+    }
+
+    /// Build a real `ActionInvoked`-style signal against the notification daemon's
+    /// path/interface, so the body's real signature (not a hand-built `Value`) is
+    /// exercised. `member` selects the signal; `body` is the typed payload.
+    fn signal<B>(member: &str, body: &B) -> zbus::Message
+    where
+        B: serde::Serialize + zbus::zvariant::DynamicType,
+    {
+        zbus::Message::signal(
+            "/org/freedesktop/Notifications",
+            "org.freedesktop.Notifications",
+            member,
+        )
+        .expect("valid signal args")
+        .build(body)
+        .expect("valid signal body")
+    }
+
+    #[test]
+    fn parse_signal_action_invoked() {
+        let msg = signal("ActionInvoked", &(41u32, "mark-read".to_string()));
+        assert_eq!(
+            parse_signal(&msg),
+            Some(ToastSignal::Action {
+                id: 41,
+                key: "mark-read".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn parse_signal_notification_replied() {
+        let msg = signal("NotificationReplied", &(41u32, "hello there".to_string()));
+        assert_eq!(
+            parse_signal(&msg),
+            Some(ToastSignal::Replied {
+                id: 41,
+                text: "hello there".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn parse_signal_closed() {
+        let msg = signal("NotificationClosed", &(42u32, 1u32));
+        assert_eq!(parse_signal(&msg), Some(ToastSignal::Closed { id: 42 }));
+    }
+
+    #[test]
+    fn parse_signal_unknown_member_none() {
+        let msg = signal("NameOwnerChanged", &(41u32, "mark-read".to_string()));
+        assert_eq!(parse_signal(&msg), None);
+    }
+
+    #[test]
+    fn parse_signal_wrong_signature_none() {
+        // A real body with the wrong signature for the member is rejected, not
+        // misinterpreted: `ActionInvoked` expects (u32, String) but carries
+        // (u32, u32), so the signal is skipped.
+        let msg = signal("ActionInvoked", &(41u32, 0u32));
+        assert_eq!(parse_signal(&msg), None);
+    }
+
+    #[test]
+    fn action_map_ignores_unknown_daemon_id() {
+        let mut map = TargetMap::new();
+        let target = ToastTarget {
+            slot: 0,
+            chat_id: -1001234567890,
+            message_id: 1_048_576,
+            is_private: false,
+            topic: None,
+        };
+        map.insert(41, target);
+        // A spoofed or stale id that was never registered yields nothing.
+        assert!(map.get(99).is_none());
+        assert!(map.get(41).is_some());
+    }
+
+    #[test]
+    fn action_map_coalesced_replace_keeps_newest_target() {
+        let mut map = TargetMap::new();
+        let first = ToastTarget {
+            slot: 0,
+            chat_id: -1001234567890,
+            message_id: 1_048_576,
+            is_private: false,
+            topic: None,
+        };
+        let newest = ToastTarget {
+            slot: 0,
+            chat_id: -1001234567890,
+            message_id: 2_097_152,
+            is_private: false,
+            topic: Some(9),
+        };
+        // A toast replaced (coalesced) under the same daemon id keeps only the
+        // newest target; the old one is never routed.
+        map.insert(41, first);
+        map.insert(41, newest);
+        assert_eq!(map.get(41), Some(newest));
+        assert_eq!(map.targets.len(), 1);
+    }
+
+    #[test]
+    fn target_map_stays_bounded_at_256() {
+        let mut map = TargetMap::new();
+        for id in 0..(MAX_ACTION_IDS as u32 + 10) {
+            map.insert(
+                id,
+                ToastTarget {
+                    slot: 0,
+                    chat_id: -1001234567890,
+                    message_id: 1_048_576,
+                    is_private: false,
+                    topic: None,
+                },
+            );
+        }
+        assert_eq!(map.targets.len(), MAX_ACTION_IDS);
+        // The oldest 10 ids were evicted; the newest 256 remain.
+        for id in 0..10 {
+            assert!(map.get(id).is_none(), "id {id} should be evicted");
+        }
+        for id in 10..(MAX_ACTION_IDS as u32 + 10) {
+            assert!(map.get(id).is_some(), "id {id} should be retained");
+        }
+    }
+
+    #[test]
+    fn target_map_remove_forgets_id() {
+        let mut map = TargetMap::new();
+        let target = ToastTarget {
+            slot: 0,
+            chat_id: -1001234567890,
+            message_id: 1_048_576,
+            is_private: false,
+            topic: None,
+        };
+        map.insert(41, target);
+        assert_eq!(map.get(41), Some(target));
+        map.remove(41);
+        assert!(map.get(41).is_none());
+    }
+
+    #[test]
+    fn action_for_key_ignores_inline_reply_click() {
+        // `inline-reply` is a field: clicking it carries no action of its own (the
+        // text arrives via `NotificationReplied`). A plain `reply` button (no
+        // inline-reply support) opens the chat with the composer focused.
+        assert_eq!(action_for_key("inline-reply"), None);
+        assert_eq!(action_for_key("reply"), Some(ToastAction::Reply));
+        assert_eq!(action_for_key("default"), Some(ToastAction::Open));
+        assert_eq!(action_for_key("mark-read"), Some(ToastAction::MarkRead));
+        assert_eq!(action_for_key("unknown"), None);
     }
 }
