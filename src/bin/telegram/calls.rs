@@ -43,6 +43,22 @@ pub fn calls_extra(seq: u64) -> String {
     format!("{EXTRA_PREFIX}{seq}")
 }
 
+/// `@extra` prefix for correlated group-video-chat (group call) requests. It is
+/// deliberately disjoint from every other lane tag (see the parse.rs prefix
+/// disjointness tests), and in particular it is never a prefix of, nor prefixed
+/// by, the 1:1 `fzvc` call lane.
+pub const GROUP_EXTRA_PREFIX: &str = "fzvg";
+
+/// Whether an `@extra` belongs to this module's correlated group call requests.
+pub fn is_group_extra(extra: &str) -> bool {
+    extra.starts_with(GROUP_EXTRA_PREFIX)
+}
+
+/// Build a fresh `@extra` token for a group call request.
+pub fn group_extra(seq: u64) -> String {
+    format!("{GROUP_EXTRA_PREFIX}{seq}")
+}
+
 /// WebRTC library versions advertised in `callProtocol` when the engine is not
 /// loaded yet. The real NTgCalls reported exactly these on the v3.0.7 spike;
 /// they are the fallback only because a lazy engine may not be loaded at the
@@ -149,9 +165,20 @@ pub enum CallOp {
     SkipExchange,
     ConnectP2p,
     SendSignaling,
-    SetMute { muted: bool },
-    SetCamera { on: bool },
+    SetMute {
+        muted: bool,
+    },
+    SetCamera {
+        on: bool,
+    },
     Stop,
+    /// Create a group call room (the NTgCalls counterpart of `createVideoChat` /
+    /// the join-payload generation). The worker delivers the join payload through
+    /// a [`CallEngineEvent::GroupPayload`] event before the command outcome.
+    CreateGroup,
+    /// Connect the already-joined group call transport using the server's join
+    /// response (the string TDLib returned for `joinVideoChat`).
+    ConnectGroup,
 }
 
 impl CallOp {
@@ -183,6 +210,10 @@ pub enum CallEngineEvent {
     CommandDone { op: CallOp },
     /// An engine command failed on the worker thread. The UI always fails the call.
     CommandFailed { op: CallOp },
+    /// The library produced a group call join payload for `chat_id` (from
+    /// `ntg_create_call`). The session hands this payload to TDLib in
+    /// `joinVideoChat`; its `ssrc` becomes `audio_source_id`.
+    GroupPayload { chat_id: i64, payload: String },
 }
 
 /// A TDLib `callServer` relay server, translated into the engine input. Never
@@ -235,6 +266,17 @@ pub trait CallEngine: Send {
     /// Mute/unmute the microphone. The resulting state is reported asynchronously
     /// via `CommandDone(SetMute { muted })`, so it carries no return value.
     fn set_mute(&self, user_id: i64, muted: bool) -> Result<(), CallError>;
+    /// Create a group call room (the NTgCalls counterpart of `createVideoChat` /
+    /// join-payload generation). The join payload is delivered asynchronously via
+    /// a [`CallEngineEvent::GroupPayload`] event; the command outcome is reported
+    /// as `CommandDone(CreateGroup)` / `CommandFailed(CreateGroup)`. `chat_id` is
+    /// the connection key NTgCalls uses for group calls (negative for chats).
+    fn create_group(&self, chat_id: i64) -> Result<(), CallError>;
+    /// Connect the group call transport using the server's join response (the
+    /// string TDLib returned for `joinVideoChat`). The resulting connection state
+    /// is reported asynchronously via the connection-change event; the command
+    /// outcome is reported as `CommandDone(ConnectGroup)` / `CommandFailed(ConnectGroup)`.
+    fn connect_group(&self, chat_id: i64, response: &str) -> Result<(), CallError>;
     /// Stop the call transport (fire-and-forget; never fails the call).
     fn stop(&self, user_id: i64) -> Result<(), CallError>;
     /// Pop the next pending engine event, or `None` when nothing is pending.
@@ -338,6 +380,124 @@ pub fn send_call_signaling_request(call_id: i32, data: &[u8], extra: &str) -> St
         "@type": "sendCallSignalingData",
         "call_id": call_id,
         "data": encoded,
+        "@extra": extra,
+    })
+    .to_string()
+}
+
+// ---------------------------------------------------------------- group call request builders
+
+/// The `audio_source_id` from an NTgCalls group join payload. This must equal
+/// the `ssrc` value the library embedded in the payload (the spike verified
+/// `audio_source_id = payload.ssrc`). Parsing fails closed to `0` on a
+/// malformed/absent `ssrc`, so a join never panics over a bad payload.
+pub fn parse_group_audio_source_id(payload: &str) -> i32 {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(payload) else {
+        return 0;
+    };
+    v.get("ssrc")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0) as i32
+}
+
+/// Build a `createVideoChat` request (create a video chat bound to a chat).
+/// `title` is empty to use the chat title; the call starts immediately.
+pub fn create_video_chat_request(chat_id: i64, title: &str, extra: &str) -> String {
+    serde_json::json!({
+        "@type": "createVideoChat",
+        "chat_id": chat_id,
+        "title": title,
+        "start_date": 0,
+        "is_rtmp_stream": false,
+        "@extra": extra,
+    })
+    .to_string()
+}
+
+/// Build a `joinVideoChat` request. `participant_user_id` is the current user's
+/// id (the call is joined as that user); `audio_source_id` is the `ssrc` from
+/// the NTgCalls join payload, and `payload` is that same payload string. Both
+/// are handed to TDLib verbatim in `groupCallJoinParameters`, which is exactly
+/// what NTgCalls consumes later via `ntg_connect`.
+pub fn join_video_chat_request(
+    group_call_id: i32,
+    participant_user_id: i64,
+    audio_source_id: i32,
+    payload: &str,
+    is_muted: bool,
+    extra: &str,
+) -> String {
+    serde_json::json!({
+        "@type": "joinVideoChat",
+        "group_call_id": group_call_id,
+        "participant_id": {
+            "@type": "messageSenderUser",
+            "user_id": participant_user_id,
+        },
+        "join_parameters": {
+            "@type": "groupCallJoinParameters",
+            "audio_source_id": audio_source_id,
+            "payload": payload,
+            "is_muted": is_muted,
+            "is_my_video_enabled": false,
+        },
+        "invite_hash": "",
+        "@extra": extra,
+    })
+    .to_string()
+}
+
+/// Build a `toggleGroupCallParticipantIsMuted` request for the current user
+/// (`participant_user_id`). Mute state for self is deliberately toggled in both
+/// the engine and TDLib (the engine is the source of truth for the UI, but the
+/// server must be told too).
+pub fn toggle_group_participant_muted_request(
+    group_call_id: i32,
+    participant_user_id: i64,
+    is_muted: bool,
+    extra: &str,
+) -> String {
+    serde_json::json!({
+        "@type": "toggleGroupCallParticipantIsMuted",
+        "group_call_id": group_call_id,
+        "participant_id": {
+            "@type": "messageSenderUser",
+            "user_id": participant_user_id,
+        },
+        "is_muted": is_muted,
+        "@extra": extra,
+    })
+    .to_string()
+}
+
+/// Build a `leaveGroupCall` request.
+pub fn leave_group_call_request(group_call_id: i32, extra: &str) -> String {
+    serde_json::json!({
+        "@type": "leaveGroupCall",
+        "group_call_id": group_call_id,
+        "@extra": extra,
+    })
+    .to_string()
+}
+
+/// Build an `endGroupCall` request.
+pub fn end_group_call_request(group_call_id: i32, extra: &str) -> String {
+    serde_json::json!({
+        "@type": "endGroupCall",
+        "group_call_id": group_call_id,
+        "@extra": extra,
+    })
+    .to_string()
+}
+
+/// Build a `loadGroupCallParticipants` request. Asking TDLib to load the
+/// participant list surfaces the rows through `updateGroupCallParticipant`
+/// (never through a single reply), so the reply only needs to be correlated.
+pub fn load_group_call_participants_request(group_call_id: i32, limit: i32, extra: &str) -> String {
+    serde_json::json!({
+        "@type": "loadGroupCallParticipants",
+        "group_call_id": group_call_id,
+        "limit": limit,
         "@extra": extra,
     })
     .to_string()
@@ -611,6 +771,13 @@ enum Command {
         user_id: i64,
         on: bool,
     },
+    CreateGroup {
+        chat_id: i64,
+    },
+    ConnectGroup {
+        chat_id: i64,
+        response: String,
+    },
     Stop {
         user_id: i64,
     },
@@ -766,6 +933,15 @@ impl CallEngine for NtgcallsEngine {
     }
     fn set_mute(&self, user_id: i64, muted: bool) -> Result<(), CallError> {
         self.dispatch(Command::SetMute { user_id, muted })
+    }
+    fn create_group(&self, chat_id: i64) -> Result<(), CallError> {
+        self.dispatch(Command::CreateGroup { chat_id })
+    }
+    fn connect_group(&self, chat_id: i64, response: &str) -> Result<(), CallError> {
+        self.dispatch(Command::ConnectGroup {
+            chat_id,
+            response: response.to_string(),
+        })
     }
     fn stop(&self, user_id: i64) -> Result<(), CallError> {
         self.dispatch(Command::Stop { user_id })
@@ -1078,6 +1254,28 @@ fn worker_loop(
                 };
                 emit_cmd_result(&events_tx, CallOp::SetCamera { on }, result);
             }
+            Command::CreateGroup { chat_id } => {
+                // The library returns the join payload directly (it is the NTgCalls
+                // counterpart of the join-payload generation). Deliver the payload
+                // as an event so the session can hand it to `joinVideoChat`, then
+                // report the command outcome.
+                let result: Result<(), CallError> = match calls.create_group_call(chat_id) {
+                    Ok(payload) => {
+                        let _ = events_tx.send(CallEngineEvent::GroupPayload { chat_id, payload });
+                        Ok(())
+                    }
+                    Err(e) => Err(CallError::new(e)),
+                };
+                emit_cmd_result(&events_tx, CallOp::CreateGroup, result);
+            }
+            Command::ConnectGroup { chat_id, response } => {
+                // `ntg_connect` consumes the server's join response string. The
+                // `is_presentation` flag is always false for the voice lane.
+                let result = calls
+                    .connect(chat_id, &response, false)
+                    .map_err(CallError::new);
+                emit_cmd_result(&events_tx, CallOp::ConnectGroup, result);
+            }
             Command::Stop { user_id } => {
                 let result = calls.stop(user_id).map_err(CallError::new);
                 emit_cmd_result(&events_tx, CallOp::Stop, result);
@@ -1144,8 +1342,23 @@ pub enum FakeOp {
         user_id: i64,
         on: bool,
     },
+    CreateGroup {
+        chat_id: i64,
+    },
+    ConnectGroup {
+        chat_id: i64,
+        /// The server's join response text handed verbatim to `ntg_connect`.
+        response: String,
+    },
     Stop(i64),
 }
+
+/// The join payload injected by [`FakeCallEngine::create_group`]. It is a real
+/// JSON NTgCalls join payload so the session's `audio_source_id = payload.ssrc`
+/// derivation is exercised end to end (never a placeholder string).
+#[cfg(test)]
+pub(crate) const FAKE_GROUP_PAYLOAD: &str =
+    r#"{"ufrag":"u","pwd":"p","fingerprints":[],"ssrc":12345,"ssrc-groups":[]}"#;
 
 #[cfg(test)]
 impl FakeCallEngine {
@@ -1294,6 +1507,34 @@ impl CallEngine for FakeCallEngine {
             self.events.lock().unwrap().push_back(event);
         }
         result
+    }
+    fn create_group(&self, chat_id: i64) -> Result<(), CallError> {
+        let result = self.record(FakeOp::CreateGroup { chat_id });
+        // The real engine emits a GroupPayload event before the command outcome; the
+        // fake mirrors that so the session join flow can be exercised headlessly.
+        // With acks held back, the test injects its own GroupPayload/outcome. The fake
+        // payload is a real JSON join payload carrying a fixed `ssrc`, so the session's
+        // `audio_source_id` derivation (payload.ssrc) is exercised end to end.
+        if self.ack && result.is_ok() {
+            self.events
+                .lock()
+                .unwrap()
+                .push_back(CallEngineEvent::GroupPayload {
+                    chat_id,
+                    payload: FAKE_GROUP_PAYLOAD.to_string(),
+                });
+        }
+        self.ack_outcome(CallOp::CreateGroup, &result);
+        result
+    }
+    fn connect_group(&self, chat_id: i64, response: &str) -> Result<(), CallError> {
+        self.run(
+            CallOp::ConnectGroup,
+            FakeOp::ConnectGroup {
+                chat_id,
+                response: response.to_string(),
+            },
+        )
     }
     fn stop(&self, user_id: i64) -> Result<(), CallError> {
         self.run(CallOp::Stop, FakeOp::Stop(user_id))
@@ -1581,5 +1822,102 @@ mod tests {
         assert!(remote.is_some());
         assert!(guard.remote.is_none());
         assert!(guard.self_view.is_none());
+    }
+
+    #[test]
+    fn fake_engine_group_call_records_ops_and_emits_payload() {
+        let engine = FakeCallEngine::new();
+        // With acks on (default), create_group records the op, emits the GroupPayload
+        // event, and then emits the command outcome.
+        engine.create_group(-1005).unwrap();
+        let records = engine.records();
+        assert_eq!(records, vec![FakeOp::CreateGroup { chat_id: -1005 }]);
+        let first = engine
+            .try_next_event()
+            .expect("a GroupPayload event must be emitted");
+        match first {
+            CallEngineEvent::GroupPayload { chat_id, payload } => {
+                assert_eq!(chat_id, -1005);
+                assert_eq!(
+                    payload, FAKE_GROUP_PAYLOAD,
+                    "the fake injects the JSON payload"
+                );
+            }
+            other => panic!("expected GroupPayload, got {other:?}"),
+        }
+        // The command outcome follows the payload so a caller always gets the payload first.
+        let second = engine
+            .try_next_event()
+            .expect("a command outcome must be emitted");
+        assert!(matches!(
+            second,
+            CallEngineEvent::CommandDone {
+                op: CallOp::CreateGroup
+            }
+        ));
+        assert_eq!(engine.try_next_event(), None);
+
+        // connect_group records the op (with the server join response text, verbatim) and
+        // reports the outcome; the response is what gets handed to ntg_connect.
+        engine.records_handle().lock().unwrap().clear();
+        engine.connect_group(-1005, "{\"ufrag\":\"x\"}").unwrap();
+        assert_eq!(
+            engine.records(),
+            vec![FakeOp::ConnectGroup {
+                chat_id: -1005,
+                response: "{\"ufrag\":\"x\"}".to_string(),
+            }]
+        );
+        assert!(matches!(
+            engine.try_next_event(),
+            Some(CallEngineEvent::CommandDone {
+                op: CallOp::ConnectGroup
+            })
+        ));
+    }
+
+    #[test]
+    fn fake_engine_holding_back_acks_injects_group_payload() {
+        let mut engine = FakeCallEngine::new();
+        engine.set_ack(false);
+        // With acks held back, create_group still records the op but emits no GroupPayload
+        // (a test injects its own), so the session join flow can be driven manually.
+        engine.create_group(-7).unwrap();
+        assert_eq!(engine.records(), vec![FakeOp::CreateGroup { chat_id: -7 }]);
+        assert_eq!(engine.try_next_event(), None);
+        // The test injects the payload and its own outcome.
+        engine.push_event(CallEngineEvent::GroupPayload {
+            chat_id: -7,
+            payload: "{\"ssrc\":123}".to_string(),
+        });
+        assert!(matches!(
+            engine.try_next_event(),
+            Some(CallEngineEvent::GroupPayload { chat_id: -7, .. })
+        ));
+        assert_eq!(engine.try_next_event(), None);
+    }
+
+    #[test]
+    fn group_extra_prefix_is_disjoint_and_correlates() {
+        // `fzvg` is never a prefix of, nor prefixed by, the 1:1 `fzvc` call lane (the two
+        // names share the `fzv` stem but are each length 4), so a group reply can never be
+        // misclaimed by the 1:1 lane, nor vice versa. Full disjointness against every lane
+        // is asserted in the parse.rs prefix tests; here we pin the 1:1/group pair.
+        assert!(
+            !is_group_extra("fzvc0"),
+            "a 1:1 call extra must not be a group extra"
+        );
+        assert!(
+            !is_calls_extra("fzvg0"),
+            "a group extra must not be a 1:1 call extra"
+        );
+        assert!(is_group_extra("fzvg0"));
+        assert!(!is_calls_extra("fzvg0"));
+        assert!(is_calls_extra("fzvc0"));
+        let e1 = group_extra(3);
+        let e2 = group_extra(4);
+        assert_ne!(e1, e2, "group extras must be monotonic-unique");
+        assert!(e1.starts_with(GROUP_EXTRA_PREFIX) && e2.starts_with(GROUP_EXTRA_PREFIX));
+        assert!(e1.starts_with("fzvg") && e2.starts_with("fzvg"));
     }
 }

@@ -6408,6 +6408,7 @@ mod tests {
             permissions: ChatPermissions::default(),
             message_auto_delete_time: None,
             notification_settings: Some(muted_chat_settings()),
+            video_chat: None,
             positions: Vec::new(),
         })));
     }

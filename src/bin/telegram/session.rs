@@ -59,9 +59,10 @@ use crate::telegram::mini_app_runtime::{self, MiniAppRuntime, RuntimeEvent, Runt
 use crate::telegram::mini_apps::{self, MiniApps};
 use crate::telegram::model::{
     ActionPhase, AuthState, CallDiscardReason, CallInfo, CallReady, CallState, ChatInfo, ChatKind,
-    ChatPermissions, ChatUpdate, ConnectionState, ContentKind, DeleteState, EditState, Message,
-    MessageAction, RasterPreviewRef, ReplyResult, ReplyTarget, SearchReply, TgEvent, TimelineMedia,
-    UserInfo, UserKind,
+    ChatPermissions, ChatUpdate, ConnectionState, ContentKind, DeleteState, EditState,
+    GroupCallInfo, GroupCallParticipantUpdate, Message, MessageAction, ParticipantSender,
+    RasterPreviewRef, ReplyResult, ReplyTarget, SearchReply, TgEvent, TimelineMedia, UserInfo,
+    UserKind,
 };
 use crate::telegram::msg_time;
 use crate::telegram::ntgcalls;
@@ -2346,6 +2347,14 @@ const FORWARD_NOTICE_TTL: Duration = Duration::from_secs(4);
 /// screen capture is normally answered within a frame or two, so 5 s is generous;
 /// the timeout never logs a path or a message id.
 const SCREENSHOT_PENDING_TTL: Duration = Duration::from_secs(5);
+/// How long a pending group-video-chat join step (room creation, joinVideoChat, or
+/// ntg_connect) may wait before the window is failed and reset. Generous, but bounded:
+/// the UI thread never blocks, and a hung NTgCalls/TDLib step never leaves the window
+/// stuck (the same principle as the 1:1 call command guard).
+const GROUP_JOIN_TIMEOUT: Duration = Duration::from_secs(10);
+/// The maximum number of participant rows rendered in the group-call window; beyond this a
+/// single "and N more" line is shown instead of an unbounded list.
+const GROUP_PARTICIPANT_CAP: usize = 100;
 /// Whether a direct-forward/reminder notice with expiry `till` is still visible at `now`.
 /// Pure so it can be tested deterministically with injected time.
 fn notice_visible(till: Instant, now: Instant) -> bool {
@@ -2669,6 +2678,60 @@ impl StoryArchive {
     fn last_story_id(&self) -> Option<i32> {
         self.rows.last().map(|s| s.id)
     }
+}
+
+/// The phase of a group-video-chat (group call) join window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GroupCallPhase {
+    /// The NTgCalls room is being created (awaiting the join payload).
+    Creating,
+    /// `joinVideoChat` was sent; awaiting the server's join response.
+    Joining,
+    /// The transport is being connected (`ntg_connect`); awaiting the connection.
+    Connecting,
+    /// The call is established; the participant list is live.
+    Live,
+}
+
+/// One participant row in the group-call window. The sender is never logged as a
+/// raw id (the UI looks up a display name from `state.users`/`state.chats`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GroupCallRow {
+    sender: ParticipantSender,
+    is_current_user: bool,
+    speaking: bool,
+    muted_for_all: bool,
+    can_unmute_self: bool,
+    hand_raised: bool,
+    order: i64,
+}
+
+/// The live state of the single group-video-chat the session is joining or has
+/// joined. Only one group call is ever active at a time.
+struct GroupCallState {
+    chat_id: i64,
+    group_call_id: i32,
+    title: String,
+    can_be_managed: bool,
+    is_joined: bool,
+    need_rejoin: bool,
+    phase: GroupCallPhase,
+    participants: Vec<GroupCallRow>,
+    /// Whether the local microphone is muted (engine-confirmed).
+    muted: bool,
+    /// Whether the server reports the current user muted for all (admin-muted).
+    muted_by_admin: bool,
+    /// Whether the current user may unmute themselves (from the self participant row). When
+    /// the admin muted them and they cannot unmute, the "Unmute" button is hidden.
+    can_unmute_self: bool,
+    /// The deadline past which a pending join step is failed (10 s guard).
+    join_deadline: Option<Instant>,
+    /// The NTgCalls join payload, buffered until the server-assigned `group_call_id` (or,
+    /// if the id arrives first, until this payload does). Sent verbatim to `joinVideoChat`.
+    pending_payload: Option<String>,
+    /// The `@extra` of the in-flight `joinVideoChat` request, used to correlate the server
+    /// join response (`groupCallText`) back to this call. `None` while nothing is in flight.
+    join_extra: Option<String>,
 }
 
 /// A full connected session: the client plus UI-managed state.
@@ -3656,6 +3719,20 @@ pub struct TelegramSession {
     call_remote_tex: Option<egui::TextureHandle>,
     /// The egui texture holding the most recent self-camera capture frame (the local preview).
     call_self_tex: Option<egui::TextureHandle>,
+    /// The single group-video-chat (group call) the session is joining or has
+    /// joined, or `None` when no group call is active. At most one is ever
+    /// tracked; joining a new one replaces it.
+    group_call: Option<GroupCallState>,
+    /// A `createVideoChat` request awaiting its `groupCallId` reply, as
+    /// `(chat_id, `@extra`)`. Cleared once the id arrives (the join flow takes
+    /// over). `None` while no start is pending.
+    group_pending_start: Option<(i64, String)>,
+    /// The monotonic counter for `fzvg`-prefixed group-call correlation tokens.
+    group_extra_next: u64,
+    /// Every `fzvg` `@extra` issued by the current group video chat, so a reply (or late
+    /// error) can be matched to this call and a reply for a call that already ended shows
+    /// nothing. Cleared whenever the group call ends.
+    group_extras: Vec<String>,
 }
 /// Whether the session can currently accept media into the composer drop target
 /// (authenticated + a writable chat is selected).
@@ -4080,6 +4157,10 @@ impl TelegramSession {
             call_camera_off_reason: None,
             call_remote_tex: None,
             call_self_tex: None,
+            group_call: None,
+            group_pending_start: None,
+            group_extra_next: 0,
+            group_extras: Vec::new(),
         }
     }
     /// Set the resolved visual palette used by the chat UI (called each frame by the shell).
@@ -5502,6 +5583,8 @@ impl TelegramSession {
                 // An active 1:1 call belongs to the lost account: discard it best-effort
                 // and stop the engine so no transport leaks into the next account.
                 self.discard_active_call();
+                // The same for an active group video chat (it belongs to the lost account too).
+                self.reset_group_call();
             }
             self.forward_recent.clear();
             self.saved_chat_pending = None;
@@ -9968,6 +10051,8 @@ impl TelegramSession {
                     // An active 1:1 call belongs to the lost session: discard it and stop
                     // the engine (best effort) so nothing leaks into the next epoch.
                     self.discard_active_call();
+                    // An active group video chat belongs to the lost session too: reset it.
+                    self.reset_group_call();
                     // Sign-in / proxy / active-sessions are account-scoped: reset the
                     // controllers' auth flags (via set_auth_not_ready above) and drop any
                     // ephemeral UI state (a half-typed proxy form or custom TTL) and a stale
@@ -10703,6 +10788,12 @@ impl TelegramSession {
             // Peer-to-peer signaling bytes from the peer (`updateNewCallSignalingData`):
             // feed them to the media engine so it can negotiate the transport.
             TgEvent::CallSignaling(sig) => self.apply_call_signaling(sig),
+            // A group call state change (`updateGroupCall`): advance the group video
+            // chat window (or end it when the call becomes inactive while joined).
+            TgEvent::GroupCall(info) => self.apply_group_call(*info),
+            // A group call participant state change (`updateGroupCallParticipant`):
+            // update the live participant list (never the raw server text).
+            TgEvent::GroupCallParticipant(p) => self.apply_group_participant(&p),
             // A YouTube player handoff reply (currently unused by the controller, which
             // drives the player entirely via its own process stdout; kept for symmetry).
             TgEvent::YouTube(_raw) => {}
@@ -11106,7 +11197,9 @@ impl TelegramSession {
     /// call already active, a private (non-secret) chat, not Saved Messages, and a peer
     /// that is a real user (not a bot).
     fn call_button_eligible(&self, chat_id: i64) -> bool {
-        if !self.calls.available() || self.calls.is_active() {
+        // A 1:1 call is hidden while another 1:1 call OR a group video chat is
+        // active (only one conversation call may be up at a time).
+        if !self.calls.available() || self.calls.is_active() || self.group_call.is_some() {
             return false;
         }
         let Some(chat) = self.state.chats.get(&chat_id) else {
@@ -11279,7 +11372,17 @@ impl TelegramSession {
         self.clear_call_cmd(op);
         match op {
             calls::CallOp::SetMute { muted } => {
-                if matches!(self.calls.lifecycle(), calls::Lifecycle::Live { .. }) {
+                // A SetMute ack belongs to whichever conversation call issued it. Only one
+                // is ever active at a time, so the presence of a group call decides routing:
+                // it goes to the group window (flipping `muted` only while live) and never
+                // touches a 1:1 lifecycle; otherwise it is the 1:1 path.
+                if self.group_call.is_some() {
+                    if let Some(gc) = self.group_call.as_mut()
+                        && matches!(gc.phase, GroupCallPhase::Live)
+                    {
+                        gc.muted = muted;
+                    }
+                } else if matches!(self.calls.lifecycle(), calls::Lifecycle::Live { .. }) {
                     self.calls.set_muted(muted);
                 }
             }
@@ -11287,6 +11390,8 @@ impl TelegramSession {
                 self.call_camera_on = on;
                 self.call_camera_off_reason = None;
             }
+            // `CreateGroup`/`ConnectGroup` outcomes carry no extra state here: the join flow
+            // is advanced by the `GroupPayload`/`Connection` events, not by the ack.
             _ => {}
         }
     }
@@ -11297,10 +11402,27 @@ impl TelegramSession {
     /// command failure ends the call (never leaves it stuck).
     fn on_call_command_failed(&mut self, op: calls::CallOp) {
         self.clear_call_cmd(op);
-        if let calls::CallOp::SetCamera { on: _ } = op {
-            self.call_camera_on = false;
-            self.call_camera_off_reason = Some("Camera unavailable".to_string());
-            return;
+        match op {
+            calls::CallOp::SetCamera { on: _ } => {
+                self.call_camera_on = false;
+                self.call_camera_off_reason = Some("Camera unavailable".to_string());
+                return;
+            }
+            // A group-call room creation/connect failure fails the group video-chat window
+            // (never leaves it stuck and never raises a stray 1:1 "Call failed").
+            calls::CallOp::CreateGroup | calls::CallOp::ConnectGroup => {
+                if self.group_call.is_some() {
+                    self.fail_group_call();
+                }
+                return;
+            }
+            // A SetMute failure belongs to whichever call issued it: route it to the group
+            // window when a group call is active, otherwise fall through to the 1:1 path.
+            calls::CallOp::SetMute { .. } if self.group_call.is_some() => {
+                self.fail_group_call();
+                return;
+            }
+            _ => {}
         }
         if self.calls.is_active() {
             self.fail_call();
@@ -11313,7 +11435,9 @@ impl TelegramSession {
     /// the UI thread (the engine runs on its own worker). Does nothing when unavailable or
     /// when a call is already active.
     fn start_call(&mut self, peer: i64, is_video: bool) {
-        if !self.calls.available() || self.calls.is_active() {
+        // Only one conversation call (1:1 or group video chat) may be up at a time; the
+        // header button is hidden while a group call is active, and this enforces it too.
+        if !self.calls.available() || self.calls.is_active() || self.group_call.is_some() {
             return;
         }
         if !self.calls.ensure_engine() {
@@ -11553,12 +11677,18 @@ impl TelegramSession {
                 self.call_active_id = Some(info.id);
             }
         } else if matches!(self.calls.lifecycle(), calls::Lifecycle::Idle) {
-            self.calls.set_lifecycle(calls::Lifecycle::Incoming {
-                peer: info.user_id,
-                call_id: info.id,
-                is_video: info.is_video,
-            });
-            self.call_active_id = Some(info.id);
+            if self.group_call.is_some() {
+                // A group video chat is already up (only one conversation call at a time):
+                // auto-discard this ringing 1:1 call so it never interrupts the group window.
+                self.auto_discard_new_incoming(info.id);
+            } else {
+                self.calls.set_lifecycle(calls::Lifecycle::Incoming {
+                    peer: info.user_id,
+                    call_id: info.id,
+                    is_video: info.is_video,
+                });
+                self.call_active_id = Some(info.id);
+            }
         }
         // Otherwise the lifecycle already reflects this call (a repeated pending) - leave it.
     }
@@ -11688,6 +11818,15 @@ impl TelegramSession {
         {
             self.fail_call();
         }
+        // A group video-chat join step (room creation, joinVideoChat, or ntg_connect) that
+        // never completed within the guard: fail the window so a hung step can never leave
+        // the group call stuck (the UI thread still never blocked).
+        if let Some(gc) = self.group_call.as_ref()
+            && let Some(deadline) = gc.join_deadline
+            && now >= deadline
+        {
+            self.fail_group_call();
+        }
     }
 
     /// Apply one engine event: relay outgoing signaling, advance the connection state, and
@@ -11707,6 +11846,15 @@ impl TelegramSession {
                 self.client.send(request);
             }
             calls::CallEngineEvent::Connection { chat_id, state } => {
+                // A group video chat connection is keyed by its chat id, never by a 1:1 peer.
+                if self
+                    .group_call
+                    .as_ref()
+                    .is_some_and(|g| g.chat_id == chat_id)
+                {
+                    self.apply_group_connection(chat_id, state);
+                    return;
+                }
                 if self.calls.lifecycle().peer() != Some(chat_id) {
                     return;
                 }
@@ -11739,6 +11887,11 @@ impl TelegramSession {
                     }
                     calls::ConnectionKind::Closed => self.end_call_notice("Call ended"),
                 }
+            }
+            calls::CallEngineEvent::GroupPayload { chat_id, payload } => {
+                // The NTgCalls join payload for a group call: store it and, once the server
+                // id is known, send `joinVideoChat` to complete the join.
+                self.apply_group_payload(chat_id, payload);
             }
             calls::CallEngineEvent::CommandDone { op } => self.on_call_command_done(op),
             calls::CallEngineEvent::CommandFailed { op } => self.on_call_command_failed(op),
@@ -11817,6 +11970,667 @@ impl TelegramSession {
         }
         self.calls.teardown();
         self.clear_call_cmd_state();
+    }
+
+    // ------------------------------------------------------------- group video chat
+
+    /// A fresh monotonic `fzvg<n>` correlation token for a correlated group-video-chat
+    /// request. It is never shared with the 1:1 `fzvc` lane (the two prefixes are
+    /// disjoint), so a group reply can never be mistaken for a call reply or vice versa.
+    fn fresh_group_extra(&mut self) -> String {
+        let extra = calls::group_extra(self.group_extra_next);
+        self.group_extra_next += 1;
+        self.group_extras.push(extra.clone());
+        extra
+    }
+
+    /// Whether the current user may manage video chats in `chat_id` (start/end a call).
+    /// Derived only from the authoritative participation [`Rights`]: the Start button is
+    /// offered to an owner/creator, or to an administrator whose granted rights include
+    /// `can_manage_video_chats`, never to a regular member or an admin without the right.
+    fn can_manage_video_chats(&self, chat_id: i64) -> bool {
+        self.participation
+            .rights(chat_id)
+            .is_some_and(|rights| rights.can_manage_video_chats)
+    }
+
+    /// Whether the header "Video chat" affordance is shown for `chat_id`. Hidden (never
+    /// disabled) while a 1:1 call is active, while this chat's own group-call window is
+    /// already shown, for private chats, and for a group/channel the user cannot start
+    /// (and that has no call to join). A call already bound to the chat is always joinable.
+    fn group_video_chat_button_visible(&self, chat_id: i64) -> bool {
+        if !self.calls.available() || self.calls.is_active() {
+            return false;
+        }
+        if self
+            .group_call
+            .as_ref()
+            .is_some_and(|g| g.chat_id == chat_id)
+        {
+            return false;
+        }
+        let Some(chat) = self.state.chats.get(&chat_id) else {
+            return false;
+        };
+        if matches!(chat.kind, ChatKind::Private | ChatKind::Secret { .. }) {
+            return false;
+        }
+        let has_call = chat
+            .video_chat
+            .as_ref()
+            .is_some_and(|vc| vc.group_call_id != 0);
+        if has_call {
+            return true;
+        }
+        self.can_manage_video_chats(chat_id)
+    }
+
+    /// The header label for `chat_id`: "Join video chat" when a group call is already bound
+    /// to the chat (the user only enters it), "Start video chat" otherwise (the user creates
+    /// the room). The strings are matched exactly by the UI tests.
+    fn group_video_chat_button_label(&self, chat_id: i64) -> &'static str {
+        let has_call = self
+            .state
+            .chats
+            .get(&chat_id)
+            .and_then(|c| c.video_chat.as_ref())
+            .is_some_and(|vc| vc.group_call_id != 0);
+        if has_call {
+            "Join video chat"
+        } else {
+            "Start video chat"
+        }
+    }
+
+    /// The chat id whose stored `video_chat` binding matches `group_call_id`, if any. The
+    /// `groupCall` object carries no chat id, so this scan is the only way to correlate an
+    /// unsolicited `updateGroupCall` to the chat it belongs to.
+    fn chat_for_group_call(&self, group_call_id: i32) -> Option<i64> {
+        self.state
+            .chats
+            .iter()
+            .find(|(_, c)| {
+                c.video_chat
+                    .as_ref()
+                    .is_some_and(|vc| vc.group_call_id == group_call_id)
+            })
+            .map(|(id, _)| *id)
+    }
+
+    /// Seed a fresh group-call tracking state for a call the user is already joined to
+    /// (an unsolicited `updateGroupCall` while we have no window open yet, e.g. after
+    /// joining from an invite link). `chat_id` is the correlated chat.
+    fn seed_group_call(&self, chat_id: i64, info: &GroupCallInfo) -> GroupCallState {
+        GroupCallState {
+            chat_id,
+            group_call_id: info.id,
+            title: info.title.clone(),
+            can_be_managed: info.can_be_managed,
+            is_joined: info.is_joined,
+            need_rejoin: info.need_rejoin,
+            phase: GroupCallPhase::Live,
+            participants: Vec::new(),
+            muted: true,
+            muted_by_admin: false,
+            can_unmute_self: false,
+            join_deadline: None,
+            pending_payload: None,
+            join_extra: None,
+        }
+    }
+
+    /// Start a group video chat in `chat_id`, or join one that already exists. Only one
+    /// conversation call (1:1 or group) is ever up at a time: an existing group-call
+    /// window in another chat is replaced, and a 1:1 call is left alone (the header
+    /// buttons are what gate this, but the gate is enforced here too). Never blocks the
+    /// UI thread (the engine runs on its own worker).
+    fn start_or_join_group_call(&mut self, chat_id: i64) {
+        if self.calls.is_active() {
+            return;
+        }
+        if !self.calls.ensure_engine() {
+            self.calls_unavailable_notice(None);
+            return;
+        }
+        let has_call = self
+            .state
+            .chats
+            .get(&chat_id)
+            .and_then(|c| c.video_chat.as_ref())
+            .is_some_and(|vc| vc.group_call_id != 0);
+        let group_call_id = if has_call {
+            self.state
+                .chats
+                .get(&chat_id)
+                .and_then(|c| c.video_chat.as_ref())
+                .map(|vc| vc.group_call_id)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        self.group_call = Some(GroupCallState {
+            chat_id,
+            group_call_id,
+            title: self
+                .state
+                .chats
+                .get(&chat_id)
+                .map(|c| c.title.clone())
+                .unwrap_or_default(),
+            can_be_managed: self.can_manage_video_chats(chat_id),
+            is_joined: false,
+            need_rejoin: false,
+            phase: GroupCallPhase::Creating,
+            participants: Vec::new(),
+            muted: true,
+            muted_by_admin: false,
+            can_unmute_self: false,
+            join_deadline: Some(Instant::now() + GROUP_JOIN_TIMEOUT),
+            pending_payload: None,
+            join_extra: None,
+        });
+        self.group_pending_start = None;
+        // Ask the NTgCalls engine for the join payload up front (the room must exist before
+        // TDLib can answer `joinVideoChat`). The payload arrives as a `GroupPayload` event.
+        if let Some(engine) = self.calls.engine() {
+            let _ = engine.create_group(chat_id);
+        }
+        if has_call {
+            // The call already exists: no createVideoChat is needed.
+        } else {
+            let extra = self.fresh_group_extra();
+            self.group_pending_start = Some((chat_id, extra.clone()));
+            let request = calls::create_video_chat_request(chat_id, "", &extra);
+            self.client.send(request);
+        }
+    }
+
+    /// Send `joinVideoChat` once both the server-assigned `group_call_id` and the NTgCalls
+    /// join payload are available. The `ssrc` embedded in the payload (which must equal
+    /// the library's `audio_source_id`) is passed to TDLib verbatim. No-op until both are
+    /// ready, so it is safe to call after either half arrives in any order.
+    fn try_send_join_video_chat(&mut self) {
+        let Some(gc) = self.group_call.as_ref() else {
+            return;
+        };
+        if gc.group_call_id == 0 {
+            return;
+        }
+        let Some(payload) = gc.pending_payload.clone() else {
+            return;
+        };
+        let group_call_id = gc.group_call_id;
+        let muted = gc.muted;
+        let ssrc = calls::parse_group_audio_source_id(&payload);
+        let self_user = self.self_user_id().unwrap_or(0);
+        let extra = self.fresh_group_extra();
+        let request =
+            calls::join_video_chat_request(group_call_id, self_user, ssrc, &payload, muted, &extra);
+        self.client.send(request);
+        if let Some(gc) = self.group_call.as_mut() {
+            gc.pending_payload = None;
+            gc.join_extra = Some(extra);
+            gc.phase = GroupCallPhase::Joining;
+            gc.join_deadline = Some(Instant::now() + GROUP_JOIN_TIMEOUT);
+        }
+    }
+
+    /// Request the participant list for the live group call (the rows arrive as
+    /// `updateGroupCallParticipant`, never in the reply). Harmless if already loaded.
+    fn send_load_group_participants(&mut self, group_call_id: i32) {
+        let extra = self.fresh_group_extra();
+        let request = calls::load_group_call_participants_request(group_call_id, 128, &extra);
+        self.client.send(request);
+    }
+
+    /// Toggle the local microphone for the live group video chat. The engine command is
+    /// enqueued under the same bookkeeping/deadline as the 1:1 path (so a hung command is
+    /// caught by the guard), and the server is told via `toggleGroupCallParticipantIsMuted`.
+    /// The `muted` UI state flips only on `CommandDone(SetMute)` (see `on_call_command_done`),
+    /// never optimistically, so a toggle never shows a state the engine has not entered.
+    fn toggle_group_mute(&mut self) {
+        let Some(gc) = self.group_call.as_ref() else {
+            return;
+        };
+        let new_muted = !gc.muted;
+        let chat_id = gc.chat_id;
+        let group_call_id = gc.group_call_id;
+        let ok = self
+            .engine_enqueue_call_cmd(calls::CallOp::SetMute { muted: new_muted }, |engine| {
+                engine.set_mute(chat_id, new_muted)
+            });
+        if !ok {
+            // The worker is gone: fail the window rather than leave a dead control.
+            self.fail_group_call();
+            return;
+        }
+        if group_call_id != 0 {
+            let extra = self.fresh_group_extra();
+            let self_user = self.self_user_id().unwrap_or(0);
+            let request = calls::toggle_group_participant_muted_request(
+                group_call_id,
+                self_user,
+                new_muted,
+                &extra,
+            );
+            self.client.send(request);
+        }
+    }
+
+    /// Leave the active group video chat: tell the server (`leaveGroupCall`, best-effort),
+    /// stop the engine transport, and reset the window. Shows "Left video chat".
+    fn leave_group_call(&mut self) {
+        let Some(group_call_id) = self.group_call.as_ref().map(|gc| gc.group_call_id) else {
+            return;
+        };
+        if group_call_id != 0 {
+            let extra = self.fresh_group_extra();
+            let request = calls::leave_group_call_request(group_call_id, &extra);
+            self.client.send(request);
+        }
+        self.end_group_call_notice("Left video chat");
+    }
+
+    /// End the group video chat for all (admin only). Falls back to a plain leave when the
+    /// user is not an admin, so the button is never a dead control.
+    fn end_group_call(&mut self) {
+        let Some(gc) = self.group_call.as_ref() else {
+            return;
+        };
+        let (can_manage, group_call_id) = (gc.can_be_managed, gc.group_call_id);
+        if can_manage && group_call_id != 0 {
+            let extra = self.fresh_group_extra();
+            let request = calls::end_group_call_request(group_call_id, &extra);
+            self.client.send(request);
+            self.end_group_call_notice("Video chat ended");
+        } else if group_call_id != 0 {
+            let extra = self.fresh_group_extra();
+            let request = calls::leave_group_call_request(group_call_id, &extra);
+            self.client.send(request);
+            self.end_group_call_notice("Left video chat");
+        } else {
+            self.end_group_call_notice("Left video chat");
+        }
+    }
+
+    /// Reset the group-call window and stop the engine transport best-effort. `notice` is
+    /// shown as a transient toast only when non-empty (a deliberate leave/end shows none).
+    fn end_group_call_notice(&mut self, notice: &str) {
+        if let Some(gc) = self.group_call.as_ref()
+            && let Some(engine) = self.calls.engine()
+        {
+            let _ = engine.stop(gc.chat_id);
+        }
+        self.group_call = None;
+        self.group_pending_start = None;
+        // A group call is the only possible source of a pending group command (only one
+        // conversation call is up at a time), so clear the shared command bookkeeping and
+        // the tracked extras: a late reply/error for this call must then show nothing.
+        self.call_cmd_pending.clear();
+        self.call_cmd_deadline = None;
+        self.group_extras.clear();
+        if !notice.is_empty() {
+            self.set_forward_notice(notice);
+        }
+    }
+
+    /// Fail the in-flight group video chat. The notice is chosen by phase: while the join is
+    /// still in progress (before Live) it is "Couldn't join video chat", after the call is up
+    /// it is "Video chat failed". This is the single failure path for every group-call failure
+    /// source (command failure, fzvg error reply, connection failure, deadline).
+    fn fail_group_call(&mut self) {
+        let notice = if self
+            .group_call
+            .as_ref()
+            .is_some_and(|gc| matches!(gc.phase, GroupCallPhase::Live))
+        {
+            "Video chat failed"
+        } else {
+            "Couldn't join video chat"
+        };
+        self.end_group_call_notice(notice);
+    }
+
+    /// Reset the group-call window for an auth loss or account switch (the call belongs to
+    /// the lost account and must not leak into the next epoch). A best-effort `leaveGroupCall`
+    /// is sent (the engine is still up and the request goes to the old client), then the
+    /// engine transport is stopped and the group state cleared.
+    fn reset_group_call(&mut self) {
+        if let Some(group_call_id) = self.group_call.as_ref().map(|gc| gc.group_call_id)
+            && group_call_id != 0
+        {
+            let extra = self.fresh_group_extra();
+            let request = calls::leave_group_call_request(group_call_id, &extra);
+            self.client.send(request);
+        }
+        self.end_group_call_notice("");
+    }
+
+    /// A correlated `fzvg` group-video-chat request reply (createVideoChat, joinVideoChat,
+    /// toggleGroupCallParticipantIsMuted, leaveGroupCall, endGroupCall, loadGroupCallParticipants).
+    /// A `groupCallId`/`text` reply advances the join flow; a group-extra error fails the
+    /// window (never raises a stray "Call failed" from the 1:1 lane).
+    fn apply_group_reply(&mut self, extra: &str, result: ReplyResult) {
+        match result {
+            ReplyResult::GroupCallId { id } => {
+                if self
+                    .group_pending_start
+                    .as_ref()
+                    .is_some_and(|(_, e)| e == extra)
+                {
+                    self.group_pending_start = None;
+                    if let Some(gc) = self.group_call.as_mut() {
+                        gc.group_call_id = id;
+                        // Once the id is known and the payload is ready, join.
+                    }
+                }
+                self.try_send_join_video_chat();
+            }
+            ReplyResult::GroupCallText { text } => {
+                let Some(gc) = self.group_call.as_ref() else {
+                    return;
+                };
+                if gc.join_extra.as_deref() != Some(extra) {
+                    return;
+                }
+                let chat_id = gc.chat_id;
+                if let Some(gc) = self.group_call.as_mut() {
+                    gc.join_extra = None;
+                    gc.phase = GroupCallPhase::Connecting;
+                    gc.join_deadline = Some(Instant::now() + GROUP_JOIN_TIMEOUT);
+                }
+                if let Some(engine) = self.calls.engine() {
+                    let _ = engine.connect_group(chat_id, &text);
+                }
+            }
+            ReplyResult::Error { .. }
+                // Only an error correlated to the CURRENT group call (an extra it issued) can
+                // fail it; a late error for a call that already ended (whose extras were
+                // cleared) shows nothing, matching the 1:1 path.
+                if self.group_call.is_some() && self.group_extras.iter().any(|e| e == extra) =>
+            {
+                self.fail_group_call();
+            }
+            _ => {}
+        }
+    }
+
+    /// A `GroupPayload` engine event: the NTgCalls join payload for `chat_id`. Stored until
+    /// the server-assigned id arrives (if it arrives first), then `joinVideoChat` is sent.
+    fn apply_group_payload(&mut self, chat_id: i64, payload: String) {
+        if self.group_call.as_ref().map(|g| g.chat_id) != Some(chat_id) {
+            return;
+        }
+        if let Some(gc) = self.group_call.as_mut() {
+            gc.pending_payload = Some(payload);
+        }
+        self.try_send_join_video_chat();
+    }
+
+    /// An engine connection event for a group video chat: advance the phase on success,
+    /// fail the window on failure. Group events are keyed by `chat_id`, never by a 1:1 peer.
+    fn apply_group_connection(&mut self, chat_id: i64, state: calls::ConnectionKind) {
+        if self.group_call.as_ref().map(|g| g.chat_id) != Some(chat_id) {
+            return;
+        }
+        match state {
+            calls::ConnectionKind::Connected => {
+                if let Some(gc) = self.group_call.as_mut() {
+                    gc.phase = GroupCallPhase::Live;
+                    gc.join_deadline = None;
+                    let id = gc.group_call_id;
+                    if id != 0 {
+                        self.send_load_group_participants(id);
+                    }
+                }
+            }
+            calls::ConnectionKind::Failed
+            | calls::ConnectionKind::Timeout
+            | calls::ConnectionKind::Closed => {
+                self.fail_group_call();
+            }
+        }
+    }
+
+    /// An `updateGroupCall` event: advance the group video-chat window, or end it when the
+    /// call becomes inactive. The `groupCall` object carries no chat id, so it is correlated
+    /// either to the chat we are already tracking or (when we only just joined) by scanning
+    /// the chat table for a `video_chat` binding with this id.
+    fn apply_group_call(&mut self, info: GroupCallInfo) {
+        if !info.is_active || info.id == 0 {
+            if self
+                .group_call
+                .as_ref()
+                .is_some_and(|gc| gc.group_call_id == info.id || info.id == 0)
+            {
+                self.end_group_call_notice("Video chat ended");
+            }
+            return;
+        }
+        // The server wants us to rejoin while we were already in the call: stop and show a
+        // disconnect notice (no auto-rejoin; the header "Join video chat" affordance lets the
+        // user re-enter).
+        if info.need_rejoin
+            && info.is_joined
+            && self
+                .group_call
+                .as_ref()
+                .is_some_and(|gc| gc.group_call_id == info.id)
+        {
+            self.end_group_call_notice("Disconnected from video chat");
+            return;
+        }
+        if let Some(gc) = self.group_call.as_mut()
+            && gc.group_call_id == info.id
+        {
+            gc.title = info.title.clone();
+            gc.can_be_managed = info.can_be_managed;
+            gc.is_joined = info.is_joined;
+            gc.need_rejoin = info.need_rejoin;
+            gc.join_deadline = None;
+            if info.is_joined {
+                gc.phase = GroupCallPhase::Live;
+            }
+        }
+        // We are not tracking this call yet, but the current user is joined: open a window
+        // (e.g. after joining from an invite link) so the participant list/controls appear.
+        if self.group_call.is_none()
+            && info.is_joined
+            && let Some(chat_id) = self.chat_for_group_call(info.id)
+        {
+            self.group_call = Some(self.seed_group_call(chat_id, &info));
+            self.send_load_group_participants(info.id);
+        }
+    }
+
+    /// An `updateGroupCallParticipant` event: update the live participant list (never raw
+    /// server text). An empty order means the user was removed from the list. A row for the
+    /// current user also records an admin mute for the mute UI.
+    fn apply_group_participant(&mut self, p: &GroupCallParticipantUpdate) {
+        let Some(gc) = self.group_call.as_mut() else {
+            return;
+        };
+        if gc.group_call_id != p.group_call_id {
+            return;
+        }
+        if p.order == 0 {
+            gc.participants.retain(|r| r.sender != p.participant_id);
+        } else {
+            let row = GroupCallRow {
+                sender: p.participant_id,
+                is_current_user: p.is_current_user,
+                speaking: p.is_speaking,
+                muted_for_all: p.is_muted_for_all_users,
+                can_unmute_self: p.can_unmute_self,
+                hand_raised: p.is_hand_raised,
+                order: p.order,
+            };
+            if let Some(existing) = gc
+                .participants
+                .iter_mut()
+                .find(|r| r.sender == p.participant_id)
+            {
+                *existing = row;
+            } else {
+                gc.participants.push(row);
+            }
+        }
+        if p.is_current_user {
+            // The self row is the only source of truth for whether the current user can
+            // unmute themselves (an admin mute they cannot lift hides the "Unmute" button).
+            gc.muted_by_admin = p.is_muted_for_all_users;
+            gc.can_unmute_self = p.can_unmute_self;
+        }
+    }
+
+    /// The display name for a group-call participant row. Never logs a raw id: "You" for
+    /// the current user, otherwise the resolved user/chat name (unknown ones are shown as
+    /// "User"/"Unknown chat" rather than a bare number).
+    fn group_participant_name(&self, row: &GroupCallRow) -> String {
+        if row.is_current_user {
+            "You".to_string()
+        } else {
+            match row.sender {
+                ParticipantSender::User(id) => self.user_name(id),
+                ParticipantSender::Chat(id) => self.chat_name(id),
+            }
+        }
+    }
+
+    /// The comma-separated tag text for a participant row, in the order "speaking", "muted",
+    /// "raised hand". Empty when the row has no tags. Pure and side-effect free.
+    fn group_participant_tags(row: &GroupCallRow) -> String {
+        let mut tags = Vec::new();
+        if row.speaking {
+            tags.push("speaking");
+        }
+        if row.muted_for_all {
+            tags.push("muted");
+        }
+        if row.hand_raised {
+            tags.push("raised hand");
+        }
+        tags.join(", ")
+    }
+
+    /// The participant-list cap: how many rows to render and how many fall into the overflow
+    /// ("and N more") line. Never returns more than `GROUP_PARTICIPANT_CAP` shown rows.
+    fn group_participant_cap(count: usize) -> (usize, usize) {
+        if count > GROUP_PARTICIPANT_CAP {
+            (GROUP_PARTICIPANT_CAP, count - GROUP_PARTICIPANT_CAP)
+        } else {
+            (count, 0)
+        }
+    }
+
+    /// Whether the "Unmute"/"Mute" toggle is shown for the current user. Hidden (showing
+    /// "Muted by admin" instead) only when the server reports the current user muted for all
+    /// and they cannot unmute themselves.
+    fn group_unmute_visible(muted_by_admin: bool, can_unmute_self: bool) -> bool {
+        !(muted_by_admin && !can_unmute_self)
+    }
+
+    /// Whether the "End video chat" button is shown in the group-call window. Only a user who
+    /// can manage the call (admin/creator) may end it for all; a regular member only sees
+    /// Leave. Hidden, never disabled.
+    fn group_end_button_visible(&self) -> bool {
+        self.group_call.as_ref().is_some_and(|g| g.can_be_managed)
+    }
+
+    /// Render the group video-chat window: participant list, mute (unless admin-muted and the
+    /// user cannot unmute), leave, and (for admins) end. Draws nothing when no group call is
+    /// being joined or is live. Keeps repainting while live so the participant list can update.
+    /// The status is "Connecting..." for every phase before the transport is up and "Live" after
+    /// (the "Waiting for the call to start..." line was removed, so "Connecting..." alone carries
+    /// the pre-Live state).
+    fn group_call_window_ui(&mut self, ctx: &egui::Context) {
+        let Some(gc) = self.group_call.as_ref() else {
+            return;
+        };
+        let palette = self.palette;
+        let is_live = matches!(gc.phase, GroupCallPhase::Live);
+        let status = if is_live { "Live" } else { "Connecting..." };
+        let count_line = format!("{} participants", gc.participants.len());
+        let title = if gc.title.is_empty() {
+            "Video chat".to_string()
+        } else {
+            gc.title.clone()
+        };
+        let can_manage = self.group_end_button_visible();
+        let (shown, more) = Self::group_participant_cap(gc.participants.len());
+        let mut leave = false;
+        let mut end = false;
+        let mut toggle_mute = false;
+        egui::Window::new("Video chat")
+            .id(egui::Id::new("fzvg-group"))
+            .collapsible(false)
+            .resizable(true)
+            .show(ctx, |ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new(&title)
+                            .size(16.0)
+                            .strong()
+                            .color(palette.text),
+                    );
+                    ui.label(egui::RichText::new(status).size(13.0).color(palette.muted));
+                    if is_live {
+                        ui.label(
+                            egui::RichText::new(&count_line)
+                                .size(13.0)
+                                .color(palette.muted),
+                        );
+                    }
+                    ui.add_space(6.0);
+                    // The current user is pinned to the top; otherwise server order. The list is
+                    // capped at GROUP_PARTICIPANT_CAP rows with an "and N more" overflow line.
+                    let mut rows = gc.participants[..shown].to_vec();
+                    rows.sort_by_key(|r| std::cmp::Reverse(r.is_current_user));
+                    for row in rows {
+                        let name = self.group_participant_name(&row);
+                        let tags = Self::group_participant_tags(&row);
+                        let line = if tags.is_empty() {
+                            name
+                        } else {
+                            format!("{name} - {tags}")
+                        };
+                        ui.label(line);
+                    }
+                    if more > 0 {
+                        ui.label(format!("and {more} more"));
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        // An admin mute the user cannot lift hides the toggle and shows a label.
+                        if Self::group_unmute_visible(gc.muted_by_admin, gc.can_unmute_self) {
+                            let label = if gc.muted { "Unmute" } else { "Mute" };
+                            if ui.button(label).clicked() {
+                                toggle_mute = true;
+                            }
+                        } else {
+                            ui.label("Muted by admin");
+                        }
+                        if ui.button("Leave").clicked() {
+                            leave = true;
+                        }
+                        if can_manage && ui.button("End video chat").clicked() {
+                            end = true;
+                        }
+                    });
+                });
+            });
+        if toggle_mute {
+            self.toggle_group_mute();
+        }
+        if leave {
+            self.leave_group_call();
+        }
+        if end {
+            self.end_group_call();
+        }
+        if is_live {
+            ctx.request_repaint();
+        }
     }
 
     /// Render the incoming-call and active-call windows. Called once per frame while the
@@ -12038,6 +12852,9 @@ impl TelegramSession {
                 ctx.request_repaint();
             }
         }
+        // The group video-chat window (participant list, mute/leave/end) renders above the
+        // chat view alongside any 1:1 call window; it draws nothing when no group call is up.
+        self.group_call_window_ui(ctx);
     }
 
     /// Upload (or update) an egui texture for one decoded video frame. Creating a texture
@@ -17463,6 +18280,19 @@ impl TelegramSession {
                     .or_insert_with(|| empty_chat(chat_id))
                     .notification_settings = Some(settings);
             }
+            ChatUpdate::VideoChat {
+                chat_id,
+                video_chat,
+            } => {
+                // Only TDLib reports the video-chat binding; write it verbatim into the
+                // authoritative chat record (a group call is never assumed without
+                // server evidence). Reuse the existing chat or seed an empty placeholder.
+                self.state
+                    .chats
+                    .entry(chat_id)
+                    .or_insert_with(|| empty_chat(chat_id))
+                    .video_chat = video_chat;
+            }
         }
     }
     fn on_send_succeeded(&mut self, message: Message, old_message_id: i64) {
@@ -18258,6 +19088,14 @@ impl TelegramSession {
         });
     }
     fn apply_reply(&mut self, extra: &str, result: ReplyResult) {
+        // A correlated `fzvg` group-video-chat request reply (createVideoChat/joinVideoChat/
+        // toggleGroupCallParticipantIsMuted/leaveGroupCall/endGroupCall/loadGroupCallParticipants).
+        // The prefix is disjoint from every sibling lane, so a group reply can never be
+        // misclaimed by the 1:1 `fzvc` call lane or any other coordinator.
+        if calls::is_group_extra(extra) {
+            self.apply_group_reply(extra, result);
+            return;
+        }
         // A correlated `fzvc` call request reply (createCall/acceptCall/discardCall/
         // sendCallSignalingData). Only an error matters here (the success path is driven
         // by `updateCall`); an error fails the call and hides the window.
@@ -18277,7 +19115,9 @@ impl TelegramSession {
                 ReplyResult::History(_)
                 | ReplyResult::Empty
                 | ReplyResult::Message(..)
-                | ReplyResult::CallId { .. } => {
+                | ReplyResult::CallId { .. }
+                | ReplyResult::GroupCallId { .. }
+                | ReplyResult::GroupCallText { .. } => {
                     if let Some(engine) = &mut self.chat_export.engine {
                         let cmds = engine.on_history(serde_json::json!([]), Instant::now());
                         self.route_chat_export_cmds(cmds);
@@ -25148,6 +25988,15 @@ impl TelegramSession {
                         self.start_call(user_id, true);
                     }
                 }
+                // Group video chat: "Start" (create a room, admin only) when no call is
+                // bound to the chat, or "Join" when one already exists. It is hidden (never
+                // disabled) for a chat the user cannot start, so no dead control is shown.
+                if self.group_video_chat_button_visible(chat_id) {
+                    let label = self.group_video_chat_button_label(chat_id);
+                    if ui.button(label).clicked() {
+                        self.start_or_join_group_call(chat_id);
+                    }
+                }
                 // Shared-media panel. It is scoped to the chat (and to the currently
                 // open forum topic, if any) and never auto-fetches; opening it sends the
                 // count request and, if needed, a first page for the active tab.
@@ -30799,6 +31648,7 @@ fn empty_chat(id: i64) -> ChatInfo {
         permissions: ChatPermissions::default(),
         message_auto_delete_time: None,
         notification_settings: None,
+        video_chat: None,
         positions: Vec::new(),
     }
 }
@@ -31748,6 +32598,7 @@ mod tests {
             permissions: ChatPermissions::default(),
             message_auto_delete_time: None,
             notification_settings: None,
+            video_chat: None,
             positions: Vec::new(),
         }))
     }
@@ -31768,6 +32619,7 @@ mod tests {
             permissions: ChatPermissions::default(),
             message_auto_delete_time: None,
             notification_settings: None,
+            video_chat: None,
             positions: Vec::new(),
         }))
     }
@@ -31846,6 +32698,7 @@ mod tests {
             permissions: ChatPermissions::default(),
             message_auto_delete_time: None,
             notification_settings: None,
+            video_chat: None,
             positions: vec![(ChatListId::Main, Some(order), false)],
         }))
     }
@@ -32016,6 +32869,7 @@ mod tests {
             permissions: ChatPermissions::default(),
             message_auto_delete_time: None,
             notification_settings: None,
+            video_chat: None,
             positions,
         }))
     }
@@ -35600,6 +36454,7 @@ mod tests {
             permissions: ChatPermissions::default(),
             message_auto_delete_time: None,
             notification_settings: None,
+            video_chat: None,
             positions: Vec::new(),
         })));
         session.open_chat(-30);
@@ -35803,6 +36658,7 @@ mod tests {
             permissions: ChatPermissions::default(),
             message_auto_delete_time: None,
             notification_settings: Some(settings),
+            video_chat: None,
             positions: Vec::new(),
         })));
         assert!(
@@ -36851,6 +37707,7 @@ mod tests {
             permissions: ChatPermissions::default(),
             message_auto_delete_time: None,
             notification_settings: None,
+            video_chat: None,
             positions: Vec::new(),
         }
     }
@@ -42471,6 +43328,7 @@ mod tests {
             permissions: ChatPermissions::default(),
             message_auto_delete_time: None,
             notification_settings: None,
+            video_chat: None,
             positions: Vec::new(),
         })));
         session.open_chat(20);
@@ -45422,6 +46280,7 @@ mod tests {
             permissions: ChatPermissions::default(),
             message_auto_delete_time: None,
             notification_settings: None,
+            video_chat: None,
             positions: Vec::new(),
         })));
         session.apply(TgEvent::User {
@@ -45546,6 +46405,7 @@ mod tests {
             permissions: ChatPermissions::default(),
             message_auto_delete_time: None,
             notification_settings: None,
+            video_chat: None,
             positions: Vec::new(),
         };
         assert_eq!(session.chat_preview(&service), "Notification");
@@ -45562,6 +46422,7 @@ mod tests {
             permissions: ChatPermissions::default(),
             message_auto_delete_time: None,
             notification_settings: None,
+            video_chat: None,
             positions: Vec::new(),
         };
         assert_eq!(session.chat_preview(&media), "📷 Photo");
@@ -45586,6 +46447,7 @@ mod tests {
             permissions: ChatPermissions::default(),
             message_auto_delete_time: None,
             notification_settings: None,
+            video_chat: None,
             positions: Vec::new(),
         })));
         session.apply(TgEvent::User {
@@ -46123,6 +46985,7 @@ mod tests {
             permissions: ChatPermissions::default(),
             message_auto_delete_time: None,
             notification_settings: None,
+            video_chat: None,
             positions: Vec::new(),
         }))
     }
@@ -47525,6 +48388,7 @@ mod tests {
             },
             message_auto_delete_time: None,
             notification_settings: None,
+            video_chat: None,
             positions: Vec::new(),
         }))
     }
@@ -48697,6 +49561,7 @@ mod tests {
                 permissions: ChatPermissions::default(),
                 message_auto_delete_time: None,
                 notification_settings: None,
+                video_chat: None,
                 positions: Vec::new(),
             }))
         };
@@ -49176,6 +50041,7 @@ mod tests {
             permissions: ChatPermissions::default(),
             message_auto_delete_time: None,
             notification_settings: None,
+            video_chat: None,
             positions: Vec::new(),
         })));
         let mut incoming = text_message(40, 30, false, "hi");
@@ -49607,6 +50473,7 @@ mod tests {
             permissions: ChatPermissions::default(),
             message_auto_delete_time: None,
             notification_settings: None,
+            video_chat: None,
             positions: Vec::new(),
         })));
         session.apply(TgEvent::User {
@@ -50190,6 +51057,7 @@ mod tests {
             },
             message_auto_delete_time: None,
             notification_settings: None,
+            video_chat: None,
             positions: Vec::new(),
         }))
     }
@@ -50657,6 +51525,7 @@ mod tests {
             },
             message_auto_delete_time: None,
             notification_settings: None,
+            video_chat: None,
             positions: Vec::new(),
         }))
     }
@@ -53672,6 +54541,855 @@ mod tests {
         assert_eq!(
             secret.video_call_button_visible(9),
             secret.call_button_eligible(9)
+        );
+    }
+
+    /// A basic-group chat event, optionally carrying a group-video-chat (`video_chat`)
+    /// binding. Plain members cannot start a chat call, so the Start button is gated on
+    /// the participation rights; this helper never sets those (the caller does).
+    fn group_chat_with_video(chat_id: i64, group_call_id: i32) -> TgEvent {
+        let video_chat = if group_call_id != 0 {
+            Some(crate::telegram::model::ChatVideoChat {
+                group_call_id,
+                has_participants: true,
+            })
+        } else {
+            None
+        };
+        TgEvent::Chat(ChatUpdate::Full(ChatInfo {
+            id: chat_id,
+            title: "Group".to_string(),
+            unread_count: 0,
+            last_message: None,
+            order: Some(200),
+            kind: ChatKind::BasicGroup,
+            supergroup_id: None,
+            user_id: None,
+            avatar: None,
+            permissions: ChatPermissions::default(),
+            message_auto_delete_time: None,
+            notification_settings: None,
+            video_chat,
+            positions: Vec::new(),
+        }))
+    }
+
+    #[test]
+    fn group_call_start_button_gated_on_admin_rights() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.apply(group_chat_with_video(42, 0));
+        session.calls.set_available(true);
+        // No participation rights for the group yet: no Start button (a regular member).
+        assert!(!session.group_video_chat_button_visible(42));
+        // The user becomes an admin/creator: the Start button appears.
+        session.participation.apply(
+            r#"{"@type":"chat","id":42,"type":{"@type":"chatTypeSupergroup","supergroup_id":42,"is_channel":false}}"#,
+        );
+        session.participation.apply(
+            r#"{"@type":"supergroup","id":42,"is_channel":false,"is_forum":false,"is_active":true,"paid_message_star_count":0,"is_direct_messages_group":false,"status":{"@type":"chatMemberStatusCreator","is_member":true}}"#,
+        );
+        assert!(session.group_video_chat_button_visible(42));
+        assert_eq!(
+            session.group_video_chat_button_label(42),
+            "Start video chat"
+        );
+    }
+
+    #[test]
+    fn group_call_start_creates_room_payload_and_joins() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.apply(group_chat_with_video(42, 0));
+        session.calls.set_available(true);
+        let fake_engine = calls::FakeCallEngine::new();
+        let events = fake_engine.events_handle();
+        let records = fake_engine.records_handle();
+        session.calls.set_engine(Box::new(fake_engine));
+        assert_eq!(
+            session.group_video_chat_button_label(42),
+            "Start video chat"
+        );
+        session.start_or_join_group_call(42);
+        // createVideoChat is sent (with an fzvg extra) and the engine's group room is asked
+        // for a join payload.
+        let create = handle.sent_bodies_of_type("createVideoChat");
+        assert_eq!(create.len(), 1);
+        assert!(create[0]["@extra"].as_str().unwrap().starts_with("fzvg"));
+        assert_eq!(
+            records.lock().unwrap().clone(),
+            vec![calls::FakeOp::CreateGroup { chat_id: 42 }]
+        );
+        assert!(session.group_call.is_some());
+        // The server assigns the group-call id.
+        let extra = handle.last_extra_of_type("createVideoChat").unwrap();
+        apply_raw(
+            &mut session,
+            &format!(r#"{{"@type":"groupCallId","@extra":"{extra}","id":99}}"#),
+        );
+        // Drain the queued GroupPayload: this completes the join (joinVideoChat uses the id).
+        session.poll_calls_at(Instant::now());
+        let joins = handle.sent_bodies_of_type("joinVideoChat");
+        assert_eq!(joins.len(), 1);
+        assert_eq!(joins[0]["group_call_id"], 99);
+        assert_eq!(
+            joins[0]["participant_id"]["user_id"],
+            session.self_user_id().unwrap()
+        );
+        assert_eq!(
+            joins[0]["join_parameters"]["payload"].as_str().unwrap(),
+            calls::FAKE_GROUP_PAYLOAD,
+            "the NTgCalls join payload must be handed to TDLib verbatim"
+        );
+        // The join is muted (the group state starts muted), the `ssrc` from the payload is the
+        // `audio_source_id`, the user's own video is off by default, and no invite is used.
+        assert_eq!(joins[0]["join_parameters"]["is_muted"], true);
+        assert_eq!(joins[0]["join_parameters"]["audio_source_id"], 12345);
+        assert_eq!(joins[0]["join_parameters"]["is_my_video_enabled"], false);
+        assert_eq!(joins[0]["invite_hash"], "");
+        assert!(joins[0]["@extra"].as_str().unwrap().starts_with("fzvg"));
+        // The server's join response arrives: connect the transport.
+        let join_extra = handle.last_extra_of_type("joinVideoChat").unwrap();
+        apply_raw(
+            &mut session,
+            &format!(r#"{{"@type":"text","@extra":"{join_extra}","text":"{{\"join\":1}}"}}"#),
+        );
+        assert_eq!(
+            records.lock().unwrap().clone(),
+            vec![
+                calls::FakeOp::CreateGroup { chat_id: 42 },
+                calls::FakeOp::ConnectGroup {
+                    chat_id: 42,
+                    response: "{\"join\":1}".to_string(),
+                },
+            ]
+        );
+        // Drain the ConnectGroup ack, then the transport comes up -> Live and participants
+        // are requested (the rows arrive as updateGroupCallParticipant).
+        session.poll_calls_at(Instant::now());
+        records.lock().unwrap().clear();
+        events
+            .lock()
+            .unwrap()
+            .push_back(calls::CallEngineEvent::Connection {
+                chat_id: 42,
+                state: calls::ConnectionKind::Connected,
+            });
+        session.poll_calls_at(Instant::now());
+        let gc = session.group_call.as_ref().unwrap();
+        assert_eq!(gc.phase, GroupCallPhase::Live);
+        assert!(handle.sent_any("\"@type\":\"loadGroupCallParticipants\""));
+    }
+
+    #[test]
+    fn group_call_join_existing_skips_create_and_uses_join_label() {
+        // A group with an already-bound video chat: the header shows "Join" and no
+        // createVideoChat is sent; the join flow uses the bound group_call_id.
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.apply(group_chat_with_video(42, 55));
+        session.calls.set_available(true);
+        session
+            .calls
+            .set_engine(Box::new(calls::FakeCallEngine::new()));
+        assert_eq!(session.group_video_chat_button_label(42), "Join video chat");
+        session.start_or_join_group_call(42);
+        assert!(handle.sent_bodies_of_type("createVideoChat").is_empty());
+        assert!(session.group_pending_start.is_none());
+        // Drain the GroupPayload -> joinVideoChat uses the bound id (55), no create first.
+        session.poll_calls_at(Instant::now());
+        let joins = handle.sent_bodies_of_type("joinVideoChat");
+        assert_eq!(joins.len(), 1);
+        assert_eq!(joins[0]["group_call_id"], 55);
+    }
+
+    #[test]
+    fn group_call_mute_leave_and_admin_end() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        let fake_engine = calls::FakeCallEngine::new();
+        let records = fake_engine.records_handle();
+        session.calls.set_engine(Box::new(fake_engine));
+        // Put the session into a live, admin-manageable group call directly.
+        session.group_call = Some(GroupCallState {
+            chat_id: 42,
+            group_call_id: 7,
+            title: "Group".to_string(),
+            can_be_managed: true,
+            is_joined: true,
+            need_rejoin: false,
+            phase: GroupCallPhase::Live,
+            participants: Vec::new(),
+            muted: false,
+            muted_by_admin: false,
+            can_unmute_self: true,
+            join_deadline: None,
+            pending_payload: None,
+            join_extra: None,
+        });
+        // Mute: the engine command is enqueued (never optimistic) and the server is told
+        // (authoritative). `muted` stays false until the engine acks.
+        session.toggle_group_mute();
+        assert!(!session.group_call.as_ref().unwrap().muted);
+        let mutes = handle.sent_bodies_of_type("toggleGroupCallParticipantIsMuted");
+        assert_eq!(mutes.len(), 1);
+        assert_eq!(
+            mutes[0]["participant_id"]["user_id"],
+            session.self_user_id().unwrap()
+        );
+        assert_eq!(mutes[0]["is_muted"], true);
+        assert_eq!(
+            records.lock().unwrap().clone(),
+            vec![calls::FakeOp::SetMute {
+                user_id: 42,
+                muted: true
+            }]
+        );
+        // The engine acks -> only now does `muted` flip.
+        session.poll_calls_at(Instant::now());
+        assert!(session.group_call.as_ref().unwrap().muted);
+        // Admin end: sends endGroupCall for all and resets the window.
+        session.end_group_call();
+        assert_eq!(handle.sent_bodies_of_type("endGroupCall").len(), 1);
+        assert!(session.group_call.is_none());
+    }
+
+    #[test]
+    fn group_call_participant_updates_fill_list_and_ignore_other_calls() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        session
+            .calls
+            .set_engine(Box::new(calls::FakeCallEngine::new()));
+        session.group_call = Some(GroupCallState {
+            chat_id: 42,
+            group_call_id: 7,
+            title: "Group".to_string(),
+            can_be_managed: false,
+            is_joined: true,
+            need_rejoin: false,
+            phase: GroupCallPhase::Live,
+            participants: Vec::new(),
+            muted: false,
+            muted_by_admin: false,
+            can_unmute_self: false,
+            join_deadline: None,
+            pending_payload: None,
+            join_extra: None,
+        });
+        // Two participant rows for call 7.
+        session.apply(TgEvent::GroupCallParticipant(GroupCallParticipantUpdate {
+            group_call_id: 7,
+            participant_id: ParticipantSender::User(5),
+            is_current_user: false,
+            is_speaking: true,
+            is_muted_for_all_users: false,
+            can_unmute_self: true,
+            is_hand_raised: false,
+            order: 10,
+        }));
+        session.apply(TgEvent::GroupCallParticipant(GroupCallParticipantUpdate {
+            group_call_id: 7,
+            participant_id: ParticipantSender::User(6),
+            is_current_user: true,
+            is_speaking: false,
+            is_muted_for_all_users: true,
+            can_unmute_self: false,
+            is_hand_raised: true,
+            order: 20,
+        }));
+        {
+            let gc = session.group_call.as_ref().unwrap();
+            assert_eq!(gc.participants.len(), 2);
+            assert!(gc.muted_by_admin, "the self row reports an admin mute");
+        }
+        // A row for a different call id (or an empty-order removal) never leaks in.
+        session.apply(TgEvent::GroupCallParticipant(GroupCallParticipantUpdate {
+            group_call_id: 9,
+            participant_id: ParticipantSender::User(7),
+            is_current_user: false,
+            is_speaking: false,
+            is_muted_for_all_users: false,
+            can_unmute_self: false,
+            is_hand_raised: false,
+            order: 30,
+        }));
+        session.apply(TgEvent::GroupCallParticipant(GroupCallParticipantUpdate {
+            group_call_id: 7,
+            participant_id: ParticipantSender::User(5),
+            is_current_user: false,
+            is_speaking: false,
+            is_muted_for_all_users: false,
+            can_unmute_self: false,
+            is_hand_raised: false,
+            order: 0,
+        }));
+        let gc = session.group_call.as_ref().unwrap();
+        assert_eq!(
+            gc.participants.len(),
+            1,
+            "foreign rows are ignored, removal honored"
+        );
+        assert!(
+            gc.participants
+                .iter()
+                .all(|r| r.sender != ParticipantSender::User(5))
+        );
+    }
+
+    /// A live group-call state for a given chat, with an empty participant list. Tests that
+    /// need participants push rows via `apply_group_participant` or set the field afterward.
+    fn group_state(chat_id: i64, group_call_id: i32, can_manage: bool) -> GroupCallState {
+        GroupCallState {
+            chat_id,
+            group_call_id,
+            title: "Group".to_string(),
+            can_be_managed: can_manage,
+            is_joined: true,
+            need_rejoin: false,
+            phase: GroupCallPhase::Live,
+            participants: Vec::new(),
+            muted: false,
+            muted_by_admin: false,
+            can_unmute_self: true,
+            join_deadline: None,
+            pending_payload: None,
+            join_extra: None,
+        }
+    }
+
+    /// A session with a live group call for `chat_id` and a fake engine whose ops are
+    /// recorded. The caller drives events through the returned `records` handle.
+    fn group_live_session(
+        handle: &FakeClient,
+        chat_id: i64,
+        group_call_id: i32,
+        can_manage: bool,
+    ) -> (
+        TelegramSession,
+        std::sync::Arc<std::sync::Mutex<Vec<calls::FakeOp>>>,
+    ) {
+        let mut session = bot_chat_session(handle, UserKind::Regular);
+        session.apply(group_chat_with_video(chat_id, group_call_id));
+        session.calls.set_available(true);
+        let fake_engine = calls::FakeCallEngine::new();
+        let records = fake_engine.records_handle();
+        session.calls.set_engine(Box::new(fake_engine));
+        session.group_call = Some(group_state(chat_id, group_call_id, can_manage));
+        (session, records)
+    }
+
+    #[test]
+    fn group_join_button_visibility_gating() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        // A group chat with an already-bound active video chat: the "Join video chat" button is
+        // shown (joinable regardless of rights).
+        session.apply(group_chat_with_video(42, 55));
+        session.calls.set_available(true);
+        session
+            .calls
+            .set_engine(Box::new(calls::FakeCallEngine::new()));
+        assert!(session.group_video_chat_button_visible(42));
+        assert_eq!(session.group_video_chat_button_label(42), "Join video chat");
+        // A private chat has no group affordance.
+        let mut private = bot_chat_session(&handle, UserKind::Regular);
+        private.calls.set_available(true);
+        assert!(!private.group_video_chat_button_visible(42));
+        // A 1:1 call active: hidden.
+        session.calls.set_lifecycle(calls::Lifecycle::Dialing {
+            peer: 42,
+            call_id: 1,
+            is_video: false,
+        });
+        assert!(!session.group_video_chat_button_visible(42));
+        session.calls.set_lifecycle(calls::Lifecycle::Idle);
+        // A group call already active for this chat: hidden (the window is shown instead).
+        session.group_call = Some(group_state(42, 55, true));
+        assert!(!session.group_video_chat_button_visible(42));
+        session.group_call = None;
+        // Calls unavailable: hidden.
+        session.calls.set_available(false);
+        assert!(!session.group_video_chat_button_visible(42));
+    }
+
+    #[test]
+    fn group_start_button_admin_rights() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.apply(group_chat_with_video(42, 0)); // no call bound
+        session.calls.set_available(true);
+        session
+            .calls
+            .set_engine(Box::new(calls::FakeCallEngine::new()));
+        // Bind chat 42 as a supergroup; rights are derived from the participation status.
+        session.participation.apply(
+            r#"{"@type":"chat","id":42,"type":{"@type":"chatTypeSupergroup","supergroup_id":42,"is_channel":false}}"#,
+        );
+        // Case: plain member. No "Start video chat" button; cannot manage video chats.
+        session.participation.apply(
+            r#"{"@type":"supergroup","id":42,"is_channel":false,"is_forum":false,"is_active":true,"paid_message_star_count":0,"is_direct_messages_group":false,"status":{"@type":"chatMemberStatusMember"}}"#,
+        );
+        assert!(!session.group_video_chat_button_visible(42));
+        assert!(!session.can_manage_video_chats(42));
+        // Case: creator. The button is shown and the user may manage video chats.
+        session.participation.apply(
+            r#"{"@type":"supergroup","id":42,"is_channel":false,"is_forum":false,"is_active":true,"paid_message_star_count":0,"is_direct_messages_group":false,"status":{"@type":"chatMemberStatusCreator","is_member":true}}"#,
+        );
+        assert!(session.group_video_chat_button_visible(42));
+        assert_eq!(
+            session.group_video_chat_button_label(42),
+            "Start video chat"
+        );
+        assert!(session.can_manage_video_chats(42));
+        // Case: administrator whose granted rights include can_manage_video_chats.
+        session.participation.apply(
+            r#"{"@type":"supergroup","id":42,"is_channel":false,"is_forum":false,"is_active":true,"paid_message_star_count":0,"is_direct_messages_group":false,"status":{"@type":"chatMemberStatusAdministrator","can_be_edited":true,"rights":{"can_post_messages":true,"can_invite_users":true,"can_restrict_members":true,"can_promote_members":true,"can_manage_topics":true,"can_manage_video_chats":true}}}"#,
+        );
+        assert!(session.group_video_chat_button_visible(42));
+        assert!(session.can_manage_video_chats(42));
+        // Case: administrator WITHOUT the capability (fail closed). Button hidden.
+        session.participation.apply(
+            r#"{"@type":"supergroup","id":42,"is_channel":false,"is_forum":false,"is_active":true,"paid_message_star_count":0,"is_direct_messages_group":false,"status":{"@type":"chatMemberStatusAdministrator","can_be_edited":true,"rights":{"can_post_messages":true,"can_invite_users":true,"can_restrict_members":true,"can_promote_members":true,"can_manage_topics":true,"can_manage_video_chats":false}}}"#,
+        );
+        assert!(!session.group_video_chat_button_visible(42));
+        assert!(!session.can_manage_video_chats(42));
+    }
+
+    #[test]
+    fn group_join_flow_passes_server_text_to_connect_and_goes_live() {
+        // A second assertion of the join flow: the server response text is recorded verbatim in
+        // FakeOp::ConnectGroup (proving it is handed to ntg_connect), and a Connected event
+        // crosses the phase to Live.
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.apply(group_chat_with_video(42, 0));
+        session.calls.set_available(true);
+        let fake_engine = calls::FakeCallEngine::new();
+        let records = fake_engine.records_handle();
+        let events = fake_engine.events_handle();
+        session.calls.set_engine(Box::new(fake_engine));
+        session.start_or_join_group_call(42);
+        let extra = handle.last_extra_of_type("createVideoChat").unwrap();
+        apply_raw(
+            &mut session,
+            &format!(r#"{{"@type":"groupCallId","@extra":"{extra}","id":99}}"#),
+        );
+        session.poll_calls_at(Instant::now());
+        // joinVideoChat is in flight; its response text is recorded verbatim in ConnectGroup.
+        let server_text = r#"{"join":1}"#;
+        let join_extra = handle.last_extra_of_type("joinVideoChat").unwrap();
+        // TDLib carries a JSON-encoded group-call response as the `text` string, so the raw
+        // response must be double-encoded (the quotes around `join` are escaped) to be valid.
+        let text_value = serde_json::to_string(server_text).expect("response JSON encodes");
+        apply_raw(
+            &mut session,
+            &format!(r#"{{"@type":"text","@extra":"{join_extra}","text":{text_value}}}"#),
+        );
+        assert_eq!(
+            records.lock().unwrap().clone(),
+            vec![
+                calls::FakeOp::CreateGroup { chat_id: 42 },
+                calls::FakeOp::ConnectGroup {
+                    chat_id: 42,
+                    response: server_text.to_string(),
+                },
+            ]
+        );
+        assert_eq!(
+            session.group_call.as_ref().unwrap().phase,
+            GroupCallPhase::Connecting
+        );
+        // The transport comes up for the group chat -> Live and participants are requested.
+        events
+            .lock()
+            .unwrap()
+            .push_back(calls::CallEngineEvent::Connection {
+                chat_id: 42,
+                state: calls::ConnectionKind::Connected,
+            });
+        session.poll_calls_at(Instant::now());
+        assert_eq!(
+            session.group_call.as_ref().unwrap().phase,
+            GroupCallPhase::Live
+        );
+        assert!(handle.sent_any("\"@type\":\"loadGroupCallParticipants\""));
+    }
+
+    #[test]
+    fn group_connection_and_command_events_route_only_to_their_owner() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        session
+            .calls
+            .set_engine(Box::new(calls::FakeCallEngine::new()));
+        // A 1:1 call is Connecting (peer 42). A Connection event for a group chat id never
+        // matches the 1:1 peer, so it is ignored and the 1:1 call is not failed or altered.
+        session.calls.set_lifecycle(calls::Lifecycle::Connecting {
+            peer: 42,
+            call_id: 7,
+            is_outgoing: false,
+            started: Instant::now(),
+            emojis: vec![],
+            is_video: false,
+        });
+        session.apply_call_engine_event(calls::CallEngineEvent::Connection {
+            chat_id: -1001,
+            state: calls::ConnectionKind::Failed,
+        });
+        assert!(matches!(
+            session.calls.lifecycle(),
+            calls::Lifecycle::Connecting { peer: 42, .. }
+        ));
+        // Leave the 1:1 alone now.
+        session.calls.set_lifecycle(calls::Lifecycle::Idle);
+        // A group call is active for chat -1001. A Connection event for a 1:1 peer never
+        // matches the group chat, so the group call is untouched.
+        session.group_call = Some(group_state(-1001, 9, true));
+        session.apply_call_engine_event(calls::CallEngineEvent::Connection {
+            chat_id: 42,
+            state: calls::ConnectionKind::Failed,
+        });
+        assert!(session.group_call.is_some());
+        // A Connection event for the group's own chat DOES reach the group handler and fails it.
+        session.apply_call_engine_event(calls::CallEngineEvent::Connection {
+            chat_id: -1001,
+            state: calls::ConnectionKind::Failed,
+        });
+        assert!(session.group_call.is_none());
+        assert_eq!(
+            session.forward_notice.as_ref().unwrap().0,
+            "Video chat failed"
+        );
+    }
+
+    #[test]
+    fn group_participant_tag_and_cap_helpers() {
+        let row = |speaking, muted, raised| GroupCallRow {
+            sender: ParticipantSender::User(1),
+            is_current_user: false,
+            speaking,
+            muted_for_all: muted,
+            can_unmute_self: true,
+            hand_raised: raised,
+            order: 1,
+        };
+        assert_eq!(
+            TelegramSession::group_participant_tags(&row(true, true, true)),
+            "speaking, muted, raised hand"
+        );
+        assert_eq!(
+            TelegramSession::group_participant_tags(&row(true, false, false)),
+            "speaking"
+        );
+        assert_eq!(
+            TelegramSession::group_participant_tags(&row(false, false, false)),
+            ""
+        );
+        // The cap helper never renders more than 100 rows and reports the overflow count.
+        assert_eq!(TelegramSession::group_participant_cap(0), (0, 0));
+        assert_eq!(TelegramSession::group_participant_cap(100), (100, 0));
+        assert_eq!(TelegramSession::group_participant_cap(101), (100, 1));
+        assert_eq!(TelegramSession::group_participant_cap(250), (100, 150));
+    }
+
+    #[test]
+    fn group_unmute_visible_hides_toggle_when_admin_muted_and_locked() {
+        // Pure helper: an admin mute the user cannot lift hides the Unmute button.
+        assert!(!TelegramSession::group_unmute_visible(true, false));
+        assert!(TelegramSession::group_unmute_visible(true, true));
+        assert!(TelegramSession::group_unmute_visible(false, false));
+    }
+
+    #[test]
+    fn group_mute_flips_only_on_command_done_replay() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let (mut session, records) = group_live_session(&handle, 42, 7, false);
+        // Mute: no optimistic flip (muted stays false), the server is told, the engine op is
+        // recorded.
+        session.toggle_group_mute();
+        assert!(!session.group_call.as_ref().unwrap().muted);
+        assert_eq!(
+            handle
+                .sent_bodies_of_type("toggleGroupCallParticipantIsMuted")
+                .len(),
+            1
+        );
+        assert_eq!(
+            records.lock().unwrap().clone(),
+            vec![calls::FakeOp::SetMute {
+                user_id: 42,
+                muted: true
+            }]
+        );
+        // The engine ack flips the state.
+        session.poll_calls_at(Instant::now());
+        assert!(session.group_call.as_ref().unwrap().muted);
+    }
+
+    #[test]
+    fn group_leave_sends_leave_and_stops_and_notices() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let (mut session, records) = group_live_session(&handle, 42, 7, false);
+        session.leave_group_call();
+        assert_eq!(handle.sent_bodies_of_type("leaveGroupCall").len(), 1);
+        assert_eq!(
+            records.lock().unwrap().clone(),
+            vec![calls::FakeOp::Stop(42)]
+        );
+        assert!(session.group_call.is_none());
+        assert_eq!(
+            session.forward_notice.as_ref().unwrap().0.clone(),
+            "Left video chat"
+        );
+    }
+
+    #[test]
+    fn group_end_only_when_manageable_and_notices_ended() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        // can_be_managed = true: the End video chat button is shown and endGroupCall is sent.
+        let (mut session, records) = group_live_session(&handle, 42, 7, true);
+        assert!(session.group_end_button_visible());
+        session.end_group_call();
+        assert_eq!(handle.sent_bodies_of_type("endGroupCall").len(), 1);
+        assert_eq!(
+            records.lock().unwrap().clone(),
+            vec![calls::FakeOp::Stop(42)]
+        );
+        assert!(session.group_call.is_none());
+        assert_eq!(
+            session.forward_notice.as_ref().unwrap().0.clone(),
+            "Video chat ended"
+        );
+        // can_be_managed = false: the End button is hidden, and end falls back to a leave.
+        let fake2 = FakeClient::new();
+        let handle2 = fake2.clone();
+        let (mut session2, _) = group_live_session(&handle2, 42, 8, false);
+        assert!(!session2.group_end_button_visible());
+        session2.end_group_call();
+        assert_eq!(handle2.sent_bodies_of_type("endGroupCall").len(), 0);
+        assert_eq!(handle2.sent_bodies_of_type("leaveGroupCall").len(), 1);
+        assert!(session2.group_call.is_none());
+        assert_eq!(
+            session2.forward_notice.as_ref().unwrap().0.clone(),
+            "Left video chat"
+        );
+    }
+
+    #[test]
+    fn group_inactive_and_rejoin_notices() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let (mut session, _) = group_live_session(&handle, 42, 7, false);
+        // is_active false while joined -> "Video chat ended".
+        session.apply(TgEvent::GroupCall(Box::new(GroupCallInfo {
+            id: 7,
+            title: "Group".to_string(),
+            is_active: false,
+            is_joined: true,
+            need_rejoin: false,
+            can_be_managed: false,
+            participant_count: 0,
+            mute_new_participants: false,
+        })));
+        assert!(session.group_call.is_none());
+        assert_eq!(
+            session.forward_notice.as_ref().unwrap().0.clone(),
+            "Video chat ended"
+        );
+        // need_rejoin while joined -> "Disconnected from video chat" and no auto-rejoin.
+        let (mut session2, _) = group_live_session(&handle, 42, 7, false);
+        session2.apply(TgEvent::GroupCall(Box::new(GroupCallInfo {
+            id: 7,
+            title: "Group".to_string(),
+            is_active: true,
+            is_joined: true,
+            need_rejoin: true,
+            can_be_managed: false,
+            participant_count: 0,
+            mute_new_participants: false,
+        })));
+        assert!(session2.group_call.is_none());
+        assert_eq!(
+            session2.forward_notice.as_ref().unwrap().0.clone(),
+            "Disconnected from video chat"
+        );
+    }
+
+    #[test]
+    fn group_join_error_and_deadline_fail_join() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.apply(group_chat_with_video(42, 0));
+        session.calls.set_available(true);
+        session
+            .calls
+            .set_engine(Box::new(calls::FakeCallEngine::new()));
+        session.start_or_join_group_call(42);
+        let extra = handle.last_extra_of_type("createVideoChat").unwrap();
+        apply_raw(
+            &mut session,
+            &format!(r#"{{"@type":"groupCallId","@extra":"{extra}","id":99}}"#),
+        );
+        session.poll_calls_at(Instant::now());
+        // joinVideoChat is now in flight and correlated by its @extra.
+        let join_extra = handle.last_extra_of_type("joinVideoChat").unwrap();
+        apply_raw(
+            &mut session,
+            &format!(r#"{{"@type":"error","@extra":"{join_extra}","code":5,"message":"boom"}}"#),
+        );
+        assert!(session.group_call.is_none());
+        assert_eq!(
+            session.forward_notice.as_ref().unwrap().0.clone(),
+            "Couldn't join video chat"
+        );
+        // Deadline guard: a join step past the deadline is failed the same way.
+        let (mut s2, _) = group_live_session(&handle, 42, 7, false);
+        s2.group_call.as_mut().unwrap().phase = GroupCallPhase::Joining;
+        s2.group_call.as_mut().unwrap().join_deadline =
+            Some(Instant::now() - Duration::from_secs(1));
+        s2.poll_calls_at(Instant::now());
+        assert!(s2.group_call.is_none());
+        assert_eq!(
+            s2.forward_notice.as_ref().unwrap().0.clone(),
+            "Couldn't join video chat"
+        );
+    }
+
+    #[test]
+    fn group_command_failed_after_live_is_video_chat_failed() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let (mut session, records) = group_live_session(&handle, 42, 7, false);
+        records.lock().unwrap().clear();
+        // A SetMute (or any group command) failure after Live -> "Video chat failed".
+        session.apply_call_engine_event(calls::CallEngineEvent::CommandFailed {
+            op: calls::CallOp::SetMute { muted: true },
+        });
+        assert!(session.group_call.is_none());
+        assert_eq!(
+            session.forward_notice.as_ref().unwrap().0.clone(),
+            "Video chat failed"
+        );
+    }
+
+    #[test]
+    fn group_stale_error_after_end_shows_nothing() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.apply(group_chat_with_video(42, 0));
+        session.calls.set_available(true);
+        session
+            .calls
+            .set_engine(Box::new(calls::FakeCallEngine::new()));
+        // Drive a real join so a genuine joinVideoChat request is issued and its @extra is
+        // tracked in group_extras (a hardcoded token would never match the real correlation).
+        session.start_or_join_group_call(42);
+        let create_extra = handle.last_extra_of_type("createVideoChat").unwrap();
+        apply_raw(
+            &mut session,
+            &format!(r#"{{"@type":"groupCallId","@extra":"{create_extra}","id":99}}"#),
+        );
+        // Drain the queued GroupPayload so try_send_join_video_chat issues joinVideoChat.
+        session.poll_calls_at(Instant::now());
+        let join_extra = handle.last_extra_of_type("joinVideoChat").unwrap();
+        assert!(session.group_extras.iter().any(|e| e == &join_extra));
+        // The group call ends (a deliberate leave/end): its tracked extras are cleared.
+        session.end_group_call_notice("");
+        assert!(session.forward_notice.is_none());
+        assert!(session.group_call.is_none());
+        // A late error for the ended call's real joinVideoChat extra is no longer correlated
+        // (no live call and its extras were cleared), so nothing is shown.
+        apply_raw(
+            &mut session,
+            &format!(r#"{{"@type":"error","@extra":"{join_extra}","code":5,"message":"late"}}"#),
+        );
+        assert!(session.forward_notice.is_none());
+    }
+
+    #[test]
+    fn group_call_blocks_incoming_1to1_and_hides_buttons() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let (mut session, _) = group_live_session(&handle, 42, 7, false);
+        // A ringing 1:1 call while a group call is up is auto-discarded, no window opens.
+        session.apply(TgEvent::Call(Box::new(pending_call_info(9, 200, false))));
+        assert!(matches!(session.calls.lifecycle(), calls::Lifecycle::Idle));
+        assert_eq!(
+            handle.sent_bodies_of_type("discardCall").last().unwrap()["call_id"],
+            9
+        );
+        // The 1:1 Call/Video-call buttons are hidden while a group call is active.
+        assert!(!session.call_button_eligible(42));
+        assert!(!session.video_call_button_visible(42));
+    }
+
+    #[test]
+    fn group_call_account_switch_leaves_and_clears() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let (mut session, records) = group_live_session(&handle, 42, 7, false);
+        session.pending_me = Some(PendingMe {
+            extra: "acct".to_string(),
+            started_at: Instant::now(),
+        });
+        session.apply(TgEvent::Me {
+            account: AccountId::new(8).unwrap(),
+            extra: "acct".to_string(),
+            info: me_user("B"),
+        });
+        assert_eq!(handle.sent_bodies_of_type("leaveGroupCall").len(), 1);
+        assert_eq!(
+            records.lock().unwrap().clone(),
+            vec![calls::FakeOp::Stop(42)]
+        );
+        assert!(session.group_call.is_none());
+    }
+
+    #[test]
+    fn group_call_auth_loss_leaves_and_clears() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let (mut session, records) = group_live_session(&handle, 42, 7, false);
+        // Auth loss (Ready -> Closed) discards the live group call: it belongs to the lost
+        // session, so leaveGroupCall is sent (best effort), the engine transport is stopped,
+        // and the group-call window is cleared so nothing leaks into the next epoch.
+        session.apply(TgEvent::auth(AuthState::Closed));
+        assert_eq!(handle.sent_bodies_of_type("leaveGroupCall").len(), 1);
+        assert_eq!(
+            records.lock().unwrap().clone(),
+            vec![calls::FakeOp::Stop(42)]
+        );
+        assert!(session.group_call.is_none());
+    }
+
+    #[test]
+    fn group_call_chat_switch_keeps_call() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let (mut session, _) = group_live_session(&handle, 42, 7, false);
+        session.open_chat(42);
+        session.open_chat(7);
+        assert!(
+            session.group_call.is_some(),
+            "switching chats must not drop the group call"
         );
     }
 

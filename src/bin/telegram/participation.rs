@@ -17,6 +17,11 @@ pub(super) struct Rights {
     pub member: bool,
     pub joinable: bool,
     pub administrator: bool,
+    /// Whether the member can start/end a video chat
+    /// (`chatAdministratorRights.can_manage_video_chats`). True for a creator; for an
+    /// administrator only when their rights include it (fail closed: absent -> false).
+    /// A regular member cannot start.
+    pub can_manage_video_chats: bool,
     pub basic_messages: bool,
     pub post: bool,
     pub invite: bool,
@@ -99,6 +104,7 @@ pub(super) fn group_rights(event: &Value) -> Option<(Group, Rights)> {
         Some("chatMemberStatusCreator") if status["is_member"] == true => {
             rights.member = true;
             rights.administrator = true;
+            rights.can_manage_video_chats = true;
             rights.basic_messages = true;
             rights.post = true;
             rights.invite = true;
@@ -111,6 +117,10 @@ pub(super) fn group_rights(event: &Value) -> Option<(Group, Rights)> {
             let admin = &status["rights"];
             rights.member = true;
             rights.administrator = true;
+            // Fail closed: an administrator may start/end a video chat only when their granted
+            // rights explicitly include `can_manage_video_chats` (absent -> false, because a
+            // plain admin without the right cannot start a call).
+            rights.can_manage_video_chats = admin["can_manage_video_chats"] == true;
             rights.basic_messages = true;
             rights.post = admin["can_post_messages"] == true;
             rights.invite = admin["can_invite_users"] == true;

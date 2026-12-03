@@ -954,6 +954,7 @@ mod tests {
             permissions: ChatPermissions::default(),
             message_auto_delete_time: None,
             notification_settings: None,
+            video_chat: None,
             positions: Vec::new(),
         };
         assert_eq!(send_class(&private, &users), SendClass::Allowed);
@@ -972,6 +973,7 @@ mod tests {
             permissions: ChatPermissions::default(),
             message_auto_delete_time: None,
             notification_settings: None,
+            video_chat: None,
             positions: Vec::new(),
         };
         assert_eq!(send_class(&bot, &users), SendClass::BotPeer);
@@ -990,6 +992,7 @@ mod tests {
             permissions: ChatPermissions::default(),
             message_auto_delete_time: None,
             notification_settings: None,
+            video_chat: None,
             positions: Vec::new(),
         };
         assert_eq!(
@@ -1010,6 +1013,7 @@ mod tests {
             permissions: ChatPermissions::default(),
             message_auto_delete_time: None,
             notification_settings: None,
+            video_chat: None,
             positions: Vec::new(),
         };
         assert_eq!(send_class(&group, &users), SendClass::GroupOrChannel);
@@ -1027,6 +1031,7 @@ mod tests {
             permissions: ChatPermissions::default(),
             message_auto_delete_time: None,
             notification_settings: None,
+            video_chat: None,
             positions: Vec::new(),
         };
         assert_eq!(send_class(&channel, &users), SendClass::GroupOrChannel);
@@ -1047,6 +1052,7 @@ mod tests {
             permissions: ChatPermissions::default(),
             message_auto_delete_time: None,
             notification_settings: None,
+            video_chat: None,
             positions: Vec::new(),
         };
         assert_eq!(send_class(&secret, &users), SendClass::Secret);

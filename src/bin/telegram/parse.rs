@@ -24,9 +24,10 @@ use crate::telegram::join_requests::is_join_requests_extra;
 use crate::telegram::link_media;
 use crate::telegram::media;
 use crate::telegram::model::{
-    AuthState, ChatInfo, ChatKind, ChatPermissions, ChatUpdate, ConnectionState, ContentKind,
-    EmojiSpan, ForwardOrigin, ForwardOriginKind, Message, RasterPreviewRef, ReplyRef, ReplyResult,
-    TgEvent, TimelineMedia, UserInfo, UserKind,
+    AuthState, ChatInfo, ChatKind, ChatPermissions, ChatUpdate, ChatVideoChat, ConnectionState,
+    ContentKind, EmojiSpan, ForwardOrigin, ForwardOriginKind, GroupCallInfo,
+    GroupCallParticipantUpdate, Message, ParticipantSender, RasterPreviewRef, ReplyRef,
+    ReplyResult, TgEvent, TimelineMedia, UserInfo, UserKind,
 };
 use crate::telegram::moderation::is_moderation_extra;
 use crate::telegram::network_stats::is_network_stats_extra;
@@ -815,6 +816,44 @@ pub fn parse_update(raw: &str) -> Option<TgEvent> {
                 settings,
             }))
         }
+        "updateChatVideoChat" => {
+            let chat_id = i64_at(&v, "chat_id")?;
+            // The update carries the current video-chat binding; `None` when no
+            // group call is bound (fail closed: never assume a call is running).
+            let video_chat = parse_video_chat(v.get("video_chat"));
+            Some(TgEvent::Chat(ChatUpdate::VideoChat {
+                chat_id,
+                video_chat,
+            }))
+        }
+        "updateGroupCall" => {
+            let call = v.get("group_call")?;
+            Some(TgEvent::GroupCall(Box::new(GroupCallInfo {
+                id: i32_at(call, "id").unwrap_or(0),
+                title: str_at(call, "title").unwrap_or("").to_string(),
+                is_active: bool_at(call, "is_active").unwrap_or(false),
+                is_joined: bool_at(call, "is_joined").unwrap_or(false),
+                need_rejoin: bool_at(call, "need_rejoin").unwrap_or(false),
+                can_be_managed: bool_at(call, "can_be_managed").unwrap_or(false),
+                participant_count: i32_at(call, "participant_count").unwrap_or(0),
+                mute_new_participants: bool_at(call, "mute_new_participants").unwrap_or(false),
+            })))
+        }
+        "updateGroupCallParticipant" => {
+            let group_call_id = i32_at(&v, "group_call_id")?;
+            let p = v.get("participant")?;
+            let participant_id = parse_participant_sender(p.get("participant_id"))?;
+            Some(TgEvent::GroupCallParticipant(GroupCallParticipantUpdate {
+                group_call_id,
+                participant_id,
+                is_current_user: bool_at(p, "is_current_user").unwrap_or(false),
+                is_speaking: bool_at(p, "is_speaking").unwrap_or(false),
+                is_muted_for_all_users: bool_at(p, "is_muted_for_all_users").unwrap_or(false),
+                can_unmute_self: bool_at(p, "can_unmute_self").unwrap_or(false),
+                is_hand_raised: bool_at(p, "is_hand_raised").unwrap_or(false),
+                order: i64_at(p, "order").unwrap_or(0),
+            }))
+        }
         "updateChatPosition" => {
             let chat_id = i64_at(&v, "chat_id")?;
             // `updateChatPosition` reports the new position for a single list, so the
@@ -1074,6 +1113,34 @@ pub fn parse_update(raw: &str) -> Option<TgEvent> {
                 id: i32_at(&v, "id").unwrap_or(0),
             },
         }),
+        // A `groupCallId` reply to `createVideoChat`: the server-assigned group call
+        // id, consumed only on the `fzvg` group-call lane. It always carries an
+        // `@extra`, so it is routed as a correlated `Reply`.
+        "groupCallId" => {
+            let extra = v.get("@extra")?.as_str()?.to_string();
+            Some(TgEvent::Reply {
+                extra,
+                result: ReplyResult::GroupCallId {
+                    id: i32_at(&v, "id").unwrap_or(0),
+                },
+            })
+        }
+        // A `text` reply carries the server's join response for `joinVideoChat`
+        // (the NTgCalls join response). Only the `fzvg` group-call lane consumes it;
+        // any other `text` reply is left to the generic fallback below.
+        "text"
+            if v.get("@extra")
+                .and_then(Value::as_str)
+                .is_some_and(super::calls::is_group_extra) =>
+        {
+            let extra = v.get("@extra")?.as_str()?.to_string();
+            Some(TgEvent::Reply {
+                extra,
+                result: ReplyResult::GroupCallText {
+                    text: str_at(&v, "text").unwrap_or("").to_string(),
+                },
+            })
+        }
         _ => {
             // Any reply carrying an @extra that we do not otherwise model.
             v.get("@extra")
@@ -1154,6 +1221,9 @@ pub(crate) fn chat_from(v: &Value) -> Option<ChatInfo> {
     let notification_settings = v
         .get("notification_settings")
         .and_then(ChatNotificationSettings::parse);
+    // The authoritative video-chat binding comes only from TDLib; `None` while
+    // unknown or when no group call is bound (fail closed: never assume a call).
+    let video_chat = parse_video_chat(v.get("video_chat"));
     Some(ChatInfo {
         id,
         title,
@@ -1168,7 +1238,32 @@ pub(crate) fn chat_from(v: &Value) -> Option<ChatInfo> {
         permissions,
         message_auto_delete_time,
         notification_settings,
+        video_chat,
     })
+}
+
+/// Parse a `videoChat` object (from a chat's `video_chat` field or
+/// `updateChatVideoChat`). Returns `None` when the object is absent, null, or
+/// malformed (fail closed: a group call is never assumed without a carried
+/// `group_call_id`).
+fn parse_video_chat(v: Option<&Value>) -> Option<ChatVideoChat> {
+    let t = v.filter(|t| !t.is_null())?;
+    Some(ChatVideoChat {
+        group_call_id: i32_at(t, "group_call_id").unwrap_or(0),
+        has_participants: bool_at(t, "has_participants").unwrap_or(false),
+    })
+}
+
+/// Parse a `MessageSender` used as a group-call participant id. Only
+/// `messageSenderUser`/`messageSenderChat` are modelled; any other sender kind
+/// fails closed (the participant row is dropped rather than shown anonymously).
+fn parse_participant_sender(v: Option<&Value>) -> Option<ParticipantSender> {
+    let t = v?;
+    match str_at(t, "@type") {
+        Some("messageSenderUser") => Some(ParticipantSender::User(i64_at(t, "user_id")?)),
+        Some("messageSenderChat") => Some(ParticipantSender::Chat(i64_at(t, "chat_id")?)),
+        _ => None,
+    }
 }
 /// Parse the `can_send_polls` permission and the derived `can_send_messages` from a
 /// `chatPermissions` object (present on a `chat` as `permissions`, or on an
@@ -4428,6 +4523,7 @@ mod tests {
         "fzys",
         "fzyx",
         "fzvc",
+        "fzvg",
     ];
     #[test]
     fn write_lane_prefixes_never_collide_with_existing_lanes() {
@@ -4477,6 +4573,48 @@ mod tests {
                 "fzyx and {known:?} are not prefix-disjoint"
             );
         }
+    }
+    #[test]
+    fn group_call_prefix_is_disjoint_from_existing_lanes() {
+        // The `fzvg` group-call lane must never be a prefix of, nor prefixed by, any
+        // other lane tag, so a group-call reply is never mis-claimed by a sibling
+        // lane (in particular it must not collide with the 1:1 `fzvc` call lane).
+        // `fzvg` is itself a member of `KNOWN_PREFIXES`, so the self-comparison is
+        // excluded.
+        for known in KNOWN_PREFIXES {
+            if *known == "fzvg" {
+                continue;
+            }
+            let cand_prefix_of_known = known.starts_with("fzvg");
+            let known_prefix_of_cand = "fzvg".starts_with(known);
+            assert!(
+                !cand_prefix_of_known && !known_prefix_of_cand,
+                "fzvg and {known:?} are not prefix-disjoint"
+            );
+        }
+    }
+    #[test]
+    fn group_call_text_reply_routes_only_to_the_group_lane() {
+        // A `text` reply carrying an `fzvg`-prefixed @extra is a joinVideoChat
+        // response: it must surface the server's join response, not be swallowed as
+        // an `Empty` reply. Any other `text` reply falls through to `Empty`.
+        let join = r#"{"@type":"text","@extra":"fzvg0","text":"{\"ufrag\":\"x\"}"}"#;
+        assert!(matches!(
+            super::parse_update(join),
+            Some(super::TgEvent::Reply {
+                extra,
+                result: super::ReplyResult::GroupCallText { text },
+            }) if extra == "fzvg0" && text.contains("ufrag")
+        ));
+        // An unrelated `text` reply (e.g. a search entities result) stays `Empty`.
+        let other = r#"{"@type":"text","@extra":"ab1","text":"hello"}"#;
+        assert!(matches!(
+            super::parse_update(other),
+            Some(super::TgEvent::Reply {
+                result: super::ReplyResult::Empty,
+                ..
+            })
+        ));
     }
     #[test]
     fn chat_export_history_replies_route_only_to_the_export_lane() {
@@ -4735,6 +4873,107 @@ mod tests {
             super::parse_update(ok_reply),
             Some(super::TgEvent::Reply { extra, result: super::ReplyResult::Empty })
                 if extra == "fzvc4"
+        ));
+    }
+
+    #[test]
+    fn chat_video_chat_and_update_parse() {
+        // A chat object with a video_chat binding parses the group-call id and the
+        // has_participants flag into ChatInfo.video_chat.
+        let chat = r#"{
+            "@type":"chat",
+            "id":20,
+            "title":"Group",
+            "video_chat":{"@type":"videoChat","group_call_id":99,"has_participants":true}
+        }"#;
+        match super::parse_update(chat) {
+            Some(super::TgEvent::Chat(crate::telegram::model::ChatUpdate::Full(info))) => {
+                let vc = info.video_chat.expect("video_chat must parse");
+                assert_eq!(vc.group_call_id, 99);
+                assert!(vc.has_participants);
+            }
+            other => panic!("expected Full chat, got {other:?}"),
+        }
+        // An updateChatVideoChat applies as a field-scoped VideoChat update.
+        let upd = r#"{"@type":"updateChatVideoChat","chat_id":20,"video_chat":{"@type":"videoChat","group_call_id":55,"has_participants":false}}"#;
+        assert!(matches!(
+            super::parse_update(upd),
+            Some(super::TgEvent::Chat(crate::telegram::model::ChatUpdate::VideoChat {
+                chat_id: 20,
+                video_chat: Some(vc),
+            })) if vc.group_call_id == 55 && !vc.has_participants
+        ));
+        // An update carrying no video_chat clears the binding (fail closed).
+        let cleared = r#"{"@type":"updateChatVideoChat","chat_id":20,"video_chat":null}"#;
+        assert!(matches!(
+            super::parse_update(cleared),
+            Some(super::TgEvent::Chat(
+                crate::telegram::model::ChatUpdate::VideoChat {
+                    chat_id: 20,
+                    video_chat: None,
+                }
+            ))
+        ));
+    }
+
+    #[test]
+    fn group_call_update_participant_and_id_reply_parse() {
+        // updateGroupCall parses into GroupCall and the Debug impl redacts the title.
+        let upd = r#"{
+            "@type":"updateGroupCall",
+            "group_call":{"@type":"groupCall","id":99,"title":"Admin group","is_active":true,"is_joined":true,"need_rejoin":false,"can_be_managed":true,"participant_count":5,"mute_new_participants":false}
+        }"#;
+        match super::parse_update(upd) {
+            Some(super::TgEvent::GroupCall(info)) => {
+                assert_eq!(info.id, 99);
+                assert!(info.is_active);
+                assert!(info.is_joined);
+                assert!(info.can_be_managed);
+                assert_eq!(info.participant_count, 5);
+                let debug = format!("{:?}", info);
+                assert!(debug.contains("<redacted>"), "must redact title: {debug}");
+                assert!(!debug.contains("Admin"), "title leaked: {debug}");
+            }
+            other => panic!("expected GroupCall, got {other:?}"),
+        }
+        // updateGroupCallParticipant parses the live participant row.
+        let part = r#"{
+            "@type":"updateGroupCallParticipant",
+            "group_call_id":99,
+            "participant":{
+                "@type":"groupCallParticipant",
+                "participant_id":{"@type":"messageSenderUser","user_id":77},
+                "is_current_user":false,
+                "is_speaking":true,
+                "is_muted_for_all_users":false,
+                "can_unmute_self":true,
+                "is_hand_raised":true,
+                "order":"100"
+            }
+        }"#;
+        match super::parse_update(part) {
+            Some(super::TgEvent::GroupCallParticipant(p)) => {
+                assert_eq!(p.group_call_id, 99);
+                assert_eq!(
+                    p.participant_id,
+                    crate::telegram::model::ParticipantSender::User(77)
+                );
+                assert!(p.is_speaking);
+                assert!(p.is_hand_raised);
+                assert!(p.can_unmute_self);
+                assert_eq!(p.order, 100);
+            }
+            other => panic!("expected GroupCallParticipant, got {other:?}"),
+        }
+        // A malformed participant without a sender id is dropped.
+        let bad = r#"{"@type":"updateGroupCallParticipant","group_call_id":99,"participant":{"@type":"groupCallParticipant","is_current_user":true}}"#;
+        assert!(super::parse_update(bad).is_none());
+        // A groupCallId reply routes to the fzvg lane with the server-assigned id.
+        let id_reply = r#"{"@type":"groupCallId","@extra":"fzvg7","id":123}"#;
+        assert!(matches!(
+            super::parse_update(id_reply),
+            Some(super::TgEvent::Reply { extra, result: super::ReplyResult::GroupCallId { id: 123 } })
+                if extra == "fzvg7"
         ));
     }
 }

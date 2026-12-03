@@ -159,6 +159,21 @@ pub struct ChatInfo {
     /// host has not yet learned them. Never taken from the mute coordinator's last edit,
     /// which only reflects a chat the user recently toggled.
     pub notification_settings: Option<ChatNotificationSettings>,
+    /// The chat's live video-chat (group call) binding, taken only from TDLib
+    /// (`chat.video_chat` / `updateChatVideoChat`). `Some` only when a group call
+    /// is, or has been, active in the chat; `group_call_id` is 0 when the call is
+    /// gone. `None` while the host has not yet learned it.
+    pub video_chat: Option<ChatVideoChat>,
+}
+
+/// A TDLib `videoChat` object: the group-call binding on a chat. Parsed from a
+/// chat's `video_chat` field or an `updateChatVideoChat` update. `group_call_id`
+/// is 0 when no group call is active; `has_participants` reports whether the
+/// call has any participants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatVideoChat {
+    pub group_call_id: i32,
+    pub has_participants: bool,
 }
 /// A partial (field-scoped) change to a chat. The app merges these into the
 /// existing `ChatInfo` so an update never wipes unrelated metadata.
@@ -212,6 +227,14 @@ pub enum ChatUpdate {
     NotificationSettings {
         chat_id: i64,
         settings: ChatNotificationSettings,
+    },
+    /// The chat's video-chat binding changed (`updateChatVideoChat`). `video_chat`
+    /// is `None` when the update reports no group call (fail closed: never assume a
+    /// call is running without evidence). Merged into the existing chat so a video-
+    /// chat update never wipes unrelated metadata.
+    VideoChat {
+        chat_id: i64,
+        video_chat: Option<ChatVideoChat>,
     },
 }
 /// How a message's content is represented for display.
@@ -694,6 +717,12 @@ pub enum ReplyResult {
     Error { code: i64, message: String },
     /// A `callId` reply to `createCall`/`acceptCall` (the server-assigned call id).
     CallId { id: i32 },
+    /// A `groupCallId` reply to `createVideoChat` (the server-assigned group call
+    /// id, needed only on the `fzvg` group-call lane).
+    GroupCallId { id: i32 },
+    /// A `text` reply to `joinVideoChat` (the server's join response payload for
+    /// NTgCalls), needed only on the `fzvg` group-call lane.
+    GroupCallText { text: String },
     /// No payload of interest.
     Empty,
 }
@@ -821,6 +850,75 @@ impl fmt::Debug for CallSignaling {
         f.debug_struct("CallSignaling")
             .field("call_id", &self.call_id)
             .field("data", &self.data.len())
+            .finish()
+    }
+}
+
+/// A parsed `updateGroupCall` update: the live state of a chat's group call. The
+/// call id and title are redacted in `Debug` (a title is a human name, and the
+/// id is never a stable user/chat id the UI needs to reason about).
+#[derive(Clone, PartialEq, Eq)]
+pub struct GroupCallInfo {
+    pub id: i32,
+    pub title: String,
+    pub is_active: bool,
+    pub is_joined: bool,
+    pub need_rejoin: bool,
+    pub can_be_managed: bool,
+    pub participant_count: i32,
+    pub mute_new_participants: bool,
+}
+
+impl fmt::Debug for GroupCallInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GroupCallInfo")
+            .field("id", &self.id)
+            .field("title", &"<redacted>")
+            .field("is_active", &self.is_active)
+            .field("is_joined", &self.is_joined)
+            .field("need_rejoin", &self.need_rejoin)
+            .field("can_be_managed", &self.can_be_managed)
+            .field("participant_count", &self.participant_count)
+            .field("mute_new_participants", &self.mute_new_participants)
+            .finish()
+    }
+}
+
+/// A `MessageSender` used as a group-call participant id. Only the two sender
+/// kinds TDLib actually uses for participants are modelled; anything else fails
+/// closed (it is dropped during parse).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ParticipantSender {
+    User(i64),
+    Chat(i64),
+}
+
+/// A parsed `updateGroupCallParticipant` update: one participant's live state in
+/// a group call. The participant id and sort order are redacted in `Debug` (the
+/// id is never a name, and the order is an internal sort key).
+#[derive(Clone, PartialEq, Eq)]
+pub struct GroupCallParticipantUpdate {
+    pub group_call_id: i32,
+    pub participant_id: ParticipantSender,
+    pub is_current_user: bool,
+    pub is_speaking: bool,
+    pub is_muted_for_all_users: bool,
+    pub can_unmute_self: bool,
+    pub is_hand_raised: bool,
+    pub order: i64,
+}
+
+impl fmt::Debug for GroupCallParticipantUpdate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GroupCallParticipantUpdate")
+            .field("group_call_id", &self.group_call_id)
+            .field("participant_id", &"<redacted>")
+            .field("is_current_user", &self.is_current_user)
+            .field("is_speaking", &self.is_speaking)
+            .field("is_muted_for_all_users", &self.is_muted_for_all_users)
+            .field("can_unmute_self", &self.can_unmute_self)
+            .field("is_hand_raised", &self.is_hand_raised)
+            .field("order", &"<redacted>")
             .finish()
     }
 }
@@ -1249,6 +1347,10 @@ pub enum TgEvent {
     /// A parsed `updateNewCallSignalingData`: signaling bytes from the peer that
     /// must be fed to the media engine.
     CallSignaling(CallSignaling),
+    /// A parsed `updateGroupCall`: the live state of a chat's group call.
+    GroupCall(Box<GroupCallInfo>),
+    /// A parsed `updateGroupCallParticipant`: one participant's live state.
+    GroupCallParticipant(GroupCallParticipantUpdate),
 }
 impl TgEvent {
     /// Build an [`TgEvent::Auth`] event from a typed state, reconstructing a minimal
@@ -1530,6 +1632,10 @@ impl fmt::Debug for TgEvent {
             TgEvent::StoryPostFailed => f.write_str("StoryPostFailed(<redacted>)"),
             TgEvent::Call(info) => f.debug_tuple("Call").field(info).finish(),
             TgEvent::CallSignaling(s) => f.debug_tuple("CallSignaling").field(s).finish(),
+            TgEvent::GroupCall(info) => f.debug_tuple("GroupCall").field(info).finish(),
+            TgEvent::GroupCallParticipant(p) => {
+                f.debug_tuple("GroupCallParticipant").field(p).finish()
+            }
         }
     }
 }

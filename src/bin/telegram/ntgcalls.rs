@@ -384,6 +384,10 @@ type OnConnectionChangeCallback =
     unsafe extern "C" fn(*mut c_void, ConnectionCb, *mut c_void) -> c_int;
 type Mute = unsafe extern "C" fn(*mut c_void, i64, *mut bool) -> c_int;
 type Unmute = unsafe extern "C" fn(*mut c_void, i64, *mut bool) -> c_int;
+/// `ntg_connect(handle, chat_id, params, is_presentation)` (see ntgcalls.h
+/// v3.0.7): connect a group call using the server's join response. Returns an
+/// `ntg_result` (0 = OK). The `is_presentation` flag is a C `bool`.
+type Connect = unsafe extern "C" fn(*mut c_void, i64, *const c_char, bool) -> c_int;
 type GetMediaDevices = unsafe extern "C" fn(*mut MediaDevices) -> c_int;
 type ProtocolFree = unsafe extern "C" fn(*mut Protocol);
 type MediaDevicesFree = unsafe extern "C" fn(*mut MediaDevices);
@@ -419,6 +423,7 @@ pub struct Ntgcalls {
     on_frames_callback: OnFramesCallback,
     mute: Mute,
     unmute: Unmute,
+    connect: Connect,
     get_media_devices: GetMediaDevices,
     protocol_free: ProtocolFree,
     media_devices_free: MediaDevicesFree,
@@ -465,6 +470,7 @@ impl Ntgcalls {
             on_connection_change_callback,
             mute,
             unmute,
+            connect,
             get_media_devices,
             protocol_free,
             media_devices_free,
@@ -521,6 +527,7 @@ impl Ntgcalls {
                     .map_err(missing)?,
                 *library.get::<Mute>(b"ntg_mute\0").map_err(missing)?,
                 *library.get::<Unmute>(b"ntg_unmute\0").map_err(missing)?,
+                *library.get::<Connect>(b"ntg_connect\0").map_err(missing)?,
                 *library
                     .get::<GetMediaDevices>(b"ntg_get_media_devices\0")
                     .map_err(missing)?,
@@ -573,6 +580,7 @@ impl Ntgcalls {
             on_frames_callback,
             mute,
             unmute,
+            connect,
             get_media_devices,
             protocol_free,
             media_devices_free,
@@ -607,6 +615,26 @@ impl Ntgcalls {
         // SAFETY: out was allocated by the library and is freed exactly once, here.
         unsafe { (self.string_free)(out) };
         Ok(payload)
+    }
+
+    /// Connect a group call using the server's join response. This is the
+    /// NTgCalls counterpart of joining a video chat: `params` is the join
+    /// response string TDLib returned (`joinVideoChat`'s `Text`, or the
+    /// `GroupCallInfo.join_payload` for `createGroupCall`/`joinGroupCall`),
+    /// which NTgCalls consumes to establish the media transport. `is_presentation`
+    /// is true only when the user joins as a screen-share presenter (always false
+    /// for the voice lane); for a standard join it is false.
+    pub fn connect(&self, chat_id: i64, params: &str, is_presentation: bool) -> Result<(), String> {
+        let params_c = std::ffi::CString::new(params).unwrap_or_default();
+        // SAFETY: signature matches ntgcalls.h. params points to a NUL-terminated
+        // string the caller keeps alive for this call; NTgCalls reads it
+        // synchronously and does not retain it after returning.
+        let rc =
+            unsafe { (self.connect)(self.instance, chat_id, params_c.as_ptr(), is_presentation) };
+        if rc != NTG_OK {
+            return Err(self.map_error(rc));
+        }
+        Ok(())
     }
 
     /// Set stream sources for a call in the given `mode` (`NTG_STREAM_MODE_CAPTURE`
@@ -1275,6 +1303,34 @@ mod tests {
                 MediaDescription::default(),
             )
             .expect("set no-microphone capture sources");
+        calls.stop(chat_id).expect("stop the group call");
+    }
+
+    /// Requires FUZZYGRAM_NTGCALLS to point at the v3.0.7 libntgcalls.so. No
+    /// network and no credentials: `ntg_connect` consumes the server's join
+    /// response string, so a malformed/foreign value must surface as a clean `Err`
+    /// (never a panic or a segfault). We create a group room, feed a bogus response
+    /// to `connect`, assert the mapped error, and stop the call.
+    #[test]
+    #[ignore = "requires FUZZYGRAM_NTGCALLS pointing at the v3.0.7 libntgcalls.so; no network"]
+    fn ntgcalls_group_spike_connect_rejects_bad_response() {
+        let path = resolve_library_path()
+            .expect("set FUZZYGRAM_NTGCALLS to the absolute path of the v3.0.7 libntgcalls.so");
+        let calls = Ntgcalls::load(&path).expect("load the NTgCalls shared library");
+        let chat_id: i64 = -1001755228712;
+        let _payload = calls
+            .create_group_call(chat_id)
+            .expect("create a group call join payload");
+        // A join response that is neither valid JSON nor a known SDP join string:
+        // NTgCalls must reject it with a mapped native error rather than crash.
+        let bad_response = "not-a-real-join-response";
+        let err = calls
+            .connect(chat_id, bad_response, false)
+            .expect_err("a bogus join response must fail to connect");
+        assert!(
+            !err.is_empty(),
+            "the native error must be mapped to a message"
+        );
         calls.stop(chat_id).expect("stop the group call");
     }
 
