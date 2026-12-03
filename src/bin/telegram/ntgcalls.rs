@@ -50,10 +50,17 @@ pub(crate) const NTG_STREAM_MODE_PLAYBACK: c_int = 1;
 /// frames are surfaced to the 1:1 video lane; microphone/speaker frames do not
 /// reach the frames callback.
 const NTG_STREAM_DEVICE_CAMERA: c_int = 2;
+/// `ntg_stream_device::NTG_STREAM_DEVICE_SCREEN` (see ntgcalls.h). Screen frames
+/// (both a local share's capture frames and a remote participant's presentation
+/// frames) are surfaced to the frames callback, exactly as camera frames are.
+const NTG_STREAM_DEVICE_SCREEN: c_int = 3;
 /// `ntg_media_source::NTG_MEDIA_SOURCE_DEVICE` (see ntgcalls.h): an actual
 /// capture device (microphone/speaker/camera) named by `input`.
 #[allow(dead_code)]
 const NTG_MEDIA_SOURCE_DEVICE: c_int = 4;
+/// `ntg_media_source::NTG_MEDIA_SOURCE_DESKTOP` (see ntgcalls.h): a screen
+/// (desktop) capture source, used for the screen-share presentation lane.
+const NTG_MEDIA_SOURCE_DESKTOP: c_int = 5;
 /// `ntg_media_source::NTG_MEDIA_SOURCE_EXTERNAL` (see ntgcalls.h): the peer
 /// pushes frames into the receiver; `input` is unused. Setting the playback
 /// camera description to this source is what makes remote video frames flow to
@@ -164,6 +171,23 @@ impl VideoDescription {
             keep_open: false,
         }
     }
+
+    /// A screen-capture device description (the presentation source). `input`
+    /// points to the (already NUL-terminated) screen name from
+    /// `ntg_get_media_devices`; the caller keeps the bytes alive until the call
+    /// that uses it is stopped. A desktop source is used (not a capture device),
+    /// so NTgCalls captures the screen and delivers frames to the frames callback.
+    /// Auto-resolution is requested.
+    pub fn screen(input: *mut c_char) -> Self {
+        Self {
+            media_source: NTG_MEDIA_SOURCE_DESKTOP,
+            width: 0,
+            height: 0,
+            fps: 0,
+            input,
+            keep_open: false,
+        }
+    }
 }
 
 /// Mirrors the by-value C struct `ntg_media_description` from ntgcalls.h. Each
@@ -203,6 +227,40 @@ impl MediaDescription {
             speaker: speaker.unwrap_or(std::ptr::null_mut()),
             camera: camera.unwrap_or(std::ptr::null_mut()),
             screen: std::ptr::null_mut(),
+        }
+    }
+
+    /// A capture media description that attaches a screen source instead of a
+    /// camera (the screen-share lane). The camera slot stays empty and the
+    /// screen slot carries the presentation source; audio is unchanged.
+    pub fn capture_screen(
+        mic: Option<*mut AudioDescription>,
+        speaker: Option<*mut AudioDescription>,
+        screen: Option<*mut VideoDescription>,
+    ) -> Self {
+        Self {
+            microphone: mic.unwrap_or(std::ptr::null_mut()),
+            speaker: speaker.unwrap_or(std::ptr::null_mut()),
+            camera: std::ptr::null_mut(),
+            screen: screen.unwrap_or(std::ptr::null_mut()),
+        }
+    }
+
+    /// A capture media description that may carry BOTH a camera and a screen source
+    /// (the group-call capture lane keeps the camera while a screen share is active).
+    /// Either video slot may be `None` to leave that source out; the audio slots carry
+    /// the microphone/speaker as before.
+    pub fn capture_with_video(
+        mic: Option<*mut AudioDescription>,
+        speaker: Option<*mut AudioDescription>,
+        camera: Option<*mut VideoDescription>,
+        screen: Option<*mut VideoDescription>,
+    ) -> Self {
+        Self {
+            microphone: mic.unwrap_or(std::ptr::null_mut()),
+            speaker: speaker.unwrap_or(std::ptr::null_mut()),
+            camera: camera.unwrap_or(std::ptr::null_mut()),
+            screen: screen.unwrap_or(std::ptr::null_mut()),
         }
     }
 
@@ -392,6 +450,12 @@ type CreateInstance = unsafe extern "C" fn() -> *mut c_void;
 type Destroy = unsafe extern "C" fn(*mut c_void);
 type GetVersion = unsafe extern "C" fn() -> *const c_char;
 type CreateCall = unsafe extern "C" fn(*mut c_void, i64, *mut *mut c_char) -> c_int;
+/// `ntg_init_presentation(handle, chat_id, char** out)` (see ntgcalls.h v3.0.7):
+/// begin a local screen-share presentation and return its join payload in `out`.
+type InitPresentation = unsafe extern "C" fn(*mut c_void, i64, *mut *mut c_char) -> c_int;
+/// `ntg_stop_presentation(handle, chat_id)` (see ntgcalls.h v3.0.7): end the
+/// local screen-share presentation.
+type StopPresentation = unsafe extern "C" fn(*mut c_void, i64) -> c_int;
 type SetStreamSources = unsafe extern "C" fn(*mut c_void, i64, c_int, MediaDescription) -> c_int;
 type Stop = unsafe extern "C" fn(*mut c_void, i64) -> c_int;
 type StringFree = unsafe extern "C" fn(*mut c_char);
@@ -439,10 +503,16 @@ type AddIncomingVideo = unsafe extern "C" fn(
 type RemoveIncomingVideo =
     unsafe extern "C" fn(*mut c_void, i64, *const c_char, *mut bool) -> c_int;
 
-/// The (microphone, speaker, camera) device names reported by the library's first
-/// matching entries, each `None` when that device kind is absent. Factored into a
-/// type alias so `default_devices` keeps a readable signature.
-type DefaultDevices = (Option<String>, Option<String>, Option<String>);
+/// The (microphone, speaker, camera, screen) device names reported by the
+/// library's first matching entries, each `None` when that device kind is
+/// absent. Factored into a type alias so `default_devices` keeps a readable
+/// signature.
+type DefaultDevices = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
 
 /// A loaded NTgCalls instance handle plus the C functions the call lane uses.
 /// The [`Library`] is leaked (never `dlclose`d) so the NTgCalls worker threads
@@ -454,6 +524,8 @@ pub struct Ntgcalls {
     _library: &'static Library,
     instance: *mut c_void,
     create_call: CreateCall,
+    init_presentation: InitPresentation,
+    stop_presentation: StopPresentation,
     set_stream_sources: SetStreamSources,
     stop: Stop,
     string_free: StringFree,
@@ -502,6 +574,8 @@ impl Ntgcalls {
         let missing = |_| "ntgcalls does not export the required modern C ABI.".to_owned();
         let (
             create_call,
+            init_presentation,
+            stop_presentation,
             set_stream_sources,
             stop,
             string_free,
@@ -534,6 +608,12 @@ impl Ntgcalls {
             (
                 *library
                     .get::<CreateCall>(b"ntg_create_call\0")
+                    .map_err(missing)?,
+                *library
+                    .get::<InitPresentation>(b"ntg_init_presentation\0")
+                    .map_err(missing)?,
+                *library
+                    .get::<StopPresentation>(b"ntg_stop_presentation\0")
                     .map_err(missing)?,
                 *library
                     .get::<SetStreamSources>(b"ntg_set_stream_sources\0")
@@ -621,6 +701,8 @@ impl Ntgcalls {
             _library: library,
             instance,
             create_call,
+            init_presentation,
+            stop_presentation,
             set_stream_sources,
             stop,
             string_free,
@@ -673,6 +755,45 @@ impl Ntgcalls {
         // SAFETY: out was allocated by the library and is freed exactly once, here.
         unsafe { (self.string_free)(out) };
         Ok(payload)
+    }
+
+    /// Begin a local screen-share presentation for the group call and return its
+    /// join payload (the string TDLib places into
+    /// `startGroupCallScreenSharing.payload`; its `ssrc` becomes
+    /// `audio_source_id`). The `chat_id` is the group-call connection key. The
+    /// caller hands the payload to TDLib and, on the server's `Text` response,
+    /// connects the presentation lane with [`Self::connect`] and
+    /// `is_presentation = true`.
+    pub fn init_presentation(&self, chat_id: i64) -> Result<String, String> {
+        let mut out: *mut c_char = std::ptr::null_mut();
+        // SAFETY: the function signature matches ntgcalls.h. The library allocates
+        // a NUL-terminated string into `out` which must be freed via string_free.
+        let rc = unsafe { (self.init_presentation)(self.instance, chat_id, &mut out) };
+        if rc != NTG_OK {
+            return Err(self.map_error(rc));
+        }
+        if out.is_null() {
+            return Err("ntg_init_presentation returned a null payload.".to_owned());
+        }
+        // SAFETY: out points to a NUL-terminated string the library owns; copy it
+        // into Rust before the single string_free call below.
+        let payload = unsafe { CStr::from_ptr(out) }
+            .to_string_lossy()
+            .into_owned();
+        // SAFETY: out was allocated by the library and is freed exactly once, here.
+        unsafe { (self.string_free)(out) };
+        Ok(payload)
+    }
+
+    /// End the local screen-share presentation for the group call (the engine
+    /// counterpart of `endGroupCallScreenSharing`).
+    pub fn stop_presentation(&self, chat_id: i64) -> Result<(), String> {
+        // SAFETY: signature matches ntgcalls.h; takes only the handle and chat_id.
+        let rc = unsafe { (self.stop_presentation)(self.instance, chat_id) };
+        if rc != NTG_OK {
+            return Err(self.map_error(rc));
+        }
+        Ok(())
     }
 
     /// Connect a group call using the server's join response. This is the
@@ -968,8 +1089,8 @@ impl Ntgcalls {
     }
 
     /// Enumerate audio+videos devices and return the names of the first
-    /// microphone, first speaker, and first camera (the system defaults we use).
-    /// A `None` element means no such device was found.
+    /// microphone, first speaker, first camera, and first screen (the system
+    /// defaults we use). A `None` element means no such device was found.
     pub fn default_devices(&self) -> Result<DefaultDevices, String> {
         let mut devices = MediaDevices {
             microphone: std::ptr::null_mut(),
@@ -1006,10 +1127,11 @@ impl Ntgcalls {
         let mic = first(devices.microphone, devices.microphone_len);
         let speaker = first(devices.speaker, devices.speaker_len);
         let camera = first(devices.camera, devices.camera_len);
+        let screen = first(devices.screen, devices.screen_len);
         // SAFETY: devices was allocated/filled by the library and is released exactly
         // once here.
         unsafe { (self.media_devices_free)(&mut devices) };
-        Ok((mic, speaker, camera))
+        Ok((mic, speaker, camera, screen))
     }
 
     /// Enumerate audio devices and return the names of the first microphone and
@@ -1017,7 +1139,7 @@ impl Ntgcalls {
     /// such device was found.
     pub fn default_audio_devices(&self) -> Result<(Option<String>, Option<String>), String> {
         self.default_devices()
-            .map(|(mic, speaker, _camera)| (mic, speaker))
+            .map(|(mic, speaker, _camera, _screen)| (mic, speaker))
     }
 
     /// Stop a call. After this the call can no longer be used.
@@ -1172,9 +1294,11 @@ pub(crate) unsafe extern "C" fn frames_cb(
     if user_data.is_null() || frames.is_null() || frames_len == 0 {
         return;
     }
-    // Only camera video frames matter for the 1:1 lane. NTgCalls does not
-    // surface microphone/speaker frames, and screen capture is unused here.
-    if device != NTG_STREAM_DEVICE_CAMERA {
+    // Only camera and screen video frames matter for the video/screen lanes.
+    // NTgCalls does not surface microphone/speaker frames. Camera frames drive
+    // the 1:1/group video lane; screen frames drive the presentation lane (a
+    // local share's capture frames and a remote participant's screen frames).
+    if device != NTG_STREAM_DEVICE_CAMERA && device != NTG_STREAM_DEVICE_SCREEN {
         return;
     }
     let is_self = mode == NTG_STREAM_MODE_CAPTURE;
@@ -1530,6 +1654,116 @@ mod tests {
     }
 
     /// Requires FUZZYGRAM_NTGCALLS to point at the v3.0.7 libntgcalls.so. No
+    /// network and no credentials: we create a group room, begin a screen-share
+    /// presentation (`ntg_init_presentation`), assert the returned payload is a
+    /// real join payload carrying a positive `ssrc` (the `audio_source_id`),
+    /// end the presentation (`ntg_stop_presentation`), and stop the call. This
+    /// exercises the screen-sharing ABI exactly as the app's "Share screen"
+    /// flow does; it does not need a screen device to succeed
+    /// (`ntg_init_presentation` produces a payload regardless of enumeration).
+    #[test]
+    #[ignore = "requires FUZZYGRAM_NTGCALLS pointing at the v3.0.7 libntgcalls.so; no network or credentials"]
+    fn ntgcalls_screen_spike_init_presentation_and_stop() {
+        let path = resolve_library_path()
+            .expect("set FUZZYGRAM_NTGCALLS to the absolute path of the v3.0.7 libntgcalls.so");
+        let calls = Ntgcalls::load(&path).expect("load the NTgCalls shared library");
+        let chat_id: i64 = -1001755228712;
+        let _payload = calls
+            .create_group_call(chat_id)
+            .expect("create a group call join payload");
+        // Attach a screen-capture source on the capture lane so the outgoing video
+        // channel has a real source (WebRTC aborts with `source == nullptr`
+        // otherwise). We only need the first screen's name; a desktop source is
+        // requested (not a device), so NTgCalls captures the screen. Report only
+        // whether a screen exists, never its name.
+        let (_mic, _speaker, _camera, screen_name) = calls
+            .default_devices()
+            .expect("enumerate the media devices");
+        // Report only whether a screen exists, never its name.
+        println!(
+            "screen available = {}/1",
+            if screen_name.is_some() { 1 } else { 0 }
+        );
+        let screen_c = screen_name
+            .as_deref()
+            .map(|name| CString::new(name).unwrap_or_default());
+        let screen_desc = screen_c
+            .as_ref()
+            .map(|c| VideoDescription::screen(c.as_ptr() as *mut c_char));
+        let media = MediaDescription::capture_screen(
+            None,
+            None,
+            screen_desc
+                .as_ref()
+                .map(|v| v as *const VideoDescription as *mut VideoDescription),
+        );
+        calls
+            .set_stream_sources(chat_id, NTG_STREAM_MODE_CAPTURE, media)
+            .expect("set capture sources with a screen description");
+        // A presentation needs the RTC transport up first, so establish it with the
+        // group-call join response (a no-network ICE config; the connection state may
+        // stay "connecting" but the transport object exists). The response is the
+        // WebRTC answer TDLib returns for `joinGroupCall`/`joinVideoChat`: it carries
+        // a `transport` with remote ICE params/fingerprint/candidates, plus the audio
+        // and video media configs. The media configs must advertise at least one
+        // audio and one video codec, otherwise no send stream is negotiated and
+        // WebRTC aborts (`source == nullptr`). We use a single host candidate and
+        // no real media: no network, no credentials, nothing to actually transcode.
+        let connect_params = r#"{
+                "transport": {
+                    "ufrag": "u",
+                    "pwd": "p",
+                    "candidates": [],
+                    "fingerprints": [
+                        {
+                            "hash": "sha-256",
+                            "setup": "passive",
+                            "fingerprint": "00:11:22:33:44:55:66:77:88:99:00:11:22:33:44:55:66:77:88:99:00:11:22:33:44:55:66:77:88:99:00:11"
+                        }
+                    ]
+                },
+                "audio": {
+                    "payload-types": [
+                        {"id": 111, "name": "opus", "clockrate": 48000, "channels": 2}
+                    ],
+                    "rtp-hdrexts": []
+                },
+                "video": {
+                    "payload-types": [
+                        {"id": 96, "name": "H264", "clockrate": 90000}
+                    ],
+                    "rtp-hdrexts": []
+                }
+            }"#
+        .to_string();
+        calls
+            .connect(chat_id, &connect_params, false)
+            .expect("establish the group-call RTC transport");
+        // Begin the screen-share presentation and collect its join payload.
+        let screen_payload = calls
+            .init_presentation(chat_id)
+            .expect("init a screen-share presentation");
+        assert!(
+            !screen_payload.is_empty(),
+            "the screen payload must not be empty"
+        );
+        let value: serde_json::Value =
+            serde_json::from_str(&screen_payload).expect("the screen payload must be valid JSON");
+        let ssrc = value
+            .get("ssrc")
+            .and_then(|v| v.as_i64())
+            .expect("'ssrc' must be an integer");
+        assert!(
+            ssrc > 0,
+            "audio_source_id must be a positive ssrc, got {ssrc}"
+        );
+        calls
+            .stop_presentation(chat_id)
+            .expect("stop the screen-share presentation");
+        calls.stop(chat_id).expect("stop the group call");
+    }
+
+    /// Requires FUZZYGRAM_NTGCALLS to point at the v3.0.7 libntgcalls.so. No
     /// network and no credentials: we read the protocol versions, create a p2p
     /// call with a no-device media source, and stop it.
     #[test]
@@ -1571,7 +1805,7 @@ mod tests {
         let path = resolve_library_path()
             .expect("set FUZZYGRAM_NTGCALLS to the absolute path of the v3.0.7 libntgcalls.so");
         let calls = Ntgcalls::load(&path).expect("load the NTgCalls shared library");
-        let (_, _, camera_name) = calls
+        let (_, _, camera_name, _) = calls
             .default_devices()
             .expect("enumerate the media devices");
         if let Some(name) = &camera_name {

@@ -2717,6 +2717,16 @@ struct GroupCallRow {
     /// The endpoint id currently registered with the engine (matches `video.endpoint`
     /// when `video_registered`; retained so a video-away update can still unregister).
     video_endpoint: String,
+    /// The participant's declared live screen-share track, if any (parsed from
+    /// `screen_sharing_video_info`; never logged). `None` when the participant is not
+    /// sharing a screen. The first such non-current-user row is shown as a screen tile.
+    screen: Option<GroupCallVideoInfo>,
+    /// Whether this row's screen-share track has been registered with the engine and may
+    /// be shown as the screen tile.
+    screen_registered: bool,
+    /// The endpoint id currently registered with the engine for the screen-share track
+    /// (matches `screen.endpoint` when `screen_registered`).
+    screen_endpoint: String,
 }
 
 /// The live state of the single group-video-chat the session is joining or has
@@ -2750,10 +2760,31 @@ struct GroupCallState {
     camera_on: bool,
     /// Why the camera is off ("Camera unavailable"); shown as a hint under the toggle.
     camera_off_reason: Option<String>,
+    /// Whether the local user's screen is currently being shared (engine-confirmed via
+    /// `CommandDone(ConnectPresentation)`; never optimistic).
+    presenting: bool,
+    /// Whether a screen-share start is in flight (waiting on the engine's presentation
+    /// payload and the `startGroupCallScreenSharing` round-trip). While true the
+    /// share button reads "Starting screen share...".
+    screen_starting: bool,
+    /// Whether a user-initiated screen-share stop is in flight. Set ONLY by
+    /// [`TelegramSession::stop_group_screen_share`]; a `StopPresentation` ack changes
+    /// state only while this is set, and is otherwise ignored, so a stale best-effort
+    /// stop ack can never cancel a newer share the user started.
+    screen_stopping: bool,
+    /// The NTgCalls presentation join payload buffered between the engine event and the
+    /// `startGroupCallScreenSharing` request (its `ssrc` becomes `audio_source_id`).
+    screen_payload: Option<String>,
+    /// The `@extra` of the in-flight `startGroupCallScreenSharing` request, used to
+    /// correlate the server's `text` join response back to the screen-share flow.
+    /// `None` while nothing is in flight.
+    screen_extra: Option<String>,
     /// The self-preview texture for the group video chat (small, beside the tiles).
     self_video_tex: Option<egui::TextureHandle>,
     /// One texture per shown participant video endpoint (never logged by key).
     video_tex: HashMap<String, egui::TextureHandle>,
+    /// The texture for the single incoming screen-share tile (never logged by key).
+    screen_tex: Option<egui::TextureHandle>,
 }
 
 /// A full connected session: the client plus UI-managed state.
@@ -11426,22 +11457,33 @@ impl TelegramSession {
             }
             calls::CallOp::AddGroupVideo { endpoint, .. } => {
                 // A participant's incoming video track is now registered with the engine; mark
-                // it so the session stops re-enqueueing an add. Unknown endpoint is impossible
-                // here (the add was enqueued by a participant row) but is guarded anyway.
-                if let Some(gc) = self.group_call.as_mut()
-                    && let Some(row) = gc
+                // it so the session stops re-enqueueing an add. The endpoint may belong to a
+                // camera track OR a screen-share track (each is registered through the same
+                // `add_group_video` command); mark the matching row field accordingly.
+                let ep = endpoint.as_str();
+                if let Some(gc) = self.group_call.as_mut() {
+                    if let Some(row) = gc
                         .participants
                         .iter_mut()
-                        .find(|r| r.video.as_ref().map(|v| v.endpoint.as_str()) == Some(&endpoint))
-                {
-                    row.video_registered = true;
-                    row.video_endpoint = endpoint;
+                        .find(|r| r.video.as_ref().map(|v| v.endpoint.as_str()) == Some(ep))
+                    {
+                        row.video_registered = true;
+                        row.video_endpoint = endpoint;
+                    } else if let Some(row) = gc
+                        .participants
+                        .iter_mut()
+                        .find(|r| r.screen.as_ref().map(|s| s.endpoint.as_str()) == Some(ep))
+                    {
+                        row.screen_registered = true;
+                        row.screen_endpoint = endpoint;
+                    }
                 }
             }
             calls::CallOp::RemoveGroupVideo { endpoint, .. } => {
                 // The engine no longer decodes this participant's track: stop showing the tile
-                // and drop the texture. The row's `video` field is left as-is so the session
-                // can still react to a later re-add (the update stream re-parses it).
+                // and drop the texture. The row's `video`/`screen` fields are left as-is so the
+                // session can still react to a later re-add (the update stream re-parses them).
+                // The endpoint may be a camera track or a screen-share track.
                 if let Some(gc) = self.group_call.as_mut() {
                     gc.video_tex.remove(&endpoint);
                     if let Some(row) = gc
@@ -11452,6 +11494,80 @@ impl TelegramSession {
                         row.video_registered = false;
                         row.video_endpoint = String::new();
                     }
+                    if let Some(row) = gc
+                        .participants
+                        .iter_mut()
+                        .find(|r| r.screen_endpoint == endpoint)
+                    {
+                        row.screen_registered = false;
+                        row.screen_endpoint = String::new();
+                        gc.screen_tex = None;
+                    }
+                }
+            }
+            // A screen-share start finished producing its payload: hand it to TDLib so the
+            // server can connect the presentation. The `text` join response is correlated via
+            // `screen_extra`; the share only flips on after `ConnectPresentation`.
+            calls::CallOp::InitPresentation => {
+                let Some(gc) = self.group_call.as_ref() else {
+                    return;
+                };
+                // A stop was requested while the init was in flight: send nothing further
+                // (the user cancelled; the StopPresentation ack ends the share).
+                if !(gc.screen_starting && !gc.screen_stopping) {
+                    return;
+                }
+                let group_call_id = gc.group_call_id;
+                let payload = gc.screen_payload.clone();
+                if let Some(payload) = payload {
+                    let audio_source_id = calls::parse_group_audio_source_id(&payload);
+                    let extra = self.fresh_group_extra();
+                    let request = calls::start_group_call_screen_sharing_request(
+                        group_call_id,
+                        audio_source_id,
+                        &payload,
+                        &extra,
+                    );
+                    self.client.send(request);
+                    if let Some(gc) = self.group_call.as_mut() {
+                        gc.screen_extra = Some(extra);
+                        gc.screen_payload = None;
+                    }
+                } else {
+                    // No payload was produced: the share cannot start; treat as non-fatal.
+                    self.screen_share_fail();
+                }
+            }
+            // The presentation transport is up: the local screen is now being shared. Act only
+            // while a start is genuinely in flight AND no user stop was requested. A stale ack
+            // that arrives after a user stop, or after the presentation deadline fired and
+            // cleared `screen_starting` (nothing is running), is ignored silently so it cannot
+            // flip the share on with nothing behind it.
+            calls::CallOp::ConnectPresentation => {
+                if let Some(gc) = self.group_call.as_mut()
+                    && gc.screen_starting
+                    && !gc.screen_stopping
+                {
+                    gc.presenting = true;
+                    gc.screen_starting = false;
+                    // The startGroupCallScreenSharing round-trip is complete; drop its extra so
+                    // a late error for it shows nothing (it cannot fail the live video chat).
+                    if let Some(extra) = gc.screen_extra.take() {
+                        self.group_extras.retain(|e| e != &extra);
+                    }
+                }
+            }
+            // A screen-share stop ack: end the share silently. A stale best-effort stop ack
+            // (from a screen-share failure or a group-call end) has `screen_stopping` false,
+            // so it is ignored and cannot cancel a newer share the user started.
+            calls::CallOp::StopPresentation => {
+                if let Some(gc) = self.group_call.as_mut()
+                    && gc.screen_stopping
+                {
+                    gc.screen_stopping = false;
+                    gc.presenting = false;
+                    gc.screen_starting = false;
+                    gc.screen_payload = None;
                 }
             }
             // `CreateGroup`/`ConnectGroup` outcomes carry no extra state here: the join flow
@@ -11483,21 +11599,49 @@ impl TelegramSession {
             }
             // An add-incoming-video failure is non-fatal: the row's `video_registered` stays
             // false, so a later participant update can re-attempt it. The tile (if any) keeps
-            // showing "Waiting for video...".
+            // showing "Waiting for video...". The endpoint may be a camera or screen track.
             calls::CallOp::AddGroupVideo { endpoint, .. } => {
-                if let Some(gc) = self.group_call.as_mut()
-                    && let Some(row) = gc
+                let ep = endpoint.as_str();
+                if let Some(gc) = self.group_call.as_mut() {
+                    if let Some(row) = gc
                         .participants
                         .iter_mut()
-                        .find(|r| r.video.as_ref().map(|v| v.endpoint.as_str()) == Some(&endpoint))
-                {
-                    row.video_registered = false;
+                        .find(|r| r.video.as_ref().map(|v| v.endpoint.as_str()) == Some(ep))
+                    {
+                        row.video_registered = false;
+                    } else if let Some(row) = gc
+                        .participants
+                        .iter_mut()
+                        .find(|r| r.screen.as_ref().map(|s| s.endpoint.as_str()) == Some(ep))
+                    {
+                        row.screen_registered = false;
+                    }
                 }
                 return;
             }
             // A remove-incoming-video failure is non-fatal: the track likely still decodes, so
             // the tile and its texture are left in place.
             calls::CallOp::RemoveGroupVideo { .. } => {
+                return;
+            }
+            // A screen-share start/connect failure is non-fatal to the group video chat:
+            // cancel the share best-effort, clear the screen state, and notify ("Couldn't
+            // share screen") unless a user stop was already requested. A STOP failure is
+            // silent: the share simply ends, and a stale ack (from a best-effort stop) is
+            // ignored so it cannot cancel a newer share.
+            calls::CallOp::InitPresentation | calls::CallOp::ConnectPresentation => {
+                self.screen_share_fail();
+                return;
+            }
+            calls::CallOp::StopPresentation => {
+                if let Some(gc) = self.group_call.as_mut()
+                    && gc.screen_stopping
+                {
+                    gc.screen_stopping = false;
+                    gc.presenting = false;
+                    gc.screen_starting = false;
+                    gc.screen_payload = None;
+                }
                 return;
             }
             // A group-call room creation/connect failure fails the group video-chat window
@@ -11910,6 +12054,33 @@ impl TelegramSession {
         {
             self.fail_call();
         }
+        // A screen-share command that never acked within the guard is non-fatal: the share is
+        // cancelled, but the group video chat continues. A user STOP that never acked is silent;
+        // a start/connect that never acked shows "Couldn't share screen" (see the screen-stop
+        // and screen-fail paths). It is checked before the group-join guard so a bare
+        // presentation op cannot be left to the unrelated `join_deadline` (which is cleared
+        // once the call is live).
+        if let Some(deadline) = self.call_cmd_deadline
+            && now >= deadline
+            && self.call_cmd_pending.iter().any(|p| {
+                matches!(
+                    p,
+                    calls::CallOp::InitPresentation
+                        | calls::CallOp::ConnectPresentation
+                        | calls::CallOp::StopPresentation
+                )
+            })
+        {
+            if self
+                .group_call
+                .as_ref()
+                .is_some_and(|gc| gc.screen_stopping)
+            {
+                self.screen_stop_silent();
+            } else {
+                self.screen_share_fail();
+            }
+        }
         // A group video-chat join step (room creation, joinVideoChat, or ntg_connect) that
         // never completed within the guard: fail the window so a hung step can never leave
         // the group call stuck (the UI thread still never blocked).
@@ -11984,6 +12155,16 @@ impl TelegramSession {
                 // The NTgCalls join payload for a group call: store it and, once the server
                 // id is known, send `joinVideoChat` to complete the join.
                 self.apply_group_payload(chat_id, payload);
+            }
+            calls::CallEngineEvent::PresentationPayload { chat_id, payload } => {
+                // The NTgCalls screen-share join payload: buffer it until the worker's
+                // InitPresentation ack, then send `startGroupCallScreenSharing`.
+                if self.group_call.as_ref().map(|g| g.chat_id) != Some(chat_id) {
+                    return;
+                }
+                if let Some(gc) = self.group_call.as_mut() {
+                    gc.screen_payload = Some(payload);
+                }
             }
             calls::CallEngineEvent::CommandDone { op } => self.on_call_command_done(op),
             calls::CallEngineEvent::CommandFailed { op } => self.on_call_command_failed(op),
@@ -12170,8 +12351,14 @@ impl TelegramSession {
             join_extra: None,
             camera_on: false,
             camera_off_reason: None,
+            presenting: false,
+            screen_starting: false,
+            screen_stopping: false,
+            screen_payload: None,
+            screen_extra: None,
             self_video_tex: None,
             video_tex: HashMap::new(),
+            screen_tex: None,
         }
     }
 
@@ -12226,8 +12413,14 @@ impl TelegramSession {
             join_extra: None,
             camera_on: false,
             camera_off_reason: None,
+            presenting: false,
+            screen_starting: false,
+            screen_stopping: false,
+            screen_payload: None,
+            screen_extra: None,
             self_video_tex: None,
             video_tex: HashMap::new(),
+            screen_tex: None,
         });
         self.group_pending_start = None;
         // Ask the NTgCalls engine for the join payload up front (the room must exist before
@@ -12359,6 +12552,11 @@ impl TelegramSession {
         if let Some(gc) = self.group_call.as_ref()
             && let Some(engine) = self.calls.engine()
         {
+            // A screen-share presentation, if up or starting, is stopped best-effort (never
+            // fatal): the group call is ending and must not leave the lane running.
+            if gc.presenting || gc.screen_starting {
+                let _ = engine.stop_presentation(gc.chat_id);
+            }
             let _ = engine.stop(gc.chat_id);
             // Clear the shared video mailbox (participant endpoints, self preview, and the
             // routing table) so a stale frame/texture from a finished group call can never
@@ -12435,6 +12633,17 @@ impl TelegramSession {
                 let Some(gc) = self.group_call.as_ref() else {
                     return;
                 };
+                // The screen-share start round-trip: TDLib returned the presentation join
+                // response. Hand it to the engine (`connect(chat_id, response, true)`) so the
+                // presentation transport can come up. The share flips on only at the
+                // `ConnectPresentation` ack.
+                if gc.screen_extra.as_deref() == Some(extra) {
+                    let chat_id = gc.chat_id;
+                    if let Some(engine) = self.calls.engine() {
+                        let _ = engine.connect_presentation(chat_id, &text);
+                    }
+                    return;
+                }
                 if gc.join_extra.as_deref() != Some(extra) {
                     return;
                 }
@@ -12449,9 +12658,19 @@ impl TelegramSession {
                 }
             }
             ReplyResult::Error { .. }
-                // Only an error correlated to the CURRENT group call (an extra it issued) can
-                // fail it; a late error for a call that already ended (whose extras were
-                // cleared) shows nothing, matching the 1:1 path.
+                // A TDLib error for the current screen-share round-trip is non-fatal to the
+                // group video chat: cancel the share, keep the call running. A late error for
+                // an already-consumed screen extra shows nothing.
+                if self.group_call.is_some()
+                    && self.group_extras.iter().any(|e| e == extra)
+                    && self.group_call.as_ref().and_then(|g| g.screen_extra.as_deref()) == Some(extra) =>
+            {
+                self.screen_share_fail();
+            }
+            // Only an error correlated to the CURRENT group call (an extra it issued) can
+            // fail it; a late error for a call that already ended (whose extras were
+            // cleared) shows nothing, matching the 1:1 path.
+            ReplyResult::Error { .. }
                 if self.group_call.is_some() && self.group_extras.iter().any(|e| e == extra) =>
             {
                 self.fail_group_call();
@@ -12570,13 +12789,26 @@ impl TelegramSession {
         } else {
             None
         };
+        // Likewise for a registered screen-share track (a participant may share a screen
+        // without a camera, or both; each track has its own endpoint).
+        let leave_screen_endpoint = if p.order == 0 {
+            gc.participants
+                .iter()
+                .find(|r| r.sender == p.participant_id)
+                .filter(|r| r.screen_registered)
+                .map(|r| r.screen_endpoint.clone())
+        } else {
+            None
+        };
         let mut remove_endpoint = leave_endpoint.clone();
+        let mut remove_screen_endpoint = leave_screen_endpoint.clone();
         if p.order == 0 {
             if let Some(gc) = self.group_call.as_mut() {
                 gc.participants.retain(|r| r.sender != p.participant_id);
             }
         } else {
             let video = p.video.clone();
+            let screen = p.screen_sharing.clone();
             // Preserve any existing registration state across an update so a re-enqueued add/remove
             // is not emitted on every refresh (the endpoint may have changed between updates; the
             // reconciliation step handles that diff).
@@ -12585,6 +12817,12 @@ impl TelegramSession {
                 .iter()
                 .find(|r| r.sender == p.participant_id)
                 .map(|r| (r.video_registered, r.video_endpoint.clone()))
+                .unwrap_or((false, String::new()));
+            let (existing_screen_registered, existing_screen_endpoint) = gc
+                .participants
+                .iter()
+                .find(|r| r.sender == p.participant_id)
+                .map(|r| (r.screen_registered, r.screen_endpoint.clone()))
                 .unwrap_or((false, String::new()));
             let row = GroupCallRow {
                 sender: p.participant_id,
@@ -12597,6 +12835,9 @@ impl TelegramSession {
                 video,
                 video_registered: existing_registered,
                 video_endpoint: existing_endpoint,
+                screen,
+                screen_registered: existing_screen_registered,
+                screen_endpoint: existing_screen_endpoint,
             };
             let existed = gc.participants.iter().any(|r| r.sender == p.participant_id);
             if let Some(gc) = self.group_call.as_mut() {
@@ -12638,8 +12879,27 @@ impl TelegramSession {
                 );
             }
         }
+        // A participant that left with a registered screen-share track must likewise have it
+        // unregistered and its screen tile texture dropped. Non-fatal like the video path.
+        if let Some(endpoint) = remove_screen_endpoint.take() {
+            if let Some(gc) = self.group_call.as_mut() {
+                gc.screen_tex = None;
+                gc.video_tex.remove(&endpoint);
+            }
+            if let Some(gc) = self.group_call.as_ref() {
+                let chat_id = gc.chat_id;
+                let _ = self.engine_enqueue_call_cmd(
+                    calls::CallOp::RemoveGroupVideo {
+                        endpoint: endpoint.clone(),
+                    },
+                    |engine| engine.remove_group_video(chat_id, &endpoint),
+                );
+            }
+        }
         // Recompute the participant-video registration set (cap, add, remove) for the new list.
         self.reconcile_group_video();
+        // Recompute the single incoming screen-share registration (cap 1, separate).
+        self.reconcile_group_screen();
     }
 
     /// The numeric participant id used as the engine's `user_id` for an incoming
@@ -12674,6 +12934,21 @@ impl TelegramSession {
         tiles.sort_by_key(|r| r.order);
         tiles.truncate(GROUP_VIDEO_MAX_TILES);
         tiles
+    }
+
+    /// The single incoming screen-share tile row, if any: the first non-current participant by
+    /// `order` that publishes a live (unpaused) screen-share track. At most one, and it is
+    /// independent of the `GROUP_VIDEO_MAX_TILES` camera tile cap. The current user's own
+    /// screen is never a tile here (it is a local capture). `None` when no one is sharing.
+    fn group_screen_tile(participants: &[GroupCallRow]) -> Option<GroupCallRow> {
+        let mut candidates: Vec<GroupCallRow> = participants
+            .iter()
+            .filter(|r| !r.is_current_user)
+            .filter(|r| r.screen.as_ref().map(|s| !s.is_paused).unwrap_or(false))
+            .cloned()
+            .collect();
+        candidates.sort_by_key(|r| r.order);
+        candidates.into_iter().next()
     }
 
     /// Whether the worker still has an outstanding group-video command for `endpoint`
@@ -12817,6 +13092,137 @@ impl TelegramSession {
         }
     }
 
+    /// Reconcile the incoming screen-share registration set: register exactly ONE
+    /// screen-share track (the first non-current participant by `order` that is
+    /// actively sharing a screen, unpaused) and unregister any other screen track.
+    /// The cap is one and is separate from [`Self::group_video_tiles`]'s
+    /// `GROUP_VIDEO_MAX_TILES` camera cap. The current user's own screen is never
+    /// registered here (it is a local capture, exactly like the camera preview).
+    ///
+    /// Registration state is never written optimistically: `screen_registered` /
+    /// `screen_endpoint` reflect only what the engine confirmed (set by the
+    /// `CommandDone`/`CommandFailed` handlers). A failed add leaves the track
+    /// unregistered so a later participant update retries it; a failed remove is
+    /// dropped. Both are non-fatal - the group video chat runs on.
+    fn reconcile_group_screen(&mut self) {
+        let Some(chat_id) = self.group_call.as_ref().map(|gc| gc.chat_id) else {
+            return;
+        };
+        enum GroupScreenOp {
+            Add {
+                user_id: i64,
+                endpoint: String,
+                source_groups: Vec<ntgcalls::VideoSourceGroup>,
+            },
+            Remove {
+                endpoint: String,
+            },
+        }
+        let mut ops: Vec<GroupScreenOp> = Vec::new();
+        let mut drop_tex: Vec<String> = Vec::new();
+        let mut clear_screen_tex = false;
+        {
+            let Some(gc) = self.group_call.as_ref() else {
+                return;
+            };
+            // The desired screen endpoint: the first non-current participant by order
+            // with a live (unpaused) screen track. At most one.
+            let mut candidates: Vec<&GroupCallRow> = gc
+                .participants
+                .iter()
+                .filter(|r| !r.is_current_user)
+                .filter(|r| r.screen.as_ref().map(|s| !s.is_paused).unwrap_or(false))
+                .collect();
+            candidates.sort_by_key(|r| r.order);
+            let desired_ep: Option<String> = candidates
+                .first()
+                .and_then(|r| r.screen.as_ref().map(|s| s.endpoint.clone()));
+            // The endpoint currently registered with the engine (at most one, cap 1).
+            let previously_registered: Option<String> = gc
+                .participants
+                .iter()
+                .find(|r| r.screen_registered && !r.screen_endpoint.is_empty())
+                .map(|r| r.screen_endpoint.clone());
+            // If the registered screen endpoint no longer matches the desired one,
+            // the screen tile texture must be dropped.
+            if previously_registered.as_deref() != desired_ep.as_deref() {
+                clear_screen_tex = true;
+            }
+            for row in &gc.participants {
+                let confirmed: Option<String> =
+                    if row.screen_registered && !row.screen_endpoint.is_empty() {
+                        Some(row.screen_endpoint.clone())
+                    } else {
+                        None
+                    };
+                let live_ep: Option<&str> = row
+                    .screen
+                    .as_ref()
+                    .filter(|s| !s.is_paused)
+                    .map(|s| s.endpoint.as_str());
+                // Remove any stale confirmed endpoint that no longer matches the desired one
+                // (it could be a different participant's screen, or this row's old endpoint).
+                if let Some(old) = &confirmed
+                    && desired_ep.as_deref() != Some(old.as_str())
+                {
+                    ops.push(GroupScreenOp::Remove {
+                        endpoint: old.clone(),
+                    });
+                    drop_tex.push(old.clone());
+                }
+                // Add the desired endpoint from this row if it is the desired row (its live
+                // endpoint equals the desired one) and it is not already confirmed under it.
+                if let (Some(desired), Some(live)) = (&desired_ep, live_ep)
+                    && desired == live
+                    && confirmed.as_deref() != Some(desired.as_str())
+                    && !self.group_video_op_pending(true, live)
+                {
+                    let user_id = Self::participant_sender_id(&row.sender);
+                    let source_groups = row
+                        .screen
+                        .as_ref()
+                        .map(|s| s.source_groups.clone())
+                        .unwrap_or_default();
+                    ops.push(GroupScreenOp::Add {
+                        user_id,
+                        endpoint: desired.clone(),
+                        source_groups,
+                    });
+                }
+            }
+        }
+        if let Some(gc) = self.group_call.as_mut() {
+            if clear_screen_tex {
+                gc.screen_tex = None;
+            }
+            for endpoint in drop_tex {
+                gc.video_tex.remove(&endpoint);
+            }
+        }
+        for op in ops {
+            match op {
+                GroupScreenOp::Add {
+                    user_id,
+                    endpoint,
+                    source_groups,
+                } => {
+                    let ep = endpoint.clone();
+                    let _ = self.engine_enqueue_call_cmd(
+                        calls::CallOp::AddGroupVideo { endpoint },
+                        move |engine| engine.add_group_video(chat_id, user_id, &ep, &source_groups),
+                    );
+                }
+                GroupScreenOp::Remove { endpoint } => {
+                    let ep = endpoint.clone();
+                    let _ = self.engine_enqueue_call_cmd(
+                        calls::CallOp::RemoveGroupVideo { endpoint },
+                        move |engine| engine.remove_group_video(chat_id, &ep),
+                    );
+                }
+            }
+        }
+    }
+
     /// The display name for a group-call participant row. Never logs a raw id: "You" for
     /// the current user, otherwise the resolved user/chat name (unknown ones are shown as
     /// "User"/"Unknown chat" rather than a bare number).
@@ -12936,6 +13342,177 @@ impl TelegramSession {
         }
     }
 
+    /// Whether the "Share screen" toggle is shown in the group-call window. It appears only
+    /// while the group video chat is Live AND a screen-capture device exists; hidden (never
+    /// disabled) otherwise, matching the own-camera toggle. `screen_available` defaults to
+    /// `false`, so a headless host never gates a control on.
+    fn group_screen_button_visible(is_live: bool, screen_available: bool) -> bool {
+        is_live && screen_available
+    }
+
+    /// Start sharing the local screen in the live group video chat (enqueue-only). This
+    /// enqueues `init_presentation` (the engine produces the presentation payload), then on
+    /// the worker's `CommandDone(InitPresentation)` sends `startGroupCallScreenSharing` with
+    /// the payload's `ssrc` as `audio_source_id`. The server's `text` response is handed to
+    /// `connect_presentation`; `presenting` flips to `true` only at `CommandDone(ConnectPresentation)`.
+    /// Any failure is non-fatal (see [`Self::screen_share_fail`]).
+    fn start_group_screen_share(&mut self) {
+        let Some((chat_id, is_live)) = self
+            .group_call
+            .as_ref()
+            .map(|gc| (gc.chat_id, matches!(gc.phase, GroupCallPhase::Live)))
+        else {
+            return;
+        };
+        if !is_live {
+            return;
+        }
+        if !self
+            .calls
+            .engine()
+            .is_some_and(|engine| engine.screen_available())
+        {
+            return;
+        }
+        // If a share is already starting or up, no-op.
+        if self
+            .group_call
+            .as_ref()
+            .is_some_and(|gc| gc.presenting || gc.screen_starting)
+        {
+            return;
+        }
+        // Mark the start as in flight (UI shows "Starting screen share...") BEFORE enqueuing,
+        // so the enqueue failure below can reset it.
+        if let Some(gc) = self.group_call.as_mut() {
+            gc.screen_starting = true;
+            gc.screen_payload = None;
+            gc.presenting = false;
+        }
+        let ok = self.engine_enqueue_call_cmd(calls::CallOp::InitPresentation, |engine| {
+            engine.init_presentation(chat_id)
+        });
+        if !ok {
+            // The worker is gone: nothing can be shared; treat as a non-fatal failure.
+            self.screen_share_fail();
+        }
+    }
+
+    /// Stop sharing the local screen in the live group video chat. Enqueues `stop_presentation`
+    /// AND sends `endGroupCallScreenSharing` so the engine and the server stop together. The
+    /// camera capture lane is restored by the worker when it re-sets the sources without the
+    /// screen (the camera is kept if it was on), so no session-side camera restore runs.
+    /// `presenting`/`screen_starting` flip off only on the engine's `StopPresentation` ack
+    /// (or silently if the stop cannot be confirmed); a failure is silent and still ends the
+    /// share. A stop requested while a start is in flight cancels the pending start.
+    fn stop_group_screen_share(&mut self) {
+        let Some((chat_id, group_call_id)) = self
+            .group_call
+            .as_ref()
+            .map(|gc| (gc.chat_id, gc.group_call_id))
+        else {
+            return;
+        };
+        if !self
+            .group_call
+            .as_ref()
+            .is_some_and(|gc| (gc.presenting || gc.screen_starting) && !gc.screen_stopping)
+        {
+            return;
+        }
+        // Mark the stop as in flight, and clear the start round-trip (buffered payload and
+        // correlated extra) so a late InitPresentation ack or a late `text` reply cannot
+        // send a `startGroupCallScreenSharing` or connect a share we are stopping.
+        if let Some(gc) = self.group_call.as_mut() {
+            gc.screen_stopping = true;
+            gc.screen_payload = None;
+            if let Some(extra) = gc.screen_extra.take() {
+                self.group_extras.retain(|e| e != &extra);
+            }
+        }
+        // Enqueue the engine stop (a failure is silent and still ends the share). The camera
+        // capture lane is restored by the worker when it re-sets the sources without the
+        // screen (the camera is kept if it was on), so no session-side camera restore runs.
+        let ok = self.engine_enqueue_call_cmd(calls::CallOp::StopPresentation, |engine| {
+            engine.stop_presentation(chat_id)
+        });
+        if !ok {
+            self.screen_stop_silent();
+        }
+        if group_call_id != 0 {
+            let extra = self.fresh_group_extra();
+            let request = calls::end_group_call_screen_sharing_request(group_call_id, &extra);
+            self.client.send(request);
+        }
+    }
+
+    /// Non-fatal screen-share failure path for a START/connect. The share is cancelled
+    /// best-effort (the engine is asked to stop the presentation unless a user stop is
+    /// already enqueued), the screen state is cleared, and a "Couldn't share screen" notice
+    /// is shown unless a user stop was requested (which is silent). The group video chat
+    /// continues: this is never `fail_group_call`.
+    fn screen_share_fail(&mut self) {
+        // Stop the presentation best-effort only if the share was actually up or starting
+        // AND no user stop is already in flight (a StopPresentation op is enqueued). This
+        // keeps the path idempotent: the command-failed handler may run it again while
+        // draining a presentation ack, and a redundant stop request is not needed.
+        let should_stop = self
+            .group_call
+            .as_ref()
+            .is_some_and(|gc| (gc.presenting || gc.screen_starting) && !gc.screen_stopping);
+        let chat_id = self.group_call.as_ref().map(|gc| gc.chat_id);
+        if let (Some(chat_id), Some(engine)) = (chat_id, self.calls.engine())
+            && should_stop
+        {
+            let _ = engine.stop_presentation(chat_id);
+        }
+        let stopping = self
+            .group_call
+            .as_ref()
+            .is_some_and(|gc| gc.screen_stopping);
+        self.clear_screen_share_state();
+        if !stopping {
+            self.set_forward_notice("Couldn't share screen");
+        }
+    }
+
+    /// Clear the local screen-share state (flags, buffered payload, correlated extra) and drop
+    /// any outstanding presentation ops from the pending guard. Neither the start-failure nor
+    /// the user-stop path is fatal to the group video chat.
+    fn clear_screen_share_state(&mut self) {
+        // Drop any outstanding presentation ops; clear the guard when none remain.
+        self.call_cmd_pending.retain(|p| {
+            !matches!(
+                p,
+                calls::CallOp::InitPresentation
+                    | calls::CallOp::ConnectPresentation
+                    | calls::CallOp::StopPresentation
+            )
+        });
+        if self.call_cmd_pending.is_empty() {
+            self.call_cmd_deadline = None;
+        }
+        if let Some(gc) = self.group_call.as_mut() {
+            gc.presenting = false;
+            gc.screen_starting = false;
+            gc.screen_payload = None;
+            if let Some(extra) = gc.screen_extra.take() {
+                self.group_extras.retain(|e| e != &extra);
+            }
+        }
+    }
+
+    /// End a screen share silently (no notice) when a user STOP cannot be confirmed: the
+    /// engine enqueue failed or the stop op never acked. Clears the stop-in-flight flag and,
+    /// via [`Self::clear_screen_share_state`], all screen state so a later stale ack is ignored
+    /// and cannot cancel a newer share.
+    fn screen_stop_silent(&mut self) {
+        if let Some(gc) = self.group_call.as_mut() {
+            gc.screen_stopping = false;
+        }
+        self.clear_screen_share_state();
+    }
+
     /// Refresh the group video-chat textures: one per shown participant tile, plus the
     /// local self preview while the camera is on. Reads only the newest frame per source
     /// out of the shared engine mailbox under a short lock, then uploads. Called each
@@ -12945,7 +13522,7 @@ impl TelegramSession {
         let Some(engine) = self.calls.engine() else {
             return;
         };
-        let (camera_on, endpoints) = {
+        let (camera_on, endpoints, screen_endpoint) = {
             let Some(gc) = self.group_call.as_ref() else {
                 return;
             };
@@ -12960,13 +13537,15 @@ impl TelegramSession {
                         .unwrap_or_default()
                 })
                 .collect();
-            (camera_on, endpoints)
+            let screen_endpoint: Option<String> = Self::group_screen_tile(&gc.participants)
+                .and_then(|r| r.screen.as_ref().map(|s| s.endpoint.clone()));
+            (camera_on, endpoints, screen_endpoint)
         };
-        if endpoints.is_empty() && !camera_on {
+        if endpoints.is_empty() && !camera_on && screen_endpoint.is_none() {
             return;
         }
         let frames = engine.frame_views();
-        let (self_frame, group_frames) = {
+        let (self_frame, group_frames, screen_frame) = {
             let mut guard = frames.lock().unwrap_or_else(|e| e.into_inner());
             let self_frame = if camera_on {
                 guard.self_view.take()
@@ -12978,7 +13557,11 @@ impl TelegramSession {
             for ep in &endpoints {
                 group_frames.push((ep.clone(), guard.group.remove(ep)));
             }
-            (self_frame, group_frames)
+            let screen_frame = match &screen_endpoint {
+                Some(ep) => guard.group.remove(ep),
+                None => None,
+            };
+            (self_frame, group_frames, screen_frame)
         };
         if let Some(gc) = self.group_call.as_mut() {
             if camera_on && let Some(frame) = &self_frame {
@@ -12999,6 +13582,23 @@ impl TelegramSession {
                                 ep,
                                 ctx.load_texture("fzvg-tile", image, egui::TextureOptions::LINEAR),
                             );
+                        }
+                    }
+                }
+            }
+            if let Some(frame) = screen_frame {
+                let w = frame.width as usize;
+                let h = frame.height as usize;
+                if w > 0 && h > 0 {
+                    let image = egui::ColorImage::from_rgba_unmultiplied([w, h], &frame.rgba);
+                    match &mut gc.screen_tex {
+                        Some(tex) => tex.set(image, egui::TextureOptions::LINEAR),
+                        None => {
+                            gc.screen_tex = Some(ctx.load_texture(
+                                "fzvg-screen",
+                                image,
+                                egui::TextureOptions::LINEAR,
+                            ));
                         }
                     }
                 }
@@ -13032,12 +13632,21 @@ impl TelegramSession {
         let (shown, more) = Self::group_participant_cap(gc.participants.len());
         let camera_on = gc.camera_on;
         let camera_off_reason = gc.camera_off_reason.clone();
+        let presenting = gc.presenting;
+        let screen_starting = gc.screen_starting;
+        let screen_available = self
+            .calls
+            .engine()
+            .is_some_and(|engine| engine.screen_available());
         // The tile rows that may be shown this frame (up to GROUP_VIDEO_MAX_TILES, in order).
         let tiles = Self::group_video_tiles(&gc.participants);
+        // The single incoming screen-share tile row (cap 1, separate from the camera tiles).
+        let screen_tile = Self::group_screen_tile(&gc.participants);
         let mut leave = false;
         let mut end = false;
         let mut toggle_mute = false;
         let mut toggle_camera = false;
+        let mut toggle_screen = false;
         egui::Window::new("Video chat")
             .id(egui::Id::new("fzvg-group"))
             .collapsible(false)
@@ -13075,6 +13684,34 @@ impl TelegramSession {
                     }
                     if more > 0 {
                         ui.label(format!("and {more} more"));
+                    }
+                    // A single incoming screen-share tile (larger than camera tiles), labelled
+                    // "<name> - screen". At most one, and it is independent of the camera-tile
+                    // cap. The current user's own screen is never a tile here (it is the local
+                    // "You"/self preview area while sharing).
+                    if is_live && let Some(row) = &screen_tile {
+                        ui.add_space(6.0);
+                        ui.vertical(|ui| {
+                            match &gc.screen_tex {
+                                Some(tex) => {
+                                    ui.add(
+                                        egui::Image::new(tex).max_size(egui::vec2(320.0, 200.0)),
+                                    );
+                                }
+                                None => {
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        egui::RichText::new("Waiting for video...")
+                                            .color(palette.muted),
+                                    );
+                                }
+                            }
+                            let name = self.group_participant_name(row);
+                            ui.label(
+                                egui::RichText::new(format!("{name} - screen"))
+                                    .color(palette.muted),
+                            );
+                        });
                     }
                     // Participant video tiles: up to GROUP_VIDEO_MAX_TILES live camera tracks
                     // among the non-current participants, each labelled with the participant
@@ -13152,6 +13789,22 @@ impl TelegramSession {
                                 toggle_camera = true;
                             }
                         }
+                        // Share-screen toggle: only while the group video chat is Live AND a
+                        // screen-capture device exists. Hidden (never disabled) otherwise. While
+                        // a start is in flight the label shows the pending state; the share only
+                        // flips on the engine ack.
+                        if Self::group_screen_button_visible(is_live, screen_available) {
+                            let screen_label = if presenting {
+                                "Stop sharing"
+                            } else if screen_starting {
+                                "Starting screen share..."
+                            } else {
+                                "Share screen"
+                            };
+                            if ui.button(screen_label).clicked() {
+                                toggle_screen = true;
+                            }
+                        }
                         if ui.button("Leave").clicked() {
                             leave = true;
                         }
@@ -13172,6 +13825,16 @@ impl TelegramSession {
         }
         if toggle_camera {
             self.toggle_group_camera();
+        }
+        if toggle_screen {
+            // While a start is in flight the toggle reads "Starting screen share..."; clicking
+            // it cancels, so route a start-in-flight to the stop path (a stop during start
+            // must send nothing further once the start's ack arrives).
+            if presenting || screen_starting {
+                self.stop_group_screen_share();
+            } else {
+                self.start_group_screen_share();
+            }
         }
         if leave {
             self.leave_group_call();
@@ -55285,8 +55948,14 @@ mod tests {
             join_extra: None,
             camera_on: false,
             camera_off_reason: None,
+            presenting: false,
+            screen_starting: false,
+            screen_stopping: false,
+            screen_payload: None,
+            screen_extra: None,
             self_video_tex: None,
             video_tex: HashMap::new(),
+            screen_tex: None,
         });
         // Mute: the engine command is enqueued (never optimistic) and the server is told
         // (authoritative). `muted` stays false until the engine acks.
@@ -55341,8 +56010,14 @@ mod tests {
             join_extra: None,
             camera_on: false,
             camera_off_reason: None,
+            presenting: false,
+            screen_starting: false,
+            screen_stopping: false,
+            screen_payload: None,
+            screen_extra: None,
             self_video_tex: None,
             video_tex: HashMap::new(),
+            screen_tex: None,
         });
         // Two participant rows for call 7.
         session.apply(TgEvent::GroupCallParticipant(GroupCallParticipantUpdate {
@@ -55432,8 +56107,14 @@ mod tests {
             join_extra: None,
             camera_on: false,
             camera_off_reason: None,
+            presenting: false,
+            screen_starting: false,
+            screen_stopping: false,
+            screen_payload: None,
+            screen_extra: None,
             self_video_tex: None,
             video_tex: HashMap::new(),
+            screen_tex: None,
         }
     }
 
@@ -55480,6 +56161,52 @@ mod tests {
     ) {
         let (session, records, _frames, _routing) =
             group_live_session_full(handle, chat_id, group_call_id, can_manage, false);
+        (session, records)
+    }
+
+    /// A live group-call session with a fake engine that reports BOTH a screen-capture device
+    /// and a camera device available (the share-screen flow). The op records handle, frame
+    /// mailbox, and ssrc -> endpoint routing table are shared for assertions. Camera is
+    /// available so the stop-screen-share path can restore the camera lane; the camera is off
+    /// by default.
+    #[allow(clippy::type_complexity)]
+    fn screen_live_session_full(
+        handle: &FakeClient,
+        chat_id: i64,
+        group_call_id: i32,
+        can_manage: bool,
+    ) -> (
+        TelegramSession,
+        std::sync::Arc<std::sync::Mutex<Vec<calls::FakeOp>>>,
+        std::sync::Arc<std::sync::Mutex<calls::VideoFrames>>,
+        std::sync::Arc<std::sync::Mutex<calls::VideoRouting>>,
+    ) {
+        let mut session = bot_chat_session(handle, UserKind::Regular);
+        session.apply(group_chat_with_video(chat_id, group_call_id));
+        session.calls.set_available(true);
+        let mut fake_engine = calls::FakeCallEngine::new();
+        fake_engine.set_screen_available(true);
+        fake_engine.set_camera_available(true);
+        let records = fake_engine.records_handle();
+        let frames = fake_engine.frame_views();
+        let routing = fake_engine.routing_handle();
+        session.calls.set_engine(Box::new(fake_engine));
+        session.group_call = Some(group_state(chat_id, group_call_id, can_manage));
+        (session, records, frames, routing)
+    }
+
+    /// A screen-available live group-call session returning only the op records handle.
+    fn screen_live_session(
+        handle: &FakeClient,
+        chat_id: i64,
+        group_call_id: i32,
+        can_manage: bool,
+    ) -> (
+        TelegramSession,
+        std::sync::Arc<std::sync::Mutex<Vec<calls::FakeOp>>>,
+    ) {
+        let (session, records, _frames, _routing) =
+            screen_live_session_full(handle, chat_id, group_call_id, can_manage);
         (session, records)
     }
 
@@ -55685,6 +56412,9 @@ mod tests {
             video: None,
             video_registered: false,
             video_endpoint: String::new(),
+            screen: None,
+            screen_registered: false,
+            screen_endpoint: String::new(),
         };
         assert_eq!(
             TelegramSession::group_participant_tags(&row(true, true, true)),
@@ -56445,6 +57175,63 @@ mod tests {
         }
     }
 
+    /// A screen-share track (never a camera track): `is_screen_sharing` is set and the
+    /// endpoint/source groups are distinct from any camera track of the same participant.
+    fn screen_video(endpoint: &str) -> GroupCallVideoInfo {
+        GroupCallVideoInfo {
+            endpoint: endpoint.to_string(),
+            source_groups: vec![ntgcalls::VideoSourceGroup {
+                semantics: "FID".to_string(),
+                source_ids: vec![2002],
+            }],
+            is_paused: false,
+            is_screen_sharing: true,
+        }
+    }
+
+    /// A full participant update carrying both a camera track and a screen-share track
+    /// (`screen` may be `None`). Used by the incoming-screen tests.
+    fn group_participant_update_full(
+        group_call_id: i32,
+        user_id: i64,
+        order: i64,
+        video: Option<GroupCallVideoInfo>,
+        screen: Option<GroupCallVideoInfo>,
+        is_current_user: bool,
+    ) -> GroupCallParticipantUpdate {
+        GroupCallParticipantUpdate {
+            group_call_id,
+            participant_id: ParticipantSender::User(user_id),
+            is_current_user,
+            is_speaking: false,
+            is_muted_for_all_users: false,
+            can_unmute_self: true,
+            is_hand_raised: false,
+            order,
+            video,
+            screen_sharing: screen,
+        }
+    }
+
+    /// A participant row publishing ONLY a live screen-share track (no camera video).
+    fn screen_tile_row(order: i64, endpoint: &str) -> GroupCallRow {
+        GroupCallRow {
+            sender: ParticipantSender::User(5000 + order),
+            is_current_user: false,
+            speaking: false,
+            muted_for_all: false,
+            can_unmute_self: true,
+            hand_raised: false,
+            order,
+            video: None,
+            video_registered: false,
+            video_endpoint: String::new(),
+            screen: Some(screen_video(endpoint)),
+            screen_registered: false,
+            screen_endpoint: String::new(),
+        }
+    }
+
     /// A live participant video row (never the current user) used to exercise the
     /// tile-cap helper; each is a distinct endpoint/order.
     fn tile_row(order: i64, endpoint: &str) -> GroupCallRow {
@@ -56459,6 +57246,9 @@ mod tests {
             video: Some(live_video(endpoint)),
             video_registered: false,
             video_endpoint: String::new(),
+            screen: None,
+            screen_registered: false,
+            screen_endpoint: String::new(),
         }
     }
 
@@ -56747,6 +57537,781 @@ mod tests {
             true,
         )));
         assert!(records.lock().unwrap().is_empty());
+    }
+
+    // ---------------------------------------------------------- screen sharing (D9)
+
+    /// The share-screen toggle is offered only while the group video chat is Live AND a
+    /// screen-capture device exists; hidden (never disabled) otherwise, matching the
+    /// own-camera toggle. Starting is a no-op in every hidden case.
+    #[test]
+    fn group_screen_button_only_while_live_and_available() {
+        assert!(TelegramSession::group_screen_button_visible(true, true));
+        assert!(!TelegramSession::group_screen_button_visible(false, true));
+        assert!(!TelegramSession::group_screen_button_visible(true, false));
+        assert!(!TelegramSession::group_screen_button_visible(false, false));
+
+        // No-op while not Live: no engine op, no request, no state change.
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let (mut session, records) = screen_live_session(&handle, 42, 7, false);
+        session.group_call.as_mut().unwrap().phase = GroupCallPhase::Connecting;
+        session.start_group_screen_share();
+        assert!(records.lock().unwrap().is_empty());
+        assert!(
+            handle
+                .sent_bodies_of_type("startGroupCallScreenSharing")
+                .is_empty()
+        );
+        let gc = session.group_call.as_ref().unwrap();
+        assert!(!gc.presenting);
+        assert!(!gc.screen_starting);
+
+        // No-op when no screen device exists (headless host): no engine op, no request.
+        let fake2 = FakeClient::new();
+        let handle2 = fake2.clone();
+        let (mut session2, records2) = group_live_session(&handle2, 42, 7, false);
+        session2.start_group_screen_share();
+        assert!(records2.lock().unwrap().is_empty());
+        assert!(
+            handle2
+                .sent_bodies_of_type("startGroupCallScreenSharing")
+                .is_empty()
+        );
+    }
+
+    /// The full local screen-share flow: start -> init payload -> startGroupCallScreenSharing ->
+    /// server text -> connect_presentation -> ack. The share flips on ONLY at the engine's
+    /// ConnectPresentation ack, never optimistically, and never fails the video chat.
+    #[test]
+    fn group_screen_share_full_flow_flips_only_on_ack() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let (mut session, records) = screen_live_session(&handle, 42, 7, false);
+
+        // Click start: enqueue init_presentation. No optimistic flip.
+        session.start_group_screen_share();
+        assert_eq!(
+            records.lock().unwrap().clone(),
+            vec![calls::FakeOp::InitPresentation { chat_id: 42 }]
+        );
+        let gc = session.group_call.as_ref().unwrap();
+        assert!(!gc.presenting);
+        assert!(gc.screen_starting);
+        assert!(gc.screen_payload.is_none());
+
+        // Drain the worker events: PresentationPayload is buffered, then CommandDone(InitPresentation)
+        // sends startGroupCallScreenSharing. Still not presenting.
+        session.poll_calls_at(Instant::now());
+        let share = handle.sent_bodies_of_type("startGroupCallScreenSharing");
+        assert_eq!(share.len(), 1);
+        assert_eq!(share[0]["group_call_id"], 7);
+        assert_eq!(share[0]["audio_source_id"], 11111);
+        assert_eq!(share[0]["payload"], calls::FAKE_PRESENTATION_PAYLOAD);
+        assert!(session.group_call.as_ref().unwrap().screen_extra.is_some());
+        let gc = session.group_call.as_ref().unwrap();
+        assert!(!gc.presenting);
+        assert!(gc.screen_starting);
+        let extra = handle
+            .last_extra_of_type("startGroupCallScreenSharing")
+            .unwrap();
+
+        // The server returns the presentation join response for the screen extra.
+        let server_text = r#"{"presentation":1}"#;
+        let text_value = serde_json::to_string(server_text).expect("response JSON encodes");
+        apply_raw(
+            &mut session,
+            &format!(r#"{{"@type":"text","@extra":"{extra}","text":{text_value}}}"#),
+        );
+        // connect_presentation is enqueued; the ack is not drained yet: not presenting.
+        assert!(!session.group_call.as_ref().unwrap().presenting);
+        assert!(session.group_call.as_ref().unwrap().screen_starting);
+
+        // Only the ConnectPresentation ack flips the share on and consumes the round-trip extra.
+        session.poll_calls_at(Instant::now());
+        let gc = session.group_call.as_ref().unwrap();
+        assert!(gc.presenting);
+        assert!(!gc.screen_starting);
+        assert!(gc.screen_extra.is_none());
+        assert_eq!(
+            records.lock().unwrap().clone(),
+            vec![
+                calls::FakeOp::InitPresentation { chat_id: 42 },
+                calls::FakeOp::ConnectPresentation {
+                    chat_id: 42,
+                    response: server_text.to_string(),
+                },
+            ]
+        );
+        // The consumed extra is no longer tracked: a late error for it shows nothing.
+        assert!(session.group_extras.iter().all(|e| e != &extra));
+        assert!(session.group_call.is_some());
+    }
+
+    /// A failure to produce the presentation payload (worker error) cancels the share but is
+    /// non-fatal to the group video chat: no request is sent, the call keeps running.
+    #[test]
+    fn group_screen_share_init_failure_is_non_fatal() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let (mut session, records) = {
+            let mut session = bot_chat_session(&handle, UserKind::Regular);
+            session.apply(group_chat_with_video(42, 7));
+            session.calls.set_available(true);
+            let mut engine = calls::FakeCallEngine::new();
+            engine.set_screen_available(true);
+            engine.set_fail(Some("boom".to_string()));
+            let records = engine.records_handle();
+            session.calls.set_engine(Box::new(engine));
+            session.group_call = Some(group_state(42, 7, false));
+            (session, records)
+        };
+        session.start_group_screen_share();
+        // The worker never produced a payload: the share is cancelled best-effort and the
+        // video chat continues (it is never fail_group_call).
+        assert!(session.group_call.is_some());
+        let gc = session.group_call.as_ref().unwrap();
+        assert!(!gc.presenting);
+        assert!(!gc.screen_starting);
+        assert_eq!(
+            session.forward_notice.as_ref().unwrap().0,
+            "Couldn't share screen"
+        );
+        assert!(
+            handle
+                .sent_bodies_of_type("startGroupCallScreenSharing")
+                .is_empty()
+        );
+        let rec = records.lock().unwrap().clone();
+        assert!(rec.contains(&calls::FakeOp::InitPresentation { chat_id: 42 }));
+        assert!(rec.contains(&calls::FakeOp::StopPresentation { chat_id: 42 }));
+        // Draining the command-failed events leaves the group call running.
+        session.poll_calls_at(Instant::now());
+        assert!(session.group_call.is_some());
+        assert!(session.group_call.as_ref().unwrap().screen_extra.is_none());
+    }
+
+    /// A TDLib `error` reply for the current screen-share round-trip cancels the share but is
+    /// non-fatal: the group video chat keeps running with a "Couldn't share screen" notice.
+    #[test]
+    fn group_screen_share_tdlib_error_is_non_fatal() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let (mut session, records) = screen_live_session(&handle, 42, 7, false);
+        session.start_group_screen_share();
+        session.poll_calls_at(Instant::now());
+        let extra = handle
+            .last_extra_of_type("startGroupCallScreenSharing")
+            .unwrap();
+        // The server answers the start request with an error for that extra.
+        apply_raw(
+            &mut session,
+            &format!(r#"{{"@type":"error","@extra":"{extra}","code":400,"message":"media"}}"#),
+        );
+        assert!(session.group_call.is_some());
+        let gc = session.group_call.as_ref().unwrap();
+        assert!(!gc.presenting);
+        assert!(!gc.screen_starting);
+        assert_eq!(
+            session.forward_notice.as_ref().unwrap().0,
+            "Couldn't share screen"
+        );
+        let rec = records.lock().unwrap().clone();
+        assert!(rec.contains(&calls::FakeOp::StopPresentation { chat_id: 42 }));
+    }
+
+    /// A screen-share command that never acks within the guard times out non-fatally: the
+    /// share is cancelled, the group video chat continues, and no request was ever sent.
+    #[test]
+    fn group_screen_share_deadline_is_non_fatal() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let (mut session, records) = {
+            let mut session = bot_chat_session(&handle, UserKind::Regular);
+            session.apply(group_chat_with_video(42, 7));
+            session.calls.set_available(true);
+            let mut engine = calls::FakeCallEngine::new();
+            engine.set_screen_available(true);
+            engine.set_ack(false);
+            let records = engine.records_handle();
+            session.calls.set_engine(Box::new(engine));
+            session.group_call = Some(group_state(42, 7, false));
+            (session, records)
+        };
+        session.start_group_screen_share();
+        // The worker is holding the InitPresentation ack: the command guard is armed and the
+        // share is still starting (no request sent yet).
+        assert!(session.group_call.as_ref().unwrap().screen_starting);
+        assert_eq!(
+            records.lock().unwrap().clone(),
+            vec![calls::FakeOp::InitPresentation { chat_id: 42 }]
+        );
+        // Advancing past the 10 s guard cancels the pending presentation op non-fatally.
+        let deadline = session.call_cmd_deadline.unwrap();
+        session.poll_calls_at(deadline + Duration::from_millis(1));
+        assert!(session.group_call.is_some());
+        let gc = session.group_call.as_ref().unwrap();
+        assert!(!gc.presenting);
+        assert!(!gc.screen_starting);
+        assert_eq!(
+            session.forward_notice.as_ref().unwrap().0,
+            "Couldn't share screen"
+        );
+        assert!(
+            handle
+                .sent_bodies_of_type("startGroupCallScreenSharing")
+                .is_empty()
+        );
+        let rec = records.lock().unwrap().clone();
+        assert!(rec.contains(&calls::FakeOp::StopPresentation { chat_id: 42 }));
+        // No pending presentation op remains and the guard is cleared.
+        assert!(session.call_cmd_pending.is_empty());
+        assert!(session.call_cmd_deadline.is_none());
+    }
+
+    /// A late TDLib `error` reply for a screen-share round-trip whose extra was already consumed
+    /// is no longer correlated: nothing is shown and the live video chat is untouched.
+    #[test]
+    fn group_screen_share_stale_error_shows_nothing() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let (mut session, _records) = screen_live_session(&handle, 42, 7, false);
+        // Complete the share successfully.
+        session.start_group_screen_share();
+        session.poll_calls_at(Instant::now());
+        let extra = handle
+            .last_extra_of_type("startGroupCallScreenSharing")
+            .unwrap();
+        let server_text = r#"{"presentation":1}"#;
+        let text_value = serde_json::to_string(server_text).expect("response JSON encodes");
+        apply_raw(
+            &mut session,
+            &format!(r#"{{"@type":"text","@extra":"{extra}","text":{text_value}}}"#),
+        );
+        session.poll_calls_at(Instant::now());
+        assert!(session.group_call.as_ref().unwrap().presenting);
+        assert!(session.forward_notice.is_none());
+        // A late error for the already-consumed screen extra is no longer correlated: nothing
+        // is shown and the live video chat is untouched (not even "Couldn't share screen").
+        apply_raw(
+            &mut session,
+            &format!(r#"{{"@type":"error","@extra":"{extra}","code":500,"message":"late"}}"#),
+        );
+        assert!(session.group_call.as_ref().unwrap().presenting);
+        assert!(session.forward_notice.is_none());
+    }
+
+    /// Stopping the share enqueues `stop_presentation` AND sends `endGroupCallScreenSharing`,
+    /// and flips the share off only on the engine ack. The camera lane is restored by the
+    /// worker (it re-sets the sources without the screen, keeping the camera), so the session
+    /// no longer sends a `SetGroupCamera` restore op.
+    #[test]
+    fn group_screen_stop_sends_end_and_stops_presentation() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let (mut session, records) = screen_live_session(&handle, 42, 7, false);
+        // Bring the share up.
+        session.start_group_screen_share();
+        session.poll_calls_at(Instant::now());
+        let extra = handle
+            .last_extra_of_type("startGroupCallScreenSharing")
+            .unwrap();
+        let server_text = r#"{"presentation":1}"#;
+        let text_value = serde_json::to_string(server_text).expect("response JSON encodes");
+        apply_raw(
+            &mut session,
+            &format!(r#"{{"@type":"text","@extra":"{extra}","text":{text_value}}}"#),
+        );
+        session.poll_calls_at(Instant::now());
+        assert!(session.group_call.as_ref().unwrap().presenting);
+        // The camera was on before sharing: the worker keeps it when it drops the screen, so
+        // the session must not re-enqueue a camera restore.
+        session.group_call.as_mut().unwrap().camera_on = true;
+        session.stop_group_screen_share();
+        let rec = records.lock().unwrap().clone();
+        assert!(rec.contains(&calls::FakeOp::StopPresentation { chat_id: 42 }));
+        assert!(!rec.iter().any(|op| matches!(
+            op,
+            calls::FakeOp::SetGroupCamera {
+                chat_id: 42,
+                on: true
+            }
+        )));
+        let end = handle.sent_bodies_of_type("endGroupCallScreenSharing");
+        assert_eq!(end.len(), 1);
+        assert_eq!(end[0]["group_call_id"], 7);
+        // The share flips off only on the engine ack, not optimistically.
+        assert!(session.group_call.as_ref().unwrap().presenting);
+        session.poll_calls_at(Instant::now());
+        assert!(!session.group_call.as_ref().unwrap().presenting);
+        assert!(!session.group_call.as_ref().unwrap().screen_starting);
+    }
+
+    /// A STOP failure (a `CommandFailed(StopPresentation)` after a user stop) is silent: no
+    /// notice, the share ends, and the group video chat stays live.
+    #[test]
+    fn group_screen_stop_failure_is_silent() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let (mut session, records, events) = {
+            let mut session = bot_chat_session(&handle, UserKind::Regular);
+            session.apply(group_chat_with_video(42, 7));
+            session.calls.set_available(true);
+            let mut engine = calls::FakeCallEngine::new();
+            engine.set_screen_available(true);
+            engine.set_camera_available(true);
+            engine.set_ack(false);
+            let records = engine.records_handle();
+            let events = engine.events_handle();
+            session.calls.set_engine(Box::new(engine));
+            session.group_call = Some(group_state(42, 7, false));
+            (session, records, events)
+        };
+        // Bring the share up (manual acks: the engine holds its acks back).
+        session.start_group_screen_share();
+        events
+            .lock()
+            .unwrap()
+            .push_back(calls::CallEngineEvent::PresentationPayload {
+                chat_id: 42,
+                payload: calls::FAKE_PRESENTATION_PAYLOAD.to_string(),
+            });
+        events
+            .lock()
+            .unwrap()
+            .push_back(calls::CallEngineEvent::CommandDone {
+                op: calls::CallOp::InitPresentation,
+            });
+        session.poll_calls_at(Instant::now());
+        let extra = handle
+            .last_extra_of_type("startGroupCallScreenSharing")
+            .unwrap();
+        let server_text = r#"{"presentation":1}"#;
+        let text_value = serde_json::to_string(server_text).expect("response JSON encodes");
+        apply_raw(
+            &mut session,
+            &format!(r#"{{"@type":"text","@extra":"{extra}","text":{text_value}}}"#),
+        );
+        events
+            .lock()
+            .unwrap()
+            .push_back(calls::CallEngineEvent::CommandDone {
+                op: calls::CallOp::ConnectPresentation,
+            });
+        session.poll_calls_at(Instant::now());
+        assert!(session.group_call.as_ref().unwrap().presenting);
+        assert!(session.forward_notice.is_none());
+        // User stops. The stop is enqueued; no ack is delivered yet (not optimistically off).
+        session.stop_group_screen_share();
+        assert!(session.group_call.as_ref().unwrap().presenting);
+        assert!(session.group_call.as_ref().unwrap().screen_stopping);
+        assert_eq!(
+            handle
+                .sent_bodies_of_type("endGroupCallScreenSharing")
+                .len(),
+            1
+        );
+        // Deliver a `CommandFailed(StopPresentation)`: the stop ends the share SILENTLY.
+        events
+            .lock()
+            .unwrap()
+            .push_back(calls::CallEngineEvent::CommandFailed {
+                op: calls::CallOp::StopPresentation,
+            });
+        session.poll_calls_at(Instant::now());
+        let gc = session.group_call.as_ref().unwrap();
+        assert!(!gc.presenting);
+        assert!(!gc.screen_starting);
+        assert!(!gc.screen_stopping);
+        assert!(session.forward_notice.is_none()); // silent failure
+        assert!(session.group_call.is_some()); // still live; never fail_group_call
+        assert!(
+            records
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|op| matches!(op, calls::FakeOp::StopPresentation { chat_id: 42 }))
+        );
+    }
+
+    /// A stale best-effort stop ack (from a cancelled share) must not cancel a NEW share the
+    /// user started in the meantime: the ack is ignored and the new share proceeds.
+    #[test]
+    fn group_screen_stale_stop_ack_does_not_cancel_new_share() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let (mut session, records) = screen_live_session(&handle, 42, 7, false);
+        // Start share 1 and let it fail (TDLib error on the start round-trip). The best-effort
+        // stop leaves a `CommandDone(StopPresentation)` ack in flight.
+        session.start_group_screen_share();
+        session.poll_calls_at(Instant::now());
+        let extra = handle
+            .last_extra_of_type("startGroupCallScreenSharing")
+            .unwrap();
+        apply_raw(
+            &mut session,
+            &format!(r#"{{"@type":"error","@extra":"{extra}","code":400,"message":"media"}}"#),
+        );
+        assert_eq!(
+            session.forward_notice.as_ref().unwrap().0,
+            "Couldn't share screen"
+        );
+        let share1_stop_ack = session.group_call.is_some();
+        assert!(share1_stop_ack);
+        // Start a NEW share before the old stop ack is drained.
+        session.start_group_screen_share();
+        // The old ack is processed first, then the new share's start events.
+        session.poll_calls_at(Instant::now());
+        assert_eq!(
+            handle
+                .sent_bodies_of_type("startGroupCallScreenSharing")
+                .len(),
+            2
+        );
+        assert!(session.group_call.as_ref().unwrap().screen_starting);
+        assert!(!session.group_call.as_ref().unwrap().presenting);
+        // The new share proceeds to completion (it was not cancelled by the stale stop ack).
+        let extra2 = handle
+            .last_extra_of_type("startGroupCallScreenSharing")
+            .unwrap();
+        let server_text = r#"{"presentation":1}"#;
+        let text_value = serde_json::to_string(server_text).expect("response JSON encodes");
+        apply_raw(
+            &mut session,
+            &format!(r#"{{"@type":"text","@extra":"{extra2}","text":{text_value}}}"#),
+        );
+        session.poll_calls_at(Instant::now());
+        assert!(session.group_call.as_ref().unwrap().presenting);
+        assert!(session.group_call.is_some());
+        assert!(
+            records
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|op| matches!(op, calls::FakeOp::InitPresentation { chat_id: 42 }))
+        );
+    }
+
+    /// Stopping while a start is in flight sends nothing further: the late InitPresentation ack
+    /// must not send a `startGroupCallScreenSharing`, and a late `text` reply must not enqueue
+    /// a `connect_presentation`.
+    #[test]
+    fn group_screen_stop_during_start_sends_nothing_further() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let (mut session, records) = screen_live_session(&handle, 42, 7, false);
+        // Start, then stop before the init ack is drained.
+        session.start_group_screen_share();
+        session.stop_group_screen_share();
+        assert!(session.group_call.as_ref().unwrap().screen_stopping);
+        // The late init events are drained AFTER the stop was requested.
+        session.poll_calls_at(Instant::now());
+        // No `startGroupCallScreenSharing` was sent, so no connect is enqueued.
+        assert!(
+            handle
+                .sent_bodies_of_type("startGroupCallScreenSharing")
+                .is_empty()
+        );
+        let rec = records.lock().unwrap().clone();
+        assert!(
+            rec.iter()
+                .any(|op| matches!(op, calls::FakeOp::InitPresentation { chat_id: 42 }))
+        );
+        assert!(
+            rec.iter()
+                .any(|op| matches!(op, calls::FakeOp::StopPresentation { chat_id: 42 }))
+        );
+        assert!(
+            !rec.iter()
+                .any(|op| matches!(op, calls::FakeOp::ConnectPresentation { .. }))
+        );
+        assert_eq!(
+            handle
+                .sent_bodies_of_type("endGroupCallScreenSharing")
+                .len(),
+            1
+        );
+        // The stop completes silently (a real ack was drained as the stop).
+        let gc = session.group_call.as_ref().unwrap();
+        assert!(!gc.presenting);
+        assert!(!gc.screen_starting);
+        assert!(!gc.screen_stopping);
+        assert!(session.forward_notice.is_none());
+    }
+
+    /// When a `startGroupCallScreenSharing` request was REALLY sent and the user then stops,
+    /// a late `text` reply whose extra matches the request must not connect a presentation:
+    /// the share is already stopping. The genuinely-issued extra is used (never a hardcoded
+    /// token), so this proves the stale-reply guard actually correlates the request.
+    #[test]
+    fn group_screen_stop_after_request_ignores_late_text() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let (mut session, records) = screen_live_session(&handle, 42, 7, false);
+        // Start, and let the init round-trip complete so the request is REALLY sent.
+        session.start_group_screen_share();
+        session.poll_calls_at(Instant::now());
+        // The request was issued and its extra correlated; capture the REAL extra.
+        let extra = handle
+            .last_extra_of_type("startGroupCallScreenSharing")
+            .unwrap();
+        assert!(session.group_call.as_ref().unwrap().screen_starting);
+        assert!(!session.group_call.as_ref().unwrap().presenting);
+        // User stops: the share's screen_extra is cleared, so a late reply cannot match.
+        session.stop_group_screen_share();
+        assert!(session.group_call.as_ref().unwrap().screen_stopping);
+        // A late `text` reply for the genuinely-issued extra must be ignored (no connect).
+        let text_value = serde_json::to_string(r#"{"noop":1}"#).expect("response JSON encodes");
+        apply_raw(
+            &mut session,
+            &format!(r#"{{"@type":"text","@extra":"{extra}","text":{text_value}}}"#),
+        );
+        session.poll_calls_at(Instant::now());
+        let rec = records.lock().unwrap().clone();
+        assert!(
+            !rec.iter()
+                .any(|op| matches!(op, calls::FakeOp::ConnectPresentation { .. }))
+        );
+        let gc = session.group_call.as_ref().unwrap();
+        assert!(!gc.presenting);
+        assert!(!gc.screen_starting);
+        assert!(!gc.screen_stopping);
+        assert!(session.group_call.is_some());
+    }
+
+    /// A late `ConnectPresentation` ack that arrives AFTER the presentation deadline fired must
+    /// be ignored: the deadline already cancelled the share (`screen_share_fail` cleared
+    /// `screen_starting`), so nothing is running and the ack cannot flip it back on.
+    #[test]
+    fn group_screen_late_connect_ack_after_deadline_is_ignored() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let (mut session, _records, events) = {
+            let mut session = bot_chat_session(&handle, UserKind::Regular);
+            session.apply(group_chat_with_video(42, 7));
+            session.calls.set_available(true);
+            let mut engine = calls::FakeCallEngine::new();
+            engine.set_screen_available(true);
+            engine.set_camera_available(true);
+            engine.set_ack(false);
+            let records = engine.records_handle();
+            let events = engine.events_handle();
+            session.calls.set_engine(Box::new(engine));
+            session.group_call = Some(group_state(42, 7, false));
+            (session, records, events)
+        };
+        // Start the share. The init op is pending under a guarded deadline; acks are held back.
+        session.start_group_screen_share();
+        assert!(session.group_call.as_ref().unwrap().screen_starting);
+        // The presentation deadline fires while the init is still unacked: the share is
+        // cancelled non-fatally, screen_starting is cleared, and a notice is shown. Nothing is
+        // actually running at this point.
+        let deadline = session.call_cmd_deadline.unwrap();
+        session.poll_calls_at(deadline + Duration::from_millis(1));
+        assert_eq!(
+            session.forward_notice.as_ref().unwrap().0,
+            "Couldn't share screen"
+        );
+        let gc = session.group_call.as_ref().unwrap();
+        assert!(!gc.screen_starting);
+        assert!(!gc.presenting);
+        // A LATE `ConnectPresentation` ack arrives: with screen_starting already cleared, it
+        // must be ignored - it cannot flip the share on with nothing running behind it.
+        events
+            .lock()
+            .unwrap()
+            .push_back(calls::CallEngineEvent::CommandDone {
+                op: calls::CallOp::ConnectPresentation,
+            });
+        session.poll_calls_at(Instant::now());
+        let gc = session.group_call.as_ref().unwrap();
+        assert!(!gc.presenting);
+        assert!(!gc.screen_starting);
+        // The group video chat is still live (a presentation deadline is never fatal).
+        assert!(session.group_call.is_some());
+    }
+
+    /// A screen share, if up or starting, is stopped best-effort and the window cleared on a
+    /// group-call leave/end, an auth loss, and an account switch.
+    #[test]
+    fn group_screen_share_cleared_on_end_auth_loss_and_account_switch() {
+        // leave
+        {
+            let fake = FakeClient::new();
+            let handle = fake.clone();
+            let (mut session, records) = screen_live_session(&handle, 42, 7, false);
+            session.group_call.as_mut().unwrap().presenting = true;
+            session.leave_group_call();
+            assert!(session.group_call.is_none());
+            let rec = records.lock().unwrap().clone();
+            assert!(rec.contains(&calls::FakeOp::StopPresentation { chat_id: 42 }));
+            assert!(rec.contains(&calls::FakeOp::Stop(42)));
+        }
+        // AuthState::Closed
+        {
+            let fake = FakeClient::new();
+            let handle = fake.clone();
+            let (mut session, records) = screen_live_session(&handle, 42, 7, false);
+            session.group_call.as_mut().unwrap().presenting = true;
+            session.apply(TgEvent::auth(AuthState::Closed));
+            assert!(session.group_call.is_none());
+            let rec = records.lock().unwrap().clone();
+            assert!(rec.contains(&calls::FakeOp::StopPresentation { chat_id: 42 }));
+            assert!(rec.contains(&calls::FakeOp::Stop(42)));
+        }
+        // Account switch
+        {
+            let fake = FakeClient::new();
+            let handle = fake.clone();
+            let (mut session, records) = screen_live_session(&handle, 42, 7, false);
+            session.group_call.as_mut().unwrap().presenting = true;
+            session.pending_me = Some(PendingMe {
+                extra: "acct".to_string(),
+                started_at: Instant::now(),
+            });
+            session.apply(TgEvent::Me {
+                account: AccountId::new(8).unwrap(),
+                extra: "acct".to_string(),
+                info: me_user("B"),
+            });
+            assert!(session.group_call.is_none());
+            let rec = records.lock().unwrap().clone();
+            assert!(rec.contains(&calls::FakeOp::StopPresentation { chat_id: 42 }));
+            assert!(rec.contains(&calls::FakeOp::Stop(42)));
+        }
+    }
+
+    /// An incoming screen-share track is registered through `add_group_video` when a
+    /// participant starts sharing, and unregistered when the track disappears.
+    #[test]
+    fn group_incoming_screen_added_and_removed() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let (mut session, records) = screen_live_session(&handle, 42, 7, false);
+        // A participant starts sharing a screen: one screen track is registered.
+        session.apply(TgEvent::GroupCallParticipant(
+            group_participant_update_full(7, 5, 10, None, Some(screen_video("scr-ep")), false),
+        ));
+        let rec = records.lock().unwrap().clone();
+        assert!(rec.contains(&calls::FakeOp::AddGroupVideo {
+            chat_id: 42,
+            user_id: 5,
+            endpoint: "scr-ep".to_string(),
+            source_groups: 1,
+        }));
+        session.poll_calls_at(Instant::now());
+        let row = session
+            .group_call
+            .as_ref()
+            .unwrap()
+            .participants
+            .iter()
+            .find(|r| r.order == 10)
+            .unwrap();
+        assert!(row.screen_registered);
+        assert_eq!(row.screen_endpoint, "scr-ep");
+        // The participant stops sharing (track disappears): the track is unregistered.
+        session.apply(TgEvent::GroupCallParticipant(
+            group_participant_update_full(7, 5, 10, None, None, false),
+        ));
+        let rec = records.lock().unwrap().clone();
+        assert!(rec.contains(&calls::FakeOp::RemoveGroupVideo {
+            chat_id: 42,
+            endpoint: "scr-ep".to_string(),
+        }));
+        session.poll_calls_at(Instant::now());
+        let row = session
+            .group_call
+            .as_ref()
+            .unwrap()
+            .participants
+            .iter()
+            .find(|r| r.order == 10)
+            .unwrap();
+        assert!(!row.screen_registered);
+        assert_eq!(row.screen_endpoint, "");
+    }
+
+    /// At most ONE screen tile is ever possible, and it is independent of the four-tile camera
+    /// cap: extra screen sharers never displace a camera tile and never exceed one tile.
+    #[test]
+    fn group_screen_tile_cap_is_one_and_separate_from_camera_tiles() {
+        // Six camera participants and five screen sharers, interleaved orders.
+        let mut rows: Vec<GroupCallRow> = Vec::new();
+        for i in 1..=6 {
+            rows.push(tile_row(i, &format!("cam-{i}")));
+        }
+        for i in 1..=5 {
+            rows.push(screen_tile_row(i, &format!("scr-{i}")));
+        }
+        // The camera cap is unaffected by the screen sharers: still exactly four camera tiles.
+        let cam_tiles = TelegramSession::group_video_tiles(&rows);
+        assert_eq!(cam_tiles.len(), 4);
+        assert!(cam_tiles.iter().all(|r| r.video.is_some()));
+        assert!(cam_tiles.iter().all(|r| r.screen.is_none()));
+        // Exactly ONE screen tile (the first live screen by order), independent of camera cap.
+        let scr = TelegramSession::group_screen_tile(&rows);
+        assert!(scr.is_some());
+        assert_eq!(scr.as_ref().unwrap().order, 1);
+        assert_eq!(
+            scr.as_ref().unwrap().screen.as_ref().unwrap().endpoint,
+            "scr-1"
+        );
+        // Adding more screen sharers never exceeds one, and the first by order is chosen.
+        rows.push(screen_tile_row(2, "scr-2b"));
+        rows.push(screen_tile_row(3, "scr-3b"));
+        let scr = TelegramSession::group_screen_tile(&rows);
+        assert_eq!(scr.as_ref().unwrap().order, 1);
+        // Pausing the lowest-order screen selects the next one instead.
+        if let Some(s) = rows
+            .iter_mut()
+            .find(|r| r.order == 1 && r.screen.is_some())
+            .and_then(|r| r.screen.as_mut())
+        {
+            s.is_paused = true;
+        }
+        let scr = TelegramSession::group_screen_tile(&rows);
+        assert_eq!(scr.as_ref().unwrap().order, 2);
+        // Camera cap still four even with many more screens present.
+        assert_eq!(TelegramSession::group_video_tiles(&rows).len(), 4);
+    }
+
+    /// The current user's own screen is a local capture (like the camera preview), so
+    /// `reconcile_group_screen` never registers it as an incoming track; only another
+    /// participant's live screen is added.
+    #[test]
+    fn group_current_user_screen_never_added() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let (mut session, records) = screen_live_session(&handle, 42, 7, false);
+        let other = screen_tile_row(2, "other-scr");
+        let current = GroupCallRow {
+            sender: ParticipantSender::User(100),
+            is_current_user: true,
+            speaking: false,
+            muted_for_all: false,
+            can_unmute_self: true,
+            hand_raised: false,
+            order: 1,
+            video: None,
+            video_registered: false,
+            video_endpoint: String::new(),
+            screen: Some(screen_video("self-scr")),
+            screen_registered: false,
+            screen_endpoint: String::new(),
+        };
+        session.group_call.as_mut().unwrap().participants = vec![current, other];
+        session.reconcile_group_screen();
+        // Only the non-current participant's screen track is registered with the engine.
+        assert_eq!(
+            records.lock().unwrap().clone(),
+            vec![calls::FakeOp::AddGroupVideo {
+                chat_id: 42,
+                user_id: 5002,
+                endpoint: "other-scr".to_string(),
+                source_groups: 1,
+            }]
+        );
     }
 
     #[test]

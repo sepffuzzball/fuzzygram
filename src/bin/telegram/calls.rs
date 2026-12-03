@@ -262,6 +262,18 @@ pub enum CallOp {
     RemoveGroupVideo {
         endpoint: String,
     },
+    /// Begin a local screen-share presentation (the NTgCalls counterpart of
+    /// `startGroupCallScreenSharing`'s payload generation). The worker delivers
+    /// the presentation payload through a [`CallEngineEvent::PresentationPayload`]
+    /// event before the command outcome, exactly as `CreateGroup` does for the
+    /// join payload.
+    InitPresentation,
+    /// Connect the presentation transport using the server's response to
+    /// `startGroupCallScreenSharing` (the string TDLib returned as `Text`).
+    ConnectPresentation,
+    /// End the local screen-share presentation (the engine counterpart of
+    /// `endGroupCallScreenSharing`). A failure is silent - the share simply ends.
+    StopPresentation,
 }
 
 impl CallOp {
@@ -297,6 +309,10 @@ pub enum CallEngineEvent {
     /// `ntg_create_call`). The session hands this payload to TDLib in
     /// `joinVideoChat`; its `ssrc` becomes `audio_source_id`.
     GroupPayload { chat_id: i64, payload: String },
+    /// The library produced a screen-share join payload for `chat_id` (from
+    /// `ntg_init_presentation`). The session hands this payload to TDLib in
+    /// `startGroupCallScreenSharing`; its `ssrc` becomes `audio_source_id`.
+    PresentationPayload { chat_id: i64, payload: String },
 }
 
 /// A TDLib `callServer` relay server, translated into the engine input. Never
@@ -382,6 +398,20 @@ pub trait CallEngine: Send {
     /// reported asynchronously via `CommandDone(RemoveGroupVideo { endpoint })` /
     /// `CommandFailed(RemoveGroupVideo { endpoint })` (non-fatal).
     fn remove_group_video(&self, chat_id: i64, endpoint: &str) -> Result<(), CallError>;
+    /// Begin a local screen-share presentation for `chat_id` (enqueue-only). The
+    /// worker delivers the presentation join payload asynchronously via a
+    /// [`CallEngineEvent::PresentationPayload`] event; the command outcome is
+    /// reported as `CommandDone(InitPresentation)` / `CommandFailed(InitPresentation)`.
+    /// A presentation failure is never fatal to the group video chat.
+    fn init_presentation(&self, chat_id: i64) -> Result<(), CallError>;
+    /// Connect the presentation transport using the server's response to
+    /// `startGroupCallScreenSharing`. The command outcome is reported as
+    /// `CommandDone(ConnectPresentation)` / `CommandFailed(ConnectPresentation)`.
+    fn connect_presentation(&self, chat_id: i64, response: &str) -> Result<(), CallError>;
+    /// End the local screen-share presentation (enqueue-only). The outcome is
+    /// reported as `CommandDone(StopPresentation)` / `CommandFailed(StopPresentation)`;
+    /// a failure is silent - the share simply ends.
+    fn stop_presentation(&self, chat_id: i64) -> Result<(), CallError>;
     /// Stop the call transport (fire-and-forget; never fails the call).
     fn stop(&self, user_id: i64) -> Result<(), CallError>;
     /// Pop the next pending engine event, or `None` when nothing is pending.
@@ -397,6 +427,12 @@ pub trait CallEngine: Send {
     /// Whether a local camera device exists (used to decide the initial camera
     /// state). Defaults to `false`; the fake engine may override it.
     fn camera_available(&self) -> bool {
+        false
+    }
+    /// Whether a local screen-capture device exists (gates the "Share screen"
+    /// control). Defaults to `false`; never panics on a headless host. The fake
+    /// engine may override it.
+    fn screen_available(&self) -> bool {
         false
     }
     /// The WebRTC library versions to advertise in `callProtocol`, when the
@@ -620,6 +656,39 @@ pub fn toggle_group_call_video_enabled_request(
         "@type": "toggleGroupCallIsMyVideoEnabled",
         "group_call_id": group_call_id,
         "is_my_video_enabled": is_my_video_enabled,
+        "@extra": extra,
+    })
+    .to_string()
+}
+
+/// Build a `startGroupCallScreenSharing` request. `audio_source_id` is the
+/// `ssrc` parsed from the NTgCalls presentation payload (the library's
+/// `audio_source_id`), and `payload` is that same presentation payload string.
+/// TDLib replies to this with a `Text` join response, which the session hands
+/// to `ntg_connect(chat_id, response, is_presentation = true)`.
+pub fn start_group_call_screen_sharing_request(
+    group_call_id: i32,
+    audio_source_id: i32,
+    payload: &str,
+    extra: &str,
+) -> String {
+    serde_json::json!({
+        "@type": "startGroupCallScreenSharing",
+        "group_call_id": group_call_id,
+        "audio_source_id": audio_source_id,
+        "payload": payload,
+        "@extra": extra,
+    })
+    .to_string()
+}
+
+/// Build an `endGroupCallScreenSharing` request (the server counterpart of
+/// stopping the local presentation). TDLib replies with `Ok`, which the app
+/// ignores.
+pub fn end_group_call_screen_sharing_request(group_call_id: i32, extra: &str) -> String {
+    serde_json::json!({
+        "@type": "endGroupCallScreenSharing",
+        "group_call_id": group_call_id,
         "@extra": extra,
     })
     .to_string()
@@ -914,6 +983,16 @@ enum Command {
         chat_id: i64,
         endpoint: String,
     },
+    InitPresentation {
+        chat_id: i64,
+    },
+    ConnectPresentation {
+        chat_id: i64,
+        response: String,
+    },
+    StopPresentation {
+        chat_id: i64,
+    },
     Stop {
         user_id: i64,
     },
@@ -958,6 +1037,9 @@ pub struct NtgcallsEngine {
     /// Whether a camera device exists, determined during engine setup. The
     /// session uses this to decide the initial camera-on state for a video call.
     camera_available: bool,
+    /// Whether a screen-capture device exists, determined during engine setup.
+    /// The session uses this to gate the "Share screen" control.
+    screen_available: bool,
 }
 
 impl NtgcallsEngine {
@@ -970,11 +1052,13 @@ impl NtgcallsEngine {
             .ok()
             .map(|protocol| protocol.library_versions.clone());
         // Enumerate the default media devices once, at setup, so the worker can
-        // attach the camera and the session can decide the initial camera state.
-        // No device on a headless host yields None for each.
-        let (mic_name, speaker_name, camera_name) =
-            calls.default_devices().unwrap_or((None, None, None));
+        // attach the camera/screen and the session can decide the initial camera
+        // state and whether to offer screen sharing. No device on a headless
+        // host yields None for each.
+        let (mic_name, speaker_name, camera_name, screen_name) =
+            calls.default_devices().unwrap_or((None, None, None, None));
         let camera_available = camera_name.is_some();
+        let screen_available = screen_name.is_some();
         let frames = Arc::new(Mutex::new(VideoFrames::default()));
         let routing = Arc::new(Mutex::new(VideoRouting::default()));
         let (events_tx, events_rx) = mpsc::channel();
@@ -1001,6 +1085,7 @@ impl NtgcallsEngine {
                     mic_name,
                     speaker_name,
                     camera_name,
+                    screen_name,
                 )
             })
             .expect("spawn the call engine worker thread");
@@ -1012,6 +1097,7 @@ impl NtgcallsEngine {
             frames,
             routing,
             camera_available,
+            screen_available,
         }
     }
 
@@ -1112,6 +1198,18 @@ impl CallEngine for NtgcallsEngine {
             endpoint: endpoint.to_string(),
         })
     }
+    fn init_presentation(&self, chat_id: i64) -> Result<(), CallError> {
+        self.dispatch(Command::InitPresentation { chat_id })
+    }
+    fn connect_presentation(&self, chat_id: i64, response: &str) -> Result<(), CallError> {
+        self.dispatch(Command::ConnectPresentation {
+            chat_id,
+            response: response.to_string(),
+        })
+    }
+    fn stop_presentation(&self, chat_id: i64) -> Result<(), CallError> {
+        self.dispatch(Command::StopPresentation { chat_id })
+    }
     fn stop(&self, user_id: i64) -> Result<(), CallError> {
         self.dispatch(Command::Stop { user_id })
     }
@@ -1137,6 +1235,9 @@ impl CallEngine for NtgcallsEngine {
     fn camera_available(&self) -> bool {
         self.camera_available
     }
+    fn screen_available(&self) -> bool {
+        self.screen_available
+    }
     fn library_versions(&self) -> Option<Vec<String>> {
         self.worker_versions.as_ref().cloned()
     }
@@ -1161,6 +1262,7 @@ fn emit_cmd_result(events_tx: &Sender<CallEngineEvent>, op: CallOp, result: Resu
 /// processes every command in order. All blocking `ntg_*` calls happen here,
 /// never on the UI thread. Each command's outcome is reported back asynchronously
 /// (a `CommandDone`/`CommandFailed`), so the UI thread never waits.
+#[allow(clippy::too_many_arguments)]
 fn worker_loop(
     calls: Ntgcalls,
     commands: Receiver<Command>,
@@ -1169,6 +1271,7 @@ fn worker_loop(
     mic_name: Option<String>,
     speaker_name: Option<String>,
     camera_name: Option<String>,
+    screen_name: Option<String>,
 ) {
     // Leak one Arc for the C callbacks: they must stay valid for the process lifetime
     // (NTgCalls worker threads may fire long after the engine is dropped). The worker's
@@ -1193,6 +1296,13 @@ fn worker_loop(
     let camera_c = camera_name
         .as_deref()
         .map(|name| CString::new(name).unwrap_or_default());
+    let screen_c = screen_name
+        .as_deref()
+        .map(|name| CString::new(name).unwrap_or_default());
+
+    // The per-chat capture intent for group calls. Updated only on a confirmed command
+    // outcome, so the lane never drops a source that is actually in use.
+    let mut capture_states: HashMap<i64, GroupCaptureState> = HashMap::new();
 
     while let Ok(command) = commands.recv() {
         match command {
@@ -1453,43 +1563,23 @@ fn worker_loop(
                 emit_cmd_result(&events_tx, CallOp::ConnectGroup, result);
             }
             Command::SetGroupCamera { chat_id, on } => {
-                // Re-run the capture source configuration with the camera attached
-                // or detached for the group call (never `ntg_pause`/`ntg_resume`,
-                // which would pause every capture stream including the microphone).
-                // Mirrors the 1:1 `SetCamera`: the microphone/speaker are always
-                // re-attached, the camera only when switching on.
-                // A block (not an immediately-invoked closure) scopes the device
-                // descriptions so they outlive the synchronous `set_stream_sources`.
-                // A missing camera device yields a capture with no camera, which
-                // succeeds - the chat continues with the camera off (never fail it).
-                let result: Result<(), CallError> = {
-                    let mic = mic_c
-                        .as_ref()
-                        .map(|name| AudioDescription::device(name.as_ptr() as *mut c_char));
-                    let speaker = speaker_c
-                        .as_ref()
-                        .map(|name| AudioDescription::device(name.as_ptr() as *mut c_char));
-                    let camera = if on {
-                        camera_c
-                            .as_ref()
-                            .map(|name| VideoDescription::camera(name.as_ptr() as *mut c_char))
-                    } else {
-                        None
-                    };
-                    let capture = MediaDescription::capture(
-                        mic.as_ref()
-                            .map(|a| a as *const AudioDescription as *mut AudioDescription),
-                        speaker
-                            .as_ref()
-                            .map(|a| a as *const AudioDescription as *mut AudioDescription),
-                        camera
-                            .as_ref()
-                            .map(|v| v as *const VideoDescription as *mut VideoDescription),
-                    );
-                    calls
-                        .set_stream_sources(chat_id, ntgcalls::NTG_STREAM_MODE_CAPTURE, capture)
-                        .map_err(CallError::new)
-                };
+                // Re-run the capture source configuration for the group call with the
+                // camera attached or detached (never `ntg_pause`/`ntg_resume`, which
+                // would pause every capture stream including the microphone). The screen
+                // source, if a presentation is active, is kept (a camera toggle must not
+                // silently take the screen down). The intended camera flag flips only on a
+                // success, so a failure cannot leave the lane in a state the toggle did
+                // not actually reach.
+                let screen_on = capture_states
+                    .get(&chat_id)
+                    .map(|s| s.screen_on)
+                    .unwrap_or(false);
+                let result = set_group_capture(
+                    &calls, chat_id, &mic_c, &speaker_c, &camera_c, &screen_c, on, screen_on,
+                );
+                if result.is_ok() {
+                    capture_states.entry(chat_id).or_default().camera_on = on;
+                }
                 emit_cmd_result(&events_tx, CallOp::SetGroupCamera { on }, result);
             }
             Command::AddGroupVideo {
@@ -1548,6 +1638,69 @@ fn worker_loop(
                 }
                 emit_cmd_result(&events_tx, CallOp::RemoveGroupVideo { endpoint }, result);
             }
+            Command::InitPresentation { chat_id } => {
+                // Begin a local screen-share presentation: reconfigure the capture lane
+                // with the screen source ADDED (the camera stays on if it was on), then
+                // ask the library for the presentation payload. The payload is delivered
+                // as a `PresentationPayload` event before the outcome. A missing screen
+                // device yields a capture with no screen, which succeeds (the share fails
+                // closed but the chat continues). If the presentation fails to start after
+                // the sources were re-set, the lane is reverted to the no-screen capture
+                // (camera kept, screen dropped) before the failure is reported.
+                let camera_on = capture_states
+                    .get(&chat_id)
+                    .map(|s| s.camera_on)
+                    .unwrap_or(false);
+                let result: Result<(), CallError> = (|| {
+                    set_group_capture(
+                        &calls, chat_id, &mic_c, &speaker_c, &camera_c, &screen_c, camera_on, true,
+                    )?;
+                    let payload = calls.init_presentation(chat_id).map_err(CallError::new)?;
+                    let _ =
+                        events_tx.send(CallEngineEvent::PresentationPayload { chat_id, payload });
+                    Ok(())
+                })();
+                if result.is_err() {
+                    // Revert to the pre-share capture (camera kept, screen dropped) so a
+                    // failed init cannot leave the screen source installed.
+                    let _ = set_group_capture(
+                        &calls, chat_id, &mic_c, &speaker_c, &camera_c, &screen_c, camera_on, false,
+                    );
+                }
+                if result.is_ok() {
+                    capture_states.entry(chat_id).or_default().screen_on = true;
+                }
+                emit_cmd_result(&events_tx, CallOp::InitPresentation, result);
+            }
+            Command::ConnectPresentation { chat_id, response } => {
+                // `ntg_connect` consumes the server's startGroupCallScreenSharing
+                // response string. The `is_presentation` flag is true: this lanes
+                // carries the screen-share stream, not the voice/video lane.
+                let result = calls
+                    .connect(chat_id, &response, true)
+                    .map_err(CallError::new);
+                emit_cmd_result(&events_tx, CallOp::ConnectPresentation, result);
+            }
+            Command::StopPresentation { chat_id } => {
+                // End the local screen-share presentation: drop the screen source from the
+                // capture lane (the camera is kept if it was on), then stop the
+                // presentation. A failure is silent - the session ends the share either
+                // way. The screen flag is cleared only on a confirmed stop.
+                let camera_on = capture_states
+                    .get(&chat_id)
+                    .map(|s| s.camera_on)
+                    .unwrap_or(false);
+                // Re-set the capture lane without the screen (best-effort: the call may
+                // already be gone), keeping the camera if it was on.
+                let _ = set_group_capture(
+                    &calls, chat_id, &mic_c, &speaker_c, &camera_c, &screen_c, camera_on, false,
+                );
+                let result = calls.stop_presentation(chat_id).map_err(CallError::new);
+                if result.is_ok() {
+                    capture_states.entry(chat_id).or_default().screen_on = false;
+                }
+                emit_cmd_result(&events_tx, CallOp::StopPresentation, result);
+            }
             Command::Stop { user_id } => {
                 let result = calls.stop(user_id).map_err(CallError::new);
                 emit_cmd_result(&events_tx, CallOp::Stop, result);
@@ -1556,6 +1709,86 @@ fn worker_loop(
     }
     // All send commands were dropped (engine dropped): the worker exits, dropping
     // the NTgCalls instance (its Drop destroys the handle).
+}
+
+/// The current capture-source intent for a group call, tracked per chat in the worker. A
+/// flag is flipped only when the corresponding command succeeds, so the capture lane never
+/// drops the camera or screen that is actually in use (a camera toggle cannot silently take
+/// the screen down, an init failure cannot leave the screen installed, and a stop cannot
+/// take the camera down).
+#[derive(Default, Clone, Copy)]
+struct GroupCaptureState {
+    camera_on: bool,
+    screen_on: bool,
+}
+
+/// Decide which capture sources to attach given the intended on/off flags and whether the
+/// corresponding devices exist. A source is attached only when it is both intended AND its
+/// device is available; otherwise it is omitted (the chat continues with that source off).
+/// Returns `(use_camera, use_screen)`.
+fn capture_plan(
+    camera_on: bool,
+    camera_device: bool,
+    screen_on: bool,
+    screen_device: bool,
+) -> (bool, bool) {
+    (camera_on && camera_device, screen_on && screen_device)
+}
+
+/// Configure the group-call capture lane from the intended camera/screen on/off flags. The
+/// microphone and speaker are always attached when a device is present; the camera and
+/// screen are attached only when both intended and available (see [`capture_plan`]). A
+/// missing device never fails the call - the source is simply left off. The descriptions
+/// are created here and outlive the synchronous `set_stream_sources`, so no pointer is
+/// dangling when the C call copies the config.
+#[allow(clippy::too_many_arguments)]
+fn set_group_capture(
+    calls: &Ntgcalls,
+    chat_id: i64,
+    mic_c: &Option<CString>,
+    speaker_c: &Option<CString>,
+    camera_c: &Option<CString>,
+    screen_c: &Option<CString>,
+    camera_on: bool,
+    screen_on: bool,
+) -> Result<(), CallError> {
+    let plan = capture_plan(camera_on, camera_c.is_some(), screen_on, screen_c.is_some());
+    let mic = mic_c
+        .as_ref()
+        .map(|name| AudioDescription::device(name.as_ptr() as *mut c_char));
+    let speaker = speaker_c
+        .as_ref()
+        .map(|name| AudioDescription::device(name.as_ptr() as *mut c_char));
+    let camera = if plan.0 {
+        camera_c
+            .as_ref()
+            .map(|name| VideoDescription::camera(name.as_ptr() as *mut c_char))
+    } else {
+        None
+    };
+    let screen = if plan.1 {
+        screen_c
+            .as_ref()
+            .map(|name| VideoDescription::screen(name.as_ptr() as *mut c_char))
+    } else {
+        None
+    };
+    let capture = MediaDescription::capture_with_video(
+        mic.as_ref()
+            .map(|a| a as *const AudioDescription as *mut AudioDescription),
+        speaker
+            .as_ref()
+            .map(|a| a as *const AudioDescription as *mut AudioDescription),
+        camera
+            .as_ref()
+            .map(|v| v as *const VideoDescription as *mut VideoDescription),
+        screen
+            .as_ref()
+            .map(|v| v as *const VideoDescription as *mut VideoDescription),
+    );
+    calls
+        .set_stream_sources(chat_id, ntgcalls::NTG_STREAM_MODE_CAPTURE, capture)
+        .map_err(CallError::new)
 }
 
 // ---------------------------------------------------------------- fake engine
@@ -1581,6 +1814,9 @@ pub struct FakeCallEngine {
     /// Whether a camera device is reported as available (mirrors the real engine's
     /// `ntg_get_media_devices` result). Defaults to `false`.
     camera_available: bool,
+    /// Whether a screen-capture device is reported as available (mirrors the real
+    /// engine's `ntg_get_media_devices` result). Defaults to `false`.
+    screen_available: bool,
     /// The shared video-frame mailbox (mirrors the real engine's shared handle).
     frames: Arc<Mutex<VideoFrames>>,
     /// The shared ssrc -> endpoint routing table (mirrors the real engine's). The
@@ -1643,6 +1879,18 @@ pub enum FakeOp {
         /// The internal endpoint id (never logged).
         endpoint: String,
     },
+    InitPresentation {
+        chat_id: i64,
+    },
+    ConnectPresentation {
+        chat_id: i64,
+        /// The server's startGroupCallScreenSharing response text handed verbatim
+        /// to `ntg_connect`.
+        response: String,
+    },
+    StopPresentation {
+        chat_id: i64,
+    },
     Stop(i64),
 }
 
@@ -1652,6 +1900,14 @@ pub enum FakeOp {
 #[cfg(test)]
 pub(crate) const FAKE_GROUP_PAYLOAD: &str =
     r#"{"ufrag":"u","pwd":"p","fingerprints":[],"ssrc":12345,"ssrc-groups":[]}"#;
+
+/// The presentation payload injected by [`FakeCallEngine::init_presentation`]. It
+/// is a real JSON NTgCalls presentation payload carrying a fixed positive `ssrc`
+/// (which becomes `audio_source_id = payload.ssrc`), so the session's screen-share
+/// flow is exercised end to end (never a placeholder string).
+#[cfg(test)]
+pub(crate) const FAKE_PRESENTATION_PAYLOAD: &str =
+    r#"{"ufrag":"u","pwd":"p","fingerprints":[],"ssrc":11111,"ssrc-groups":[]}"#;
 
 #[cfg(test)]
 impl FakeCallEngine {
@@ -1666,6 +1922,7 @@ impl FakeCallEngine {
                 .map(|s| s.to_string())
                 .collect(),
             camera_available: false,
+            screen_available: false,
             frames: Arc::new(Mutex::new(VideoFrames::default())),
             routing: Arc::new(Mutex::new(VideoRouting::default())),
         }
@@ -1673,6 +1930,11 @@ impl FakeCallEngine {
     /// Mark whether a camera device is available (used by video-call tests).
     pub fn set_camera_available(&mut self, available: bool) {
         self.camera_available = available;
+    }
+    /// Mark whether a screen-capture device is available (used by screen-share
+    /// tests; defaults to `false` so headless tests never gate the control on).
+    pub fn set_screen_available(&mut self, available: bool) {
+        self.screen_available = available;
     }
     /// Inject a decoded video frame into the mailbox, as the real frames callback
     /// would. `remote`/`self_view`/`Group(endpoint)` select which source the frame
@@ -1890,6 +2152,39 @@ impl CallEngine for FakeCallEngine {
         );
         result
     }
+    fn init_presentation(&self, chat_id: i64) -> Result<(), CallError> {
+        let result = self.record(FakeOp::InitPresentation { chat_id });
+        // The real worker emits a PresentationPayload event before the command
+        // outcome; the fake mirrors that (a real JSON presentation payload carrying
+        // a fixed positive `ssrc`), so the session's `audio_source_id` derivation is
+        // exercised end to end. With acks held back, the test injects its own event.
+        if self.ack && result.is_ok() {
+            self.events
+                .lock()
+                .unwrap()
+                .push_back(CallEngineEvent::PresentationPayload {
+                    chat_id,
+                    payload: FAKE_PRESENTATION_PAYLOAD.to_string(),
+                });
+        }
+        self.ack_outcome(CallOp::InitPresentation, &result);
+        result
+    }
+    fn connect_presentation(&self, chat_id: i64, response: &str) -> Result<(), CallError> {
+        self.run(
+            CallOp::ConnectPresentation,
+            FakeOp::ConnectPresentation {
+                chat_id,
+                response: response.to_string(),
+            },
+        )
+    }
+    fn stop_presentation(&self, chat_id: i64) -> Result<(), CallError> {
+        self.run(
+            CallOp::StopPresentation,
+            FakeOp::StopPresentation { chat_id },
+        )
+    }
     fn stop(&self, user_id: i64) -> Result<(), CallError> {
         self.run(CallOp::Stop, FakeOp::Stop(user_id))
     }
@@ -1915,6 +2210,9 @@ impl CallEngine for FakeCallEngine {
     fn camera_available(&self) -> bool {
         self.camera_available
     }
+    fn screen_available(&self) -> bool {
+        self.screen_available
+    }
 }
 
 #[cfg(test)]
@@ -1933,6 +2231,23 @@ mod tests {
             v["library_versions"],
             serde_json::json!(["8.0.0", "13.0.0"])
         );
+    }
+
+    #[test]
+    fn call_capture_plan_keeps_camera_and_screen() {
+        // A source is attached only when BOTH intended and its device exists.
+        assert_eq!(capture_plan(true, true, true, true), (true, true));
+        // The camera and screen are independent: turning one off never disables the other.
+        assert_eq!(capture_plan(true, true, false, true), (true, false));
+        assert_eq!(capture_plan(false, true, true, true), (false, true));
+        // A missing device drops that source only.
+        assert_eq!(capture_plan(true, false, true, true), (false, true));
+        assert_eq!(capture_plan(true, true, true, false), (true, false));
+        // Intent without a device cannot attach it.
+        assert_eq!(capture_plan(true, false, true, false), (false, false));
+        // Everything off, or intent off with devices present, yields no capture source.
+        assert_eq!(capture_plan(false, false, false, false), (false, false));
+        assert_eq!(capture_plan(false, true, false, true), (false, false));
     }
 
     #[test]
