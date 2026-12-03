@@ -3127,24 +3127,6 @@ impl TelegramApp {
     /// [`notify_service::NotifyPrefs`] (republished only when it actually
     /// changes). The service, not this thread, runs the notification policy and
     /// dispatches badges/sounds/toasts. Never logs message text or names.
-    /// Build the current UI presence snapshot from live `ctx` input and window
-    /// state. Shared by `publish_notify_state` and the immediate hide/show
-    /// publication so the same fields are always used.
-    fn current_presence(&self, ctx: &egui::Context) -> notify_service::UiPresence {
-        let active = self.registry.active();
-        let open_chat = self
-            .sessions
-            .get(&active)
-            .and_then(TelegramSession::open_chat_id);
-        notify_service::UiPresence {
-            app_focused: ctx.input(|i| i.focused),
-            window_visible: self.window_visible,
-            minimized: ctx.input(|i| i.viewport().minimized).unwrap_or(false),
-            active_slot: active,
-            open_chat_id: open_chat,
-        }
-    }
-
     fn publish_notify_state(&mut self, ctx: &egui::Context) {
         let shared = Arc::clone(&self.notify_shared);
         // Publish the presence snapshot (hidden/minimized is not focused).
@@ -3171,6 +3153,24 @@ impl TelegramApp {
                 let prefs = Arc::new(session.notify_prefs(&slot.to_string()));
                 notify_service::publish_prefs(&shared, slot, prefs);
             }
+        }
+    }
+
+    /// Build the current UI presence snapshot from live `ctx` input and window
+    /// state. Shared by `publish_notify_state` and the immediate hide/show
+    /// publication so the same fields are always used.
+    fn current_presence(&self, ctx: &egui::Context) -> notify_service::UiPresence {
+        let active = self.registry.active();
+        let open_chat = self
+            .sessions
+            .get(&active)
+            .and_then(TelegramSession::open_chat_id);
+        notify_service::UiPresence {
+            app_focused: ctx.input(|i| i.focused),
+            window_visible: self.window_visible,
+            minimized: ctx.input(|i| i.viewport().minimized).unwrap_or(false),
+            active_slot: active,
+            open_chat_id: open_chat,
         }
     }
 
@@ -5834,7 +5834,8 @@ mod tests {
     use crate::telegram::desktop_notify::RecordingToasts;
     use crate::telegram::local_chats::LocalChats;
     use crate::telegram::model::{
-        AuthState, ChatInfo, ChatKind, ChatPermissions, ChatUpdate, ContentKind, Message, TgEvent,
+        AuthState, ChatInfo, ChatKind, ChatPermissions, ChatUpdate, ContentKind, Message,
+        NotificationBody, NotificationGroupKind, NotificationItem, TgEvent,
     };
     use crate::telegram::notifications::SoundPlayer;
     use eframe::Storage;
@@ -6165,9 +6166,12 @@ mod tests {
         }
     }
 
-    /// Enqueue an incoming message for `slot`, publish the current UI notification
-    /// state, and feed the background notification service so it runs the policy
-    /// (badges/sounds/toasts) off the UI thread.
+    /// Enqueue an incoming `updateNewMessage` for `slot`, publish the current UI
+    /// notification state, and feed the background notification service so it runs
+    /// the policy (badges/sounds/toasts) off the UI thread. This is the
+    /// `NewMessage` path; under Phase N1 it only notifies for a keyword alert in a
+    /// chat the cache considers muted, so tests that must exercise the ordinary
+    /// to/badge path use [`deliver_group_notice`] instead.
     fn deliver_notice(
         app: &mut TelegramApp,
         handles: &BTreeMap<u32, super::test_client::FakeClient>,
@@ -6177,6 +6181,66 @@ mod tests {
         ctx: &egui::Context,
     ) {
         let event = TgEvent::NewMessage(test_message(chat_id, is_outgoing));
+        deliver_input(app, handles, slot, event, ctx);
+    }
+
+    /// Enqueue an incoming `updateNotificationGroup` for `slot` and drive it
+    /// through the same publish/feed pipeline as [`deliver_notice`]. TDLib's
+    /// notification groups are the authoritative source for the ordinary
+    /// toast/badge/sound path (Phase N1).
+    fn deliver_group_notice(
+        app: &mut TelegramApp,
+        handles: &BTreeMap<u32, super::test_client::FakeClient>,
+        slot: u32,
+        chat_id: i64,
+        message_id: i64,
+        is_outgoing: bool,
+        ctx: &egui::Context,
+    ) {
+        deliver_input(
+            app,
+            handles,
+            slot,
+            group_notice(chat_id, message_id, is_outgoing),
+            ctx,
+        );
+    }
+
+    /// Build an [`TgEvent::NotificationGroup`] carrying one ordinary message
+    /// notification, in the exact shape TDLib reports for a non-silent, prefixed
+    /// group (no removed ids).
+    fn group_notice(chat_id: i64, message_id: i64, is_outgoing: bool) -> TgEvent {
+        let mut message = test_message(chat_id, is_outgoing);
+        message.id = message_id;
+        TgEvent::NotificationGroup {
+            group_id: message_id as i32,
+            kind: NotificationGroupKind::Messages,
+            chat_id,
+            settings_chat_id: 0,
+            sound_id: 1,
+            total_count: 1,
+            added: vec![NotificationItem {
+                id: message_id as i32,
+                date: 100,
+                is_silent: false,
+                body: NotificationBody::NewMessage {
+                    message: Box::new(message),
+                    show_preview: true,
+                },
+            }],
+            removed: Vec::new(),
+        }
+    }
+
+    /// Enqueue `event` for `slot`, publish the current UI state, and feed the
+    /// background service so it runs the policy off the UI thread.
+    fn deliver_input(
+        app: &mut TelegramApp,
+        handles: &BTreeMap<u32, super::test_client::FakeClient>,
+        slot: u32,
+        event: TgEvent,
+        ctx: &egui::Context,
+    ) {
         handles[&slot].push(event.clone());
         app.sessions.get_mut(&slot).unwrap().poll();
         // Publish the same UI state the real update loop would, then send the input
@@ -6243,7 +6307,7 @@ mod tests {
         install_fake_player(&mut app, player);
         let ctx = egui::Context::default();
         // A muted account must suppress both the badge and the sound.
-        deliver_notice(&mut app, &handles, 1, 10, false, &ctx);
+        deliver_group_notice(&mut app, &handles, 1, 10, 1, false, &ctx);
         assert_eq!(
             crate::telegram::notify_service::pending_badge(&app.notify_shared, 1),
             0,
@@ -6266,14 +6330,14 @@ mod tests {
         app.registry.set_notify_muted(0, true).unwrap();
         let ctx = egui::Context::default();
         // A muted account must raise no toast.
-        deliver_notice(&mut app, &handles, 0, 10, false, &ctx);
+        deliver_group_notice(&mut app, &handles, 0, 10, 1, false, &ctx);
         assert_eq!(
             recorded_toasts(&app).len(),
             0,
             "muted account must not toast"
         );
         // An unmuted account must raise exactly one toast, coalesce-keyed by slot/chat.
-        deliver_notice(&mut app, &handles, 1, 20, false, &ctx);
+        deliver_group_notice(&mut app, &handles, 1, 20, 1, false, &ctx);
         assert_eq!(
             recorded_toasts(&app).len(),
             1,
@@ -6282,7 +6346,7 @@ mod tests {
         assert_eq!(recorded_toasts(&app)[0].key, "1:20");
         // A second message in the same chat raises a second (replacing) toast, not a
         // stack; the key stays the same.
-        deliver_notice(&mut app, &handles, 1, 20, false, &ctx);
+        deliver_group_notice(&mut app, &handles, 1, 20, 2, false, &ctx);
         assert_eq!(
             recorded_toasts(&app).len(),
             2,
@@ -6301,7 +6365,7 @@ mod tests {
         // The session applies the NewMessage AND the service is fed exactly once
         // through the tap channel: the app-level path must raise exactly one
         // toast, never a duplicate.
-        deliver_notice(&mut app, &handles, 0, 10, false, &ctx);
+        deliver_group_notice(&mut app, &handles, 0, 10, 1, false, &ctx);
         assert_eq!(
             recorded_toasts(&app).len(),
             1,
@@ -6336,7 +6400,7 @@ mod tests {
         session.set_media_prefs(app.media.clone());
         session.set_message_prefs(app.message_prefs.clone());
         let ctx = egui::Context::default();
-        deliver_notice(&mut app, &handles, 0, 10, false, &ctx);
+        deliver_group_notice(&mut app, &handles, 0, 10, 1, false, &ctx);
         assert_eq!(
             recorded_toasts(&app).len(),
             0,
@@ -6370,7 +6434,7 @@ mod tests {
         session.set_media_prefs(app.media.clone());
         session.set_message_prefs(app.message_prefs.clone());
         let ctx = egui::Context::default();
-        deliver_notice(&mut app, &handles, 0, 10, false, &ctx);
+        deliver_group_notice(&mut app, &handles, 0, 10, 1, false, &ctx);
         let rec = recorded_toasts(&app);
         assert_eq!(
             rec.len(),
@@ -6608,7 +6672,10 @@ mod tests {
         session.set_media_prefs(app.media.clone());
         session.set_message_prefs(app.message_prefs.clone());
         let ctx = egui::Context::default();
-        deliver_notice(&mut app, &handles, 0, 10, false, &ctx);
+        // A real notification group would raise a toast/badge (the chat is not
+        // muted), but the account-level mute suppresses it; a keyword alert never
+        // bypasses an account mute.
+        deliver_group_notice(&mut app, &handles, 0, 10, 1, false, &ctx);
         assert_eq!(
             recorded_toasts(&app).len(),
             0,
@@ -6632,7 +6699,7 @@ mod tests {
         ctx.input_mut(|input| input.focused = true);
         // A message in the chat that is currently open and focused is already visible:
         // no badge and no sound.
-        deliver_notice(&mut app, &handles, 0, 10, false, &ctx);
+        deliver_group_notice(&mut app, &handles, 0, 10, 1, false, &ctx);
         assert_eq!(
             crate::telegram::notify_service::pending_badge(&app.notify_shared, 0),
             0,
@@ -6655,7 +6722,7 @@ mod tests {
         install_fake_player(&mut app, player);
         let ctx = egui::Context::default();
         // An inactive account's message is not yet visible: it must badge and sound.
-        deliver_notice(&mut app, &handles, 1, 10, false, &ctx);
+        deliver_group_notice(&mut app, &handles, 1, 10, 1, false, &ctx);
         assert_eq!(
             crate::telegram::notify_service::pending_badge(&app.notify_shared, 1),
             1,
@@ -6832,8 +6899,8 @@ mod tests {
         let ctx = egui::Context::default();
         // The silent notice must not reserve the global cooldown, so the audible
         // notice from the other account still plays immediately.
-        deliver_notice(&mut app, &handles, 0, 10, false, &ctx);
-        deliver_notice(&mut app, &handles, 1, 11, false, &ctx);
+        deliver_group_notice(&mut app, &handles, 0, 10, 1, false, &ctx);
+        deliver_group_notice(&mut app, &handles, 1, 11, 1, false, &ctx);
         assert_eq!(
             played.lock().unwrap().as_slice(),
             &["chime".to_string()],

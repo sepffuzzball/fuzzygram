@@ -38,9 +38,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use crate::telegram::chat_mute::ChatNotificationSettings;
-use crate::telegram::desktop_notify::{ToastInput, ToastRequest, ToastSink, compose_toast};
+use crate::telegram::desktop_notify::{
+    ToastInput, ToastRequest, ToastSink, coalesce_key, compose_toast,
+};
 use crate::telegram::filters::{CompiledAlerts, CompiledFilters, FilterVerdict};
-use crate::telegram::model::{AuthState, ChatKind, ChatUpdate, ContentKind, TgEvent};
+use crate::telegram::model::{
+    AuthState, ChatKind, ChatUpdate, ContentKind, NotificationBody, NotificationGroupKind,
+    NotificationItem, TgEvent,
+};
 use crate::telegram::notifications::{NotificationPolicy, Notifier, SoundPlayer};
 use crate::telegram::privacy_prefs::PrivacyPrefs;
 use crate::telegram::rich_text::{TextEntity, mask_spoiler_spans};
@@ -68,6 +73,8 @@ pub enum NotifyInput {
     /// A confirmed, non-pending new message (incoming or outgoing).
     NewMessage {
         chat_id: i64,
+        /// The message id, used to dedupe against a later group notification.
+        message_id: i64,
         is_outgoing: bool,
         content_kind: ContentKind,
         /// Raw message text (or media label), used for filter/keyword matching.
@@ -81,6 +88,21 @@ pub enum NotifyInput {
         /// Forum topic id, when the message is inside a forum topic.
         topic_id: Option<i32>,
     },
+    /// A TDLib notification group. TDLib has already applied account/chat mute
+    /// rules; the service drives toasts/sounds/badges directly from this.
+    NotificationGroup {
+        group_id: i32,
+        kind: NotificationGroupKind,
+        chat_id: i64,
+        settings_chat_id: i64,
+        sound_id: i64,
+        total_count: i32,
+        added: Vec<NotificationItem>,
+        removed: Vec<i32>,
+    },
+    /// TDLib's authoritative active-notification-group list. Only records group
+    /// state; never raises or closes toasts/sounds/badges itself.
+    ActiveNotifications { groups: Vec<(i32, i64, Vec<i32>)> },
     /// A full chat object arrived (`updateNewChat` or a `chat` reply).
     ChatAdded {
         chat_id: i64,
@@ -112,6 +134,7 @@ pub fn notify_input(ev: &TgEvent) -> Option<NotifyInput> {
     match ev {
         TgEvent::NewMessage(m) => Some(NotifyInput::NewMessage {
             chat_id: m.chat_id,
+            message_id: m.id,
             is_outgoing: m.is_outgoing,
             content_kind: m.content_kind,
             text: m.text.clone(),
@@ -119,6 +142,28 @@ pub fn notify_input(ev: &TgEvent) -> Option<NotifyInput> {
             sender: m.sender,
             sender_chat: m.sender_chat,
             topic_id: m.topic_id,
+        }),
+        TgEvent::NotificationGroup {
+            group_id,
+            kind,
+            chat_id,
+            settings_chat_id,
+            sound_id,
+            total_count,
+            added,
+            removed,
+        } => Some(NotifyInput::NotificationGroup {
+            group_id: *group_id,
+            kind: *kind,
+            chat_id: *chat_id,
+            settings_chat_id: *settings_chat_id,
+            sound_id: *sound_id,
+            total_count: *total_count,
+            added: added.clone(),
+            removed: removed.clone(),
+        }),
+        TgEvent::ActiveNotifications { groups } => Some(NotifyInput::ActiveNotifications {
+            groups: groups.clone(),
         }),
         TgEvent::Chat(update) => match update {
             ChatUpdate::Full(c) => Some(NotifyInput::ChatAdded {
@@ -355,12 +400,48 @@ pub fn wait_processed(shared: &SharedState, min: u64, timeout: std::time::Durati
 
 // ------------------------------------------------------------------ service cache
 
+/// The maximum number of `(chat_id, message_id)` pairs a slot remembers having
+/// toasted, before the oldest entries are evicted.
+const MAX_TOASTED: usize = 512;
+
+/// A bounded FIFO set of `(chat_id, message_id)` pairs this slot has already
+/// toasted. Used so a later `notificationGroupTypeMentions` group (or a
+/// `NewMessage` keyword-alert) never double-toasts the same message.
+#[derive(Debug, Default)]
+struct BoundedToastSet {
+    members: HashSet<(i64, i64)>,
+    order: std::collections::VecDeque<(i64, i64)>,
+}
+
+impl BoundedToastSet {
+    fn contains(&self, key: &(i64, i64)) -> bool {
+        self.members.contains(key)
+    }
+
+    fn insert(&mut self, key: (i64, i64)) {
+        if self.members.insert(key) {
+            self.order.push_back(key);
+            if self.order.len() > MAX_TOASTED
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.members.remove(&oldest);
+            }
+        }
+    }
+}
+
 /// The service's own per-slot cache of chat and user display data. Not shared;
 /// cleared on [`NotifyInput::AuthClosed`] and [`NotifyInput::ForgetSlot`].
 #[derive(Debug, Default)]
 pub struct SlotCache {
     pub chats: HashMap<i64, ChatEntry>,
     pub users: HashMap<i64, String>,
+    /// Notification-group state: active notification ids per group id.
+    pub active_ids: HashMap<i32, HashSet<i32>>,
+    /// Notification-group state: chat id per group id (used to close a toast).
+    pub group_chat: HashMap<i32, i64>,
+    /// The `(chat_id, message_id)` pairs this slot has already toasted.
+    toasted: BoundedToastSet,
 }
 
 /// One cached chat's display data and authoritative notification settings.
@@ -413,15 +494,37 @@ fn display_name_for<'a>(real: &'a str, user_id: Option<i64>, prefs: &'a NotifyPr
     }
 }
 
-/// Decide what to notify for a new message. Pure and side-effect free; no
+/// An empty decision: no badge, no sound, no toast.
+fn empty_decision() -> NotifyDecision {
+    NotifyDecision {
+        badge: false,
+        sound: None,
+        toast: None,
+    }
+}
+
+/// The message id a notification item represents, if any. `None` for bodies
+/// that carry no real message (new secret chat, new call, unknown).
+fn notification_message_id(item: &NotificationItem) -> Option<i64> {
+    match &item.body {
+        NotificationBody::NewMessage { message, .. } => Some(message.id),
+        NotificationBody::NewPushMessage { message_id, .. } => Some(*message_id),
+        NotificationBody::Other => None,
+    }
+}
+
+/// Decide what to notify for a parsed event. Pure and side-effect free; no
 /// threads, no shared state, no clock dependence on anything but `_now`.
 ///
-/// Runs the exact same rule as the host's old `process_notifications` (which
-/// drained `incoming_notices`): the filter/keyword verdicts are computed from
-/// the *raw* message text, while the toast body goes through spoiler masking
-/// and [`friendly_label`]; a keyword alert bypasses chat mute unless the
-/// message is Hide-filtered; account mute, outgoing messages and the focused
-/// open chat all suppress sound/toast exactly as before.
+/// Dispatches on the exact input variant:
+/// * [`NotifyInput::NewMessage`] -> [`decide_new_message`] (TDLib's
+///   `updateNewMessage` path; only acts on a keyword alert in a muted chat).
+/// * [`NotifyInput::NotificationGroup`] -> [`decide_notification`] on the last
+///   added notification (TDLib's authoritative notification source).
+/// * Everything else -> an empty decision.
+///
+/// The filter/keyword verdicts are always computed from the *raw* message text,
+/// while the toast body goes through spoiler masking and [`friendly_label`].
 #[must_use]
 pub fn decide(
     input: &NotifyInput,
@@ -432,8 +535,61 @@ pub fn decide(
     privacy: &PrivacyPrefs,
     _now: Instant,
 ) -> NotifyDecision {
+    match input {
+        NotifyInput::NewMessage { .. } => {
+            decide_new_message(input, cache, prefs, presence, slot_prefs, privacy)
+        }
+        NotifyInput::NotificationGroup {
+            kind,
+            chat_id,
+            sound_id,
+            added,
+            ..
+        } => added
+            .last()
+            .map(|item| {
+                decide_notification(
+                    *kind,
+                    *chat_id,
+                    *sound_id,
+                    item,
+                    cache,
+                    prefs,
+                    presence,
+                    slot_prefs.clone(),
+                    privacy,
+                )
+            })
+            .unwrap_or_else(empty_decision),
+        NotifyInput::ActiveNotifications { .. }
+        | NotifyInput::ChatAdded { .. }
+        | NotifyInput::ChatTitleChanged { .. }
+        | NotifyInput::ChatSettingsChanged { .. }
+        | NotifyInput::UserNameChanged { .. }
+        | NotifyInput::AuthClosed
+        | NotifyInput::ForgetSlot => empty_decision(),
+    }
+}
+
+/// Decide what to notify for a raw `updateNewMessage` (`NotifyInput::NewMessage`).
+///
+/// TDLib sends a [`NotifyInput::NotificationGroup`] for any chat it intends to
+/// notify. Only a chat our cache considers **muted** is *not* going to produce a
+/// notification group, so this path stays silent except that it always badges (as
+/// an unread message) and, when a keyword alert matches (and is not Hide-filtered),
+/// also raises a sound and a labelled toast.
+#[must_use]
+fn decide_new_message(
+    input: &NotifyInput,
+    cache: &SlotCache,
+    prefs: &NotifyPrefs,
+    presence: &UiPresence,
+    slot_prefs: NotifySlot,
+    privacy: &PrivacyPrefs,
+) -> NotifyDecision {
     let NotifyInput::NewMessage {
         chat_id,
+        message_id: _,
         is_outgoing,
         content_kind,
         text,
@@ -443,11 +599,7 @@ pub fn decide(
         topic_id,
     } = input
     else {
-        return NotifyDecision {
-            badge: false,
-            sound: None,
-            toast: None,
-        };
+        return empty_decision();
     };
     let (chat_id, is_outgoing) = (*chat_id, *is_outgoing);
     let chat = cache.chats.get(&chat_id);
@@ -509,17 +661,18 @@ pub fn decide(
             .compiled_alerts
             .matches(&prefs.slot, chat_id, topic, text)
     };
-    let alert_bypasses_mute = keyword_alert && filter != FilterVerdict::Hide;
-    let effective_chat_muted = if alert_bypasses_mute {
-        false
-    } else {
-        chat_muted
-    };
+    let alert = keyword_alert && filter != FilterVerdict::Hide;
+    // A non-muted chat is notified by TDLib via a notification group; do nothing
+    // here. A muted chat is not, so it always badges (unread) here; only a
+    // keyword alert additionally raises a sound and a labelled toast.
+    if !chat_muted {
+        return empty_decision();
+    }
     let is_active_account = presence.active_slot == slot_prefs.slot;
     let is_open_chat = presence.open_chat_id == Some(chat_id);
     let policy = NotificationPolicy::should_notify(
         slot_prefs.notify_muted,
-        effective_chat_muted,
+        false,
         is_outgoing,
         presence.focused(),
         is_active_account,
@@ -527,7 +680,192 @@ pub fn decide(
     );
     let open_focused = presence.focused() && is_active_account && is_open_chat;
     let badge = policy.show_badge && !slot_prefs.notify_muted && !open_focused;
-    let sound = if policy.play_sound {
+    let sound = if alert && policy.play_sound {
+        let id = slot_prefs.sound.as_deref().unwrap_or("none");
+        if id != "none" {
+            Some(id.to_string())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let toast = if alert && policy.play_sound {
+        if filter == FilterVerdict::Hide {
+            None
+        } else {
+            compose_toast(
+                &ToastInput {
+                    slot: slot_prefs.slot.to_string(),
+                    chat_id,
+                    chat_title,
+                    sender_name,
+                    text: display_text,
+                    chat_hidden_locally,
+                    keyword_alert,
+                    show_preview: true,
+                },
+                privacy,
+            )
+            .map(|mut req| {
+                if filter == FilterVerdict::Conceal {
+                    req.body = "Filtered message".to_string();
+                }
+                req
+            })
+        }
+    } else {
+        None
+    };
+    NotifyDecision {
+        badge,
+        sound,
+        toast,
+    }
+}
+
+/// Decide what to notify for one notification inside an [`NotifyInput::NotificationGroup`].
+///
+/// TDLib has already applied the account/chat mute rules, so this never
+/// re-computes chat mute (a muted chat does not produce a group at all). The
+/// filter Hide/Conceal verdicts and keyword-alert labelling still apply to the
+/// message text, and an account mute / focused-open chat suppress everything.
+/// Sound requires the notification not be silent (`is_silent`), the group's
+/// `sound_id` to be non-zero, and the account sound to not be `"none"`.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+fn decide_notification(
+    kind: NotificationGroupKind,
+    chat_id: i64,
+    sound_id: i64,
+    item: &NotificationItem,
+    cache: &SlotCache,
+    prefs: &NotifyPrefs,
+    presence: &UiPresence,
+    slot_prefs: NotifySlot,
+    privacy: &PrivacyPrefs,
+) -> NotifyDecision {
+    // Secret-chat / call / unknown group kinds carry no ordinary message
+    // notification; produce nothing.
+    if matches!(
+        kind,
+        NotificationGroupKind::SecretChat
+            | NotificationGroupKind::Calls
+            | NotificationGroupKind::Other
+    ) {
+        return empty_decision();
+    }
+    let (
+        is_outgoing,
+        text,
+        entities,
+        content_kind,
+        sender,
+        sender_chat,
+        topic_id,
+        show_preview,
+        is_silent,
+        push_sender_name,
+    ) = match &item.body {
+        NotificationBody::NewMessage {
+            message,
+            show_preview,
+        } => (
+            message.is_outgoing,
+            message.text.clone(),
+            message.entities.clone(),
+            message.content_kind,
+            message.sender,
+            message.sender_chat,
+            message.topic_id,
+            *show_preview,
+            item.is_silent,
+            None,
+        ),
+        NotificationBody::NewPushMessage {
+            message_id: _,
+            sender_name,
+            is_outgoing,
+            text,
+        } => (
+            *is_outgoing,
+            text.clone().unwrap_or_default(),
+            Vec::new(),
+            ContentKind::Text,
+            None,
+            None,
+            None,
+            true,
+            item.is_silent,
+            Some(sender_name.clone()),
+        ),
+        NotificationBody::Other => return empty_decision(),
+    };
+    if is_outgoing {
+        return empty_decision();
+    }
+    let chat = cache.chats.get(&chat_id);
+    let chat_title = chat
+        .map(|c| display_name_for(c.title.as_str(), c.user_id, prefs).to_string())
+        .unwrap_or_else(|| "Chat".to_string());
+    let is_group = chat.map(|c| c.is_group).unwrap_or(false);
+    let sender_name = if !is_group {
+        None
+    } else if let Some(push_name) = push_sender_name {
+        Some(display_name_for(&push_name, None, prefs).to_string())
+    } else if let Some(uid) = sender {
+        let real = cache.users.get(&uid).map(String::as_str).unwrap_or("User");
+        Some(display_name_for(real, Some(uid), prefs).to_string())
+    } else if let Some(cid) = sender_chat {
+        let title = cache
+            .chats
+            .get(&cid)
+            .map(|c| c.title.clone())
+            .unwrap_or_else(|| "Chat".to_string());
+        Some(title)
+    } else {
+        None
+    };
+    let display_text = if content_kind == ContentKind::Text {
+        mask_spoiler_spans(&text, &entities)
+    } else {
+        friendly_label(&text)
+    };
+    let chat_hidden_locally = prefs.hidden_chats.contains(&chat_id);
+    let filter = {
+        let match_text = if content_kind == ContentKind::Text {
+            text.as_str()
+        } else {
+            ""
+        };
+        let topic = topic_id.map(i64::from);
+        prefs
+            .compiled_filters
+            .verdict(&prefs.slot, chat_id, topic, match_text)
+    };
+    let keyword_alert = if content_kind != ContentKind::Text {
+        false
+    } else {
+        let topic = topic_id.map(i64::from);
+        prefs
+            .compiled_alerts
+            .matches(&prefs.slot, chat_id, topic, &text)
+    };
+    let is_active_account = presence.active_slot == slot_prefs.slot;
+    let is_open_chat = presence.open_chat_id == Some(chat_id);
+    // TDLib already applied chat mute; pass chat_muted=false so it is not
+    // re-computed (a muted chat produces no notification group at all).
+    let policy = NotificationPolicy::should_notify(
+        slot_prefs.notify_muted,
+        false,
+        is_outgoing,
+        presence.focused(),
+        is_active_account,
+        is_open_chat,
+    );
+    let open_focused = presence.focused() && is_active_account && is_open_chat;
+    let badge = policy.show_badge && !slot_prefs.notify_muted && !open_focused;
+    let sound = if policy.play_sound && !is_silent && sound_id != 0 {
         let id = slot_prefs.sound.as_deref().unwrap_or("none");
         if id != "none" {
             Some(id.to_string())
@@ -550,6 +888,7 @@ pub fn decide(
                     text: display_text,
                     chat_hidden_locally,
                     keyword_alert,
+                    show_preview,
                 },
                 privacy,
             )
@@ -611,6 +950,49 @@ fn dispatch(
     }
 }
 
+/// Ask the toast sink to close the toast for a chat (and forget its key), so
+/// TDLib-dismissed notifications never leave a stale toast on screen.
+fn close_toast(slot: u32, chat_id: i64, shared: &SharedState) {
+    let key = coalesce_key(&slot.to_string(), chat_id);
+    lock(&shared.sink).close(&key);
+}
+
+/// Read the per-slot decision context from shared state. Guards are held only
+/// to copy/clone, never across a call that may lock the same mutex.
+#[allow(clippy::type_complexity)]
+fn decision_context(
+    shared: &SharedState,
+    slot: u32,
+) -> (Arc<NotifyPrefs>, NotifySlot, Arc<PrivacyPrefs>, UiPresence) {
+    let prefs = { lock(&shared.prefs).get(&slot).cloned() }
+        .unwrap_or_else(|| Arc::new(default_prefs(&slot.to_string())));
+    let slot_prefs = {
+        let guard = lock(&shared.slots);
+        guard
+            .get(&slot)
+            .cloned()
+            .unwrap_or_else(|| NotifySlot::silent(slot))
+    };
+    let privacy = { lock(&shared.privacy).clone() };
+    let presence = { *lock(&shared.presence) };
+    (prefs, slot_prefs, privacy, presence)
+}
+
+/// True if any group of this slot mapped to `chat_id` still has at least one
+/// active notification id. Drives the "only close when no group is left" rule:
+/// a toast for a chat is closed only when no group of that slot for the chat has
+/// any active notification left (so a partial removal, or another still-active
+/// group for the same chat, keeps the toast open).
+fn chat_has_active_group(
+    group_chat: &HashMap<i32, i64>,
+    active_ids: &HashMap<i32, HashSet<i32>>,
+    chat_id: i64,
+) -> bool {
+    group_chat
+        .iter()
+        .any(|(gid, cid)| *cid == chat_id && active_ids.get(gid).is_some_and(|ids| !ids.is_empty()))
+}
+
 /// The notification service thread: drains the tap channel, maintains the
 /// per-slot cache, and decides/dispatches each new message.
 fn service_loop(
@@ -622,21 +1004,13 @@ fn service_loop(
     while let Ok((slot, input)) = rx.recv() {
         let now = Instant::now();
         match &input {
-            NotifyInput::NewMessage { .. } => {
-                let prefs = {
-                    let guard = lock(&shared.prefs);
-                    guard.get(&slot).cloned()
-                };
-                let prefs = prefs.unwrap_or_else(|| Arc::new(default_prefs(&slot.to_string())));
-                let slot_prefs = {
-                    let guard = lock(&shared.slots);
-                    guard
-                        .get(&slot)
-                        .cloned()
-                        .unwrap_or_else(|| NotifySlot::silent(slot))
-                };
-                let privacy = { lock(&shared.privacy).clone() };
-                let presence = { *lock(&shared.presence) };
+            NotifyInput::NewMessage {
+                chat_id,
+                message_id,
+                ..
+            } => {
+                let (prefs, slot_prefs, privacy, presence) = decision_context(&shared, slot);
+                let (chat_id, message_id) = (*chat_id, *message_id);
                 let decision = decide(
                     &input,
                     cache.entry(slot).or_default(),
@@ -646,7 +1020,116 @@ fn service_loop(
                     &privacy,
                     now,
                 );
+                // A keyword-alert toast is recorded so a later message group for
+                // the same message never double-toasts.
+                if decision.toast.is_some() {
+                    cache
+                        .entry(slot)
+                        .or_default()
+                        .toasted
+                        .insert((chat_id, message_id));
+                }
                 dispatch(decision, slot, now, &shared, &wake);
+            }
+            NotifyInput::NotificationGroup {
+                group_id,
+                kind: _,
+                chat_id,
+                settings_chat_id: _,
+                sound_id: _,
+                total_count: _,
+                added,
+                removed,
+            } => {
+                let (group_id, chat_id) = (*group_id, *chat_id);
+                let slot_cache = cache.entry(slot).or_default();
+                // Track the group's chat and set of active notification ids.
+                slot_cache.group_chat.insert(group_id, chat_id);
+                let active = slot_cache.active_ids.entry(group_id).or_default();
+                // Active ids are NOTIFICATION ids (TDLib's small int32
+                // `notification.id`), never message ids: `added` carries an
+                // `item.id` for every notification, and `removed` carries
+                // `removed_notification_ids` in the same id space.
+                for item in added {
+                    active.insert(item.id);
+                }
+                for rid in removed {
+                    active.remove(rid);
+                }
+                // Close only when NO group mapped to this chat has any active
+                // notification left. An update that both adds and removes, or a
+                // second still-active group for the same chat, keeps the toast
+                // open. A removal never closes a just-shown toast.
+                let close_needed =
+                    !chat_has_active_group(&slot_cache.group_chat, &slot_cache.active_ids, chat_id);
+                let (prefs, slot_prefs, privacy, presence) = decision_context(&shared, slot);
+                // Decide on the last added notification, unless it was already
+                // toasted exactly (a duplicate report, or a message the
+                // `NewMessage` keyword-alert path already toasted).
+                let decision = match added.last() {
+                    Some(item) => {
+                        let already = notification_message_id(item)
+                            .is_some_and(|mid| slot_cache.toasted.contains(&(chat_id, mid)));
+                        if already {
+                            empty_decision()
+                        } else {
+                            let d = decide(
+                                &input, slot_cache, &prefs, &presence, slot_prefs, &privacy, now,
+                            );
+                            if let Some(mid) = notification_message_id(item)
+                                && d.toast.is_some()
+                            {
+                                slot_cache.toasted.insert((chat_id, mid));
+                            }
+                            d
+                        }
+                    }
+                    None => empty_decision(),
+                };
+                if close_needed {
+                    close_toast(slot, chat_id, &shared);
+                }
+                dispatch(decision, slot, now, &shared, &wake);
+            }
+            NotifyInput::ActiveNotifications { groups } => {
+                let slot_cache = cache.entry(slot).or_default();
+                let mut live: HashSet<i32> = HashSet::new();
+                for (group_id, chat_id, ids) in groups {
+                    live.insert(*group_id);
+                    slot_cache.group_chat.insert(*group_id, *chat_id);
+                    slot_cache
+                        .active_ids
+                        .insert(*group_id, ids.iter().copied().collect());
+                }
+                // A group TDLib no longer reports no longer has active
+                // notifications: drop its state and, only if no other group for
+                // that chat still has active notifications, close the chat's
+                // (now stale) toast. The same "wait for all groups of the chat"
+                // rule applies here as in the NotificationGroup arm.
+                let stale: Vec<i32> = slot_cache
+                    .group_chat
+                    .keys()
+                    .copied()
+                    .filter(|gid| !live.contains(gid))
+                    .collect();
+                let mut stale_chats: Vec<i64> = Vec::new();
+                for gid in &stale {
+                    if let Some(cid) = slot_cache.group_chat.remove(gid)
+                        && !stale_chats.contains(&cid)
+                    {
+                        stale_chats.push(cid);
+                    }
+                    slot_cache.active_ids.remove(gid);
+                }
+                for chat_id in stale_chats {
+                    if !chat_has_active_group(
+                        &slot_cache.group_chat,
+                        &slot_cache.active_ids,
+                        chat_id,
+                    ) {
+                        close_toast(slot, chat_id, &shared);
+                    }
+                }
             }
             NotifyInput::ChatAdded {
                 chat_id,
@@ -881,6 +1364,7 @@ mod tests {
     fn new_message(chat_id: i64, text: &str) -> NotifyInput {
         NotifyInput::NewMessage {
             chat_id,
+            message_id: 1,
             is_outgoing: false,
             content_kind: ContentKind::Text,
             text: text.to_string(),
@@ -888,6 +1372,35 @@ mod tests {
             sender: None,
             sender_chat: None,
             topic_id: None,
+        }
+    }
+
+    /// A [`NotifyInput::NotificationGroup`] carrying one ordinary message
+    /// notification, in the exact shape TDLib reports for a non-silent group.
+    /// This is the authoritative source for the ordinary toast/badge/sound path.
+    fn group_message(chat_id: i64, text: &str) -> NotifyInput {
+        group_input(chat_id, message(chat_id, false, text))
+    }
+
+    /// Wrap a [`Message`] into a one-item notification-group input.
+    fn group_input(chat_id: i64, message: Message) -> NotifyInput {
+        NotifyInput::NotificationGroup {
+            group_id: message.id as i32,
+            kind: NotificationGroupKind::Messages,
+            chat_id,
+            settings_chat_id: 0,
+            sound_id: 1,
+            total_count: 1,
+            added: vec![NotificationItem {
+                id: message.id as i32,
+                date: message.date,
+                is_silent: false,
+                body: NotificationBody::NewMessage {
+                    message: Box::new(message),
+                    show_preview: true,
+                },
+            }],
+            removed: Vec::new(),
         }
     }
 
@@ -975,7 +1488,7 @@ mod tests {
             sound: Some("chime".to_string()),
         };
         let decision = decide(
-            &new_message(10, "hi"),
+            &group_message(10, "hi"),
             &cache,
             &prefs,
             &unfocused(),
@@ -1075,16 +1588,14 @@ mod tests {
             notify_muted: false,
             sound: Some("chime".to_string()),
         };
-        let mut input = new_message(10, "see the spoiler: soon");
+        let mut msg = message(10, false, "see the spoiler: soon");
         // Mark the trailing "soon" (utf16 offsets 17..21) as a spoiler.
-        let NotifyInput::NewMessage { entities, .. } = &mut input else {
-            unreachable!()
-        };
-        entities.push(TextEntity {
+        msg.entities.push(TextEntity {
             offset_utf16: 17,
             length_utf16: 4,
             kind: EntityKind::Spoiler,
         });
+        let input = group_input(10, msg);
         let decision = decide(
             &input,
             &cache,
@@ -1122,7 +1633,7 @@ mod tests {
             sound: Some("chime".to_string()),
         };
         let decision = decide(
-            &new_message(10, "hi"),
+            &group_message(10, "hi"),
             &cache,
             &prefs,
             &unfocused(),
@@ -1158,7 +1669,7 @@ mod tests {
             sound: Some("chime".to_string()),
         };
         let decision = decide(
-            &new_message(10, "hi"),
+            &group_message(10, "hi"),
             &cache,
             &prefs,
             &unfocused(),
@@ -1192,7 +1703,7 @@ mod tests {
             open_chat_id: Some(10),
         };
         let decision = decide(
-            &new_message(10, "hi"),
+            &group_message(10, "hi"),
             &cache,
             &prefs,
             &presence,
@@ -1237,7 +1748,7 @@ mod tests {
         tx.send((0, NotifyInput::AuthClosed)).unwrap();
         wait_processed(&shared, 2, Duration::from_millis(2000));
         // A new message in the now-unknown chat must not resolve to the old title.
-        tx.send((0, new_message(10, "hi"))).unwrap();
+        tx.send((0, group_message(10, "hi"))).unwrap();
         wait_processed(&shared, 3, Duration::from_millis(2000));
         let toasts = {
             let guard = lock(&shared.sink);
@@ -1313,6 +1824,7 @@ mod tests {
             notify_input(&TgEvent::NewMessage(msg)),
             Some(NotifyInput::NewMessage {
                 chat_id: 10,
+                message_id: 1,
                 is_outgoing: false,
                 content_kind: ContentKind::Text,
                 text: "hello".to_string(),
@@ -1393,7 +1905,7 @@ mod tests {
         let now = Instant::now();
 
         // A private chat's title is replaced by its alias.
-        let private = new_message(10, "hi");
+        let private = group_message(10, "hi");
         let decision = decide(
             &private,
             &cache,
@@ -1414,16 +1926,9 @@ mod tests {
         );
 
         // A group sender name resolves through the users cache and the alias.
-        let group = NotifyInput::NewMessage {
-            chat_id: 20,
-            is_outgoing: false,
-            content_kind: ContentKind::Text,
-            text: "hi".to_string(),
-            entities: Vec::new(),
-            sender: Some(99),
-            sender_chat: None,
-            topic_id: None,
-        };
+        let mut group_message = message(20, false, "hi");
+        group_message.sender = Some(99);
+        let group = group_input(20, group_message);
         let decision = decide(
             &group,
             &cache,
@@ -1444,16 +1949,9 @@ mod tests {
         );
 
         // A channel/bot sender_chat name resolves to the cached chat title.
-        let channel = NotifyInput::NewMessage {
-            chat_id: 20,
-            is_outgoing: false,
-            content_kind: ContentKind::Text,
-            text: "hi".to_string(),
-            entities: Vec::new(),
-            sender: None,
-            sender_chat: Some(30),
-            topic_id: None,
-        };
+        let mut channel_message = message(20, false, "hi");
+        channel_message.sender_chat = Some(30);
+        let channel = group_input(20, channel_message);
         let decision = decide(
             &channel,
             &cache,
@@ -1486,7 +1984,7 @@ mod tests {
         ))
         .unwrap();
         wait_processed(&shared, 1, Duration::from_millis(2000));
-        tx.send((0, new_message(10, "hi"))).unwrap();
+        tx.send((0, group_message(10, "hi"))).unwrap();
         wait_processed(&shared, 2, Duration::from_millis(2000));
         assert_eq!(
             recorded_toasts(&shared).len(),
@@ -1564,7 +2062,7 @@ mod tests {
             open_chat_id: Some(10),
         };
         let decision = decide(
-            &new_message(10, "hi"),
+            &group_message(10, "hi"),
             &cache,
             &prefs,
             &presence,
@@ -1602,7 +2100,7 @@ mod tests {
             open_chat_id: Some(10),
         };
         let decision = decide(
-            &new_message(10, "hi"),
+            &group_message(10, "hi"),
             &cache,
             &prefs,
             &hidden,
@@ -1625,7 +2123,7 @@ mod tests {
             open_chat_id: Some(10),
         };
         let decision = decide(
-            &new_message(10, "hi"),
+            &group_message(10, "hi"),
             &cache,
             &prefs,
             &minimized,
@@ -1670,7 +2168,7 @@ mod tests {
         ))
         .unwrap();
         wait_processed(&shared, 1, Duration::from_millis(4000));
-        tx.send((0, new_message(10, "hi"))).unwrap();
+        tx.send((0, group_message(10, "hi"))).unwrap();
         wait_processed(&shared, 2, Duration::from_millis(4000));
         let toasts = recorded_toasts(&shared);
         assert_eq!(toasts.len(), 1, "the service must deliver without the UI");
@@ -1699,7 +2197,7 @@ mod tests {
         wait_processed(&shared, 1, Duration::from_millis(4000));
         // Feed one message once: the service must raise exactly one toast, never a
         // duplicate (the session applies the event but does not re-feed the tap).
-        tx.send((0, new_message(10, "hi"))).unwrap();
+        tx.send((0, group_message(10, "hi"))).unwrap();
         wait_processed(&shared, 2, Duration::from_millis(4000));
         assert_eq!(
             recorded_toasts(&shared).len(),
@@ -1724,18 +2222,18 @@ mod tests {
         // resolve the old chat title.
         tx.send((0, added.clone())).unwrap();
         wait_processed(&shared, 1, Duration::from_millis(2000));
-        tx.send((0, new_message(10, "hi"))).unwrap();
+        tx.send((0, group_message(10, "hi"))).unwrap();
         wait_processed(&shared, 2, Duration::from_millis(2000));
         tx.send((0, NotifyInput::AuthClosed)).unwrap();
         wait_processed(&shared, 3, Duration::from_millis(2000));
-        tx.send((0, new_message(10, "hi"))).unwrap();
+        tx.send((0, group_message(10, "hi"))).unwrap();
         wait_processed(&shared, 4, Duration::from_millis(2000));
         // Repopulate the cache, then ForgetSlot also clears it.
         tx.send((0, added)).unwrap();
         wait_processed(&shared, 5, Duration::from_millis(2000));
         tx.send((0, NotifyInput::ForgetSlot)).unwrap();
         wait_processed(&shared, 6, Duration::from_millis(2000));
-        tx.send((0, new_message(10, "hi"))).unwrap();
+        tx.send((0, group_message(10, "hi"))).unwrap();
         wait_processed(&shared, 7, Duration::from_millis(2000));
         let toasts = recorded_toasts(&shared);
         assert_eq!(toasts.len(), 3, "one toast per delivered message");
@@ -1758,7 +2256,7 @@ mod tests {
     #[test]
     fn notify_pending_badge_shared_with_ui() {
         let (tx, shared, thread) = service_with_recording_sink();
-        tx.send((0, new_message(10, "hi"))).unwrap();
+        tx.send((0, group_message(10, "hi"))).unwrap();
         wait_processed(&shared, 1, Duration::from_millis(2000));
         assert_eq!(
             pending_badge(&shared, 0),
@@ -1770,6 +2268,795 @@ mod tests {
             pending_badge(&shared, 0),
             0,
             "clearing the badge must reset it"
+        );
+        drop(tx);
+        let _ = thread.join();
+    }
+
+    /// The toast-close keys recorded by the shared recording sink.
+    fn recorded_closes(shared: &SharedState) -> Vec<String> {
+        let guard = lock(&shared.sink);
+        let rec = guard
+            .as_ref()
+            .as_any()
+            .downcast_ref::<RecordingToasts>()
+            .expect("recording sink");
+        rec.1.clone()
+    }
+
+    /// Build a one-item notification-group input with full control over the
+    /// group kind, sound id and the notification item.
+    fn group_input_with_item(
+        chat_id: i64,
+        kind: NotificationGroupKind,
+        sound_id: i64,
+        item: NotificationItem,
+        removed: Vec<i32>,
+    ) -> NotifyInput {
+        NotifyInput::NotificationGroup {
+            group_id: item.id,
+            kind,
+            chat_id,
+            settings_chat_id: 0,
+            sound_id,
+            total_count: 1,
+            added: vec![item],
+            removed,
+        }
+    }
+
+    /// A notification item with the given body and silent flag.
+    fn item(id: i32, is_silent: bool, body: NotificationBody) -> NotificationItem {
+        NotificationItem {
+            id,
+            date: 100,
+            is_silent,
+            body,
+        }
+    }
+
+    /// A non-silent [`NotificationBody::NewMessage`] item whose notification id
+    /// and message id can differ: real message ids are large (e.g. 1048576),
+    /// while TDLib notification ids are small int32 (e.g. 5). The two never
+    /// share an id space.
+    fn item_with_message(id: i32, message_id: i64) -> NotificationItem {
+        let mut message = message(10, false, "hi");
+        message.id = message_id;
+        item(
+            id,
+            false,
+            NotificationBody::NewMessage {
+                message: Box::new(message),
+                show_preview: true,
+            },
+        )
+    }
+
+    /// Build a notification-group input with full control over the group id and
+    /// the added/removed lists (used to exercise the group-id/notification-id
+    /// close rules with realistic, distinct id spaces).
+    #[allow(clippy::too_many_arguments)]
+    fn group_input_full(
+        group_id: i32,
+        chat_id: i64,
+        kind: NotificationGroupKind,
+        sound_id: i64,
+        added: Vec<NotificationItem>,
+        removed: Vec<i32>,
+    ) -> NotifyInput {
+        NotifyInput::NotificationGroup {
+            group_id,
+            kind,
+            chat_id,
+            settings_chat_id: 0,
+            sound_id,
+            total_count: added.len() as i32,
+            added,
+            removed,
+        }
+    }
+
+    #[test]
+    fn notify_input_maps_notification_group_to_owned_data() {
+        let ev = TgEvent::NotificationGroup {
+            group_id: 5,
+            kind: NotificationGroupKind::Messages,
+            chat_id: 10,
+            settings_chat_id: 0,
+            sound_id: 1,
+            total_count: 1,
+            added: vec![item(
+                1,
+                false,
+                NotificationBody::NewMessage {
+                    message: Box::new(message(10, false, "hi")),
+                    show_preview: true,
+                },
+            )],
+            removed: vec![2],
+        };
+        let input = notify_input(&ev).expect("a notification group must map");
+        match input {
+            NotifyInput::NotificationGroup {
+                group_id,
+                kind,
+                chat_id,
+                settings_chat_id,
+                sound_id,
+                total_count,
+                added,
+                removed,
+            } => {
+                assert_eq!(group_id, 5);
+                assert_eq!(kind, NotificationGroupKind::Messages);
+                assert_eq!(chat_id, 10);
+                assert_eq!(settings_chat_id, 0);
+                assert_eq!(sound_id, 1);
+                assert_eq!(total_count, 1);
+                assert_eq!(added.len(), 1);
+                assert_eq!(removed, vec![2]);
+            }
+            other => panic!("expected a notification group, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn notify_input_maps_active_notifications_to_owned_data() {
+        let ev = TgEvent::ActiveNotifications {
+            groups: vec![(5, 10, vec![1, 2])],
+        };
+        let input = notify_input(&ev).expect("active notifications must map");
+        match input {
+            NotifyInput::ActiveNotifications { groups } => {
+                assert_eq!(groups, vec![(5, 10, vec![1, 2])]);
+            }
+            other => panic!("expected active notifications, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decide_notification_toasts_an_unmuted_chat() {
+        let prefs = prefs_with(Vec::new(), Vec::new());
+        let cache = SlotCache::default();
+        let slot = NotifySlot {
+            slot: 0,
+            notify_muted: false,
+            sound: Some("chime".to_string()),
+        };
+        let decision = decide(
+            &group_message(10, "hi"),
+            &cache,
+            &prefs,
+            &unfocused(),
+            slot,
+            &privacy(true),
+            Instant::now(),
+        );
+        assert!(decision.badge, "an unmuted chat must badge");
+        assert_eq!(decision.sound.as_deref(), Some("chime"));
+        assert!(decision.toast.is_some(), "an unmuted chat must toast");
+    }
+
+    #[test]
+    fn decide_notification_sound_requires_non_silent_and_nonzero() {
+        let prefs = prefs_with(Vec::new(), Vec::new());
+        let cache = SlotCache::default();
+        let slot = NotifySlot {
+            slot: 0,
+            notify_muted: false,
+            sound: Some("chime".to_string()),
+        };
+        let now = Instant::now();
+        let body = || NotificationBody::NewMessage {
+            message: Box::new(message(10, false, "hi")),
+            show_preview: true,
+        };
+        // A silent notification never sounds.
+        let silent = group_input_with_item(
+            10,
+            NotificationGroupKind::Messages,
+            1,
+            item(1, true, body()),
+            vec![],
+        );
+        let decision = decide(
+            &silent,
+            &cache,
+            &prefs,
+            &unfocused(),
+            slot.clone(),
+            &privacy(true),
+            now,
+        );
+        assert!(
+            decision.sound.is_none(),
+            "a silent notification must not sound"
+        );
+        // A zero group sound id never sounds.
+        let zero = group_input_with_item(
+            10,
+            NotificationGroupKind::Messages,
+            0,
+            item(1, false, body()),
+            vec![],
+        );
+        let decision = decide(
+            &zero,
+            &cache,
+            &prefs,
+            &unfocused(),
+            slot.clone(),
+            &privacy(true),
+            now,
+        );
+        assert!(decision.sound.is_none(), "a zero sound id must not sound");
+        // A normal non-silent group with a nonzero sound id sounds.
+        let audible = group_input_with_item(
+            10,
+            NotificationGroupKind::Messages,
+            1,
+            item(1, false, body()),
+            vec![],
+        );
+        let decision = decide(
+            &audible,
+            &cache,
+            &prefs,
+            &unfocused(),
+            slot.clone(),
+            &privacy(true),
+            now,
+        );
+        assert_eq!(decision.sound.as_deref(), Some("chime"));
+    }
+
+    #[test]
+    fn decide_notification_push_message_uses_text_or_new_message() {
+        let prefs = prefs_with(Vec::new(), Vec::new());
+        let cache = SlotCache::default();
+        let slot = NotifySlot {
+            slot: 0,
+            notify_muted: false,
+            sound: Some("chime".to_string()),
+        };
+        let now = Instant::now();
+        let with_text = group_input_with_item(
+            10,
+            NotificationGroupKind::Messages,
+            1,
+            item(
+                1,
+                false,
+                NotificationBody::NewPushMessage {
+                    message_id: 9,
+                    sender_name: "Bob".to_string(),
+                    is_outgoing: false,
+                    text: Some("hi there".to_string()),
+                },
+            ),
+            vec![],
+        );
+        let decision = decide(
+            &with_text,
+            &cache,
+            &prefs,
+            &unfocused(),
+            slot.clone(),
+            &privacy(true),
+            now,
+        );
+        let toast = decision.toast.expect("a push message must toast");
+        assert!(
+            toast.body.contains("hi there"),
+            "push text must be shown: {toast:?}"
+        );
+        // A push message without text falls back to "New message" (never blank).
+        let no_text = group_input_with_item(
+            10,
+            NotificationGroupKind::Messages,
+            1,
+            item(
+                2,
+                false,
+                NotificationBody::NewPushMessage {
+                    message_id: 10,
+                    sender_name: "Bob".to_string(),
+                    is_outgoing: false,
+                    text: None,
+                },
+            ),
+            vec![],
+        );
+        let decision = decide(
+            &no_text,
+            &cache,
+            &prefs,
+            &unfocused(),
+            slot,
+            &privacy(true),
+            now,
+        );
+        let toast = decision.toast.expect("a text-less push message must toast");
+        assert_eq!(toast.body, "New message");
+    }
+
+    #[test]
+    fn decide_notification_show_preview_false_redacts_body() {
+        let prefs = prefs_with(Vec::new(), Vec::new());
+        let cache = cache_with_chat(10, "Project Alpha", None);
+        let slot = NotifySlot {
+            slot: 0,
+            notify_muted: false,
+            sound: Some("chime".to_string()),
+        };
+        let hidden = group_input_with_item(
+            10,
+            NotificationGroupKind::Messages,
+            1,
+            item(
+                1,
+                false,
+                NotificationBody::NewMessage {
+                    message: Box::new(message(10, false, "hi")),
+                    show_preview: false,
+                },
+            ),
+            vec![],
+        );
+        let decision = decide(
+            &hidden,
+            &cache,
+            &prefs,
+            &unfocused(),
+            slot,
+            &privacy(true),
+            Instant::now(),
+        );
+        let toast = decision.toast.expect("a hidden-preview message must toast");
+        assert_eq!(toast.body, "New message");
+        assert_eq!(toast.summary, "Project Alpha");
+    }
+
+    #[test]
+    fn decide_notification_secret_chat_and_call_produce_no_toast() {
+        let prefs = prefs_with(Vec::new(), Vec::new());
+        let cache = SlotCache::default();
+        let slot = NotifySlot {
+            slot: 0,
+            notify_muted: false,
+            sound: Some("chime".to_string()),
+        };
+        let now = Instant::now();
+        for kind in [
+            NotificationGroupKind::SecretChat,
+            NotificationGroupKind::Calls,
+            NotificationGroupKind::Other,
+        ] {
+            let input = group_input_with_item(
+                10,
+                kind,
+                1,
+                item(
+                    1,
+                    false,
+                    NotificationBody::NewMessage {
+                        message: Box::new(message(10, false, "hi")),
+                        show_preview: true,
+                    },
+                ),
+                vec![],
+            );
+            let decision = decide(
+                &input,
+                &cache,
+                &prefs,
+                &unfocused(),
+                slot.clone(),
+                &privacy(true),
+                now,
+            );
+            assert!(!decision.badge, "{kind:?} must not badge");
+            assert!(decision.sound.is_none(), "{kind:?} must not sound");
+            assert!(decision.toast.is_none(), "{kind:?} must not toast");
+        }
+    }
+
+    #[test]
+    fn decide_notification_mentions_group_toasts() {
+        let prefs = prefs_with(Vec::new(), Vec::new());
+        let cache = SlotCache::default();
+        let slot = NotifySlot {
+            slot: 0,
+            notify_muted: false,
+            sound: Some("chime".to_string()),
+        };
+        let input = group_input_with_item(
+            10,
+            NotificationGroupKind::Mentions,
+            1,
+            item(
+                1,
+                false,
+                NotificationBody::NewMessage {
+                    message: Box::new(message(10, false, "hi")),
+                    show_preview: true,
+                },
+            ),
+            vec![],
+        );
+        let decision = decide(
+            &input,
+            &cache,
+            &prefs,
+            &unfocused(),
+            slot,
+            &privacy(true),
+            Instant::now(),
+        );
+        assert!(decision.toast.is_some(), "a mentions group must toast");
+    }
+
+    #[test]
+    fn decide_new_message_unmuted_chat_is_silent() {
+        let prefs = prefs_with(Vec::new(), Vec::new());
+        let cache = SlotCache::default();
+        let slot = NotifySlot {
+            slot: 0,
+            notify_muted: false,
+            sound: Some("chime".to_string()),
+        };
+        let decision = decide(
+            &new_message(10, "hi"),
+            &cache,
+            &prefs,
+            &unfocused(),
+            slot,
+            &privacy(true),
+            Instant::now(),
+        );
+        // TDLib will notify this chat via a group; the raw NewMessage path must
+        // stay fully silent (no badge, no sound, no toast).
+        assert!(!decision.badge, "an unmuted-chat NewMessage must not badge");
+        assert!(
+            decision.sound.is_none(),
+            "an unmuted-chat NewMessage must not sound"
+        );
+        assert!(
+            decision.toast.is_none(),
+            "an unmuted-chat NewMessage must not toast"
+        );
+    }
+
+    #[test]
+    fn notify_removed_ids_close_toast() {
+        let (tx, shared, thread) = service_with_recording_sink();
+        // A notification with notification id 5 but a large real message id
+        // (1048576): the id spaces are distinct, so a removal must use the
+        // NOTIFICATION id, never the message id.
+        tx.send((
+            0,
+            group_input_full(
+                5,
+                10,
+                NotificationGroupKind::Messages,
+                1,
+                vec![item_with_message(5, 1048576)],
+                Vec::new(),
+            ),
+        ))
+        .unwrap();
+        wait_processed(&shared, 1, Duration::from_millis(2000));
+        assert_eq!(recorded_toasts(&shared).len(), 1);
+        // TDLib drops the group's notifications (removed_notification_ids = [5]):
+        // the toast must close.
+        tx.send((
+            0,
+            group_input_full(
+                5,
+                10,
+                NotificationGroupKind::Messages,
+                1,
+                Vec::new(),
+                vec![5],
+            ),
+        ))
+        .unwrap();
+        wait_processed(&shared, 2, Duration::from_millis(2000));
+        assert_eq!(
+            recorded_closes(&shared),
+            vec!["0:10".to_string()],
+            "removing the last notification id must close the chat toast"
+        );
+        drop(tx);
+        let _ = thread.join();
+    }
+
+    #[test]
+    fn notify_partial_removal_keeps_toast() {
+        let (tx, shared, thread) = service_with_recording_sink();
+        // Two active notifications in one group: ids 5 (message 1048576) and 6
+        // (message 2097152). Both notification and message ids are distinct.
+        tx.send((
+            0,
+            group_input_full(
+                5,
+                10,
+                NotificationGroupKind::Messages,
+                1,
+                vec![item_with_message(5, 1048576), item_with_message(6, 2097152)],
+                Vec::new(),
+            ),
+        ))
+        .unwrap();
+        wait_processed(&shared, 1, Duration::from_millis(2000));
+        // Removing only one of the two active notification ids must NOT close the
+        // toast: another active id for the same chat remains.
+        tx.send((
+            0,
+            group_input_full(
+                5,
+                10,
+                NotificationGroupKind::Messages,
+                1,
+                Vec::new(),
+                vec![5],
+            ),
+        ))
+        .unwrap();
+        wait_processed(&shared, 2, Duration::from_millis(2000));
+        assert_eq!(
+            recorded_closes(&shared),
+            Vec::<String>::new(),
+            "a partial removal must keep the chat toast open"
+        );
+        drop(tx);
+        let _ = thread.join();
+    }
+
+    #[test]
+    fn notify_add_and_remove_oldest_in_same_update_keeps_toast() {
+        let (tx, shared, thread) = service_with_recording_sink();
+        // One update that simultaneously removes the oldest notification id (5)
+        // and adds a new one (7, message 2097152): the group still has an active
+        // notification, so the toast must never be closed, but the new
+        // notification must be shown.
+        tx.send((
+            0,
+            group_input_full(
+                5,
+                10,
+                NotificationGroupKind::Messages,
+                1,
+                vec![item_with_message(7, 2097152)],
+                vec![5],
+            ),
+        ))
+        .unwrap();
+        wait_processed(&shared, 1, Duration::from_millis(2000));
+        assert_eq!(
+            recorded_toasts(&shared).len(),
+            1,
+            "the new notification must toast"
+        );
+        assert_eq!(
+            recorded_closes(&shared),
+            Vec::<String>::new(),
+            "an update that both adds and removes must never close the toast"
+        );
+        drop(tx);
+        let _ = thread.join();
+    }
+
+    #[test]
+    fn notify_close_waits_for_all_groups_of_chat() {
+        let (tx, shared, thread) = service_with_recording_sink();
+        // Two separate groups for the same chat (Messages and Mentions). A toast
+        // is raised for each; removal must only close when NO group for the chat
+        // still has an active notification.
+        tx.send((
+            0,
+            group_input_full(
+                5,
+                10,
+                NotificationGroupKind::Messages,
+                1,
+                vec![item_with_message(5, 1048576)],
+                Vec::new(),
+            ),
+        ))
+        .unwrap();
+        wait_processed(&shared, 1, Duration::from_millis(2000));
+        tx.send((
+            0,
+            group_input_full(
+                6,
+                10,
+                NotificationGroupKind::Mentions,
+                1,
+                vec![item_with_message(6, 2097152)],
+                Vec::new(),
+            ),
+        ))
+        .unwrap();
+        wait_processed(&shared, 2, Duration::from_millis(2000));
+        assert_eq!(recorded_toasts(&shared).len(), 2, "one toast per group");
+        // Emptying only the Messages group leaves the Mentions group active: no close.
+        tx.send((
+            0,
+            group_input_full(
+                5,
+                10,
+                NotificationGroupKind::Messages,
+                1,
+                Vec::new(),
+                vec![5],
+            ),
+        ))
+        .unwrap();
+        wait_processed(&shared, 3, Duration::from_millis(2000));
+        assert_eq!(
+            recorded_closes(&shared),
+            Vec::<String>::new(),
+            "emptying one group of a chat must not close it while another is active"
+        );
+        // Emptying the last remaining group closes the chat toast exactly once.
+        tx.send((
+            0,
+            group_input_full(
+                6,
+                10,
+                NotificationGroupKind::Mentions,
+                1,
+                Vec::new(),
+                vec![6],
+            ),
+        ))
+        .unwrap();
+        wait_processed(&shared, 4, Duration::from_millis(2000));
+        assert_eq!(
+            recorded_closes(&shared),
+            vec!["0:10".to_string()],
+            "emptying every group of a chat must close its toast once"
+        );
+        drop(tx);
+        let _ = thread.join();
+    }
+
+    #[test]
+    fn service_active_notifications_close_stale_group_toasts() {
+        let (tx, shared, thread) = service_with_recording_sink();
+        tx.send((
+            0,
+            group_input_full(
+                5,
+                10,
+                NotificationGroupKind::Messages,
+                1,
+                vec![item_with_message(5, 1048576)],
+                Vec::new(),
+            ),
+        ))
+        .unwrap();
+        wait_processed(&shared, 1, Duration::from_millis(2000));
+        assert_eq!(recorded_toasts(&shared).len(), 1);
+        // TDLib reports only a different active group: group id 5 (chat 10) is no
+        // longer active, so its chat toast must close.
+        tx.send((
+            0,
+            NotifyInput::ActiveNotifications {
+                groups: vec![(9, 11, vec![1])],
+            },
+        ))
+        .unwrap();
+        wait_processed(&shared, 2, Duration::from_millis(2000));
+        assert_eq!(
+            recorded_closes(&shared),
+            vec!["0:10".to_string()],
+            "a stale active group must close its chat toast"
+        );
+        drop(tx);
+        let _ = thread.join();
+    }
+
+    #[test]
+    fn service_active_notifications_stale_group_respects_other_chat_group() {
+        let (tx, shared, thread) = service_with_recording_sink();
+        // Two groups for the same chat (Messages and Mentions), both active.
+        tx.send((
+            0,
+            group_input_full(
+                5,
+                10,
+                NotificationGroupKind::Messages,
+                1,
+                vec![item_with_message(5, 1048576)],
+                Vec::new(),
+            ),
+        ))
+        .unwrap();
+        wait_processed(&shared, 1, Duration::from_millis(2000));
+        tx.send((
+            0,
+            group_input_full(
+                6,
+                10,
+                NotificationGroupKind::Mentions,
+                1,
+                vec![item_with_message(6, 2097152)],
+                Vec::new(),
+            ),
+        ))
+        .unwrap();
+        wait_processed(&shared, 2, Duration::from_millis(2000));
+        assert_eq!(recorded_toasts(&shared).len(), 2);
+        // TDLib stops reporting group 5 but keeps group 6 for the same chat: the
+        // stale pruning must NOT close, because another group is still active.
+        tx.send((
+            0,
+            NotifyInput::ActiveNotifications {
+                groups: vec![(6, 10, vec![6])],
+            },
+        ))
+        .unwrap();
+        wait_processed(&shared, 3, Duration::from_millis(2000));
+        assert_eq!(
+            recorded_closes(&shared),
+            Vec::<String>::new(),
+            "a stale group for a chat with another active group must not close"
+        );
+        // Now TDLib reports nothing active: the chat toast must close once.
+        tx.send((0, NotifyInput::ActiveNotifications { groups: Vec::new() }))
+            .unwrap();
+        wait_processed(&shared, 4, Duration::from_millis(2000));
+        assert_eq!(
+            recorded_closes(&shared),
+            vec!["0:10".to_string()],
+            "an empty active list must close the chat toast"
+        );
+        drop(tx);
+        let _ = thread.join();
+    }
+
+    #[test]
+    fn service_new_message_keyword_alert_records_dedupe_no_double_toast() {
+        let (tx, shared, thread) = service_with_recording_sink();
+        // A muted-by-TDLib chat plus a keyword alert: the NewMessage keyword-alert
+        // path is the only thing that may toast here.
+        tx.send((
+            0,
+            NotifyInput::ChatAdded {
+                chat_id: 10,
+                title: "Project Alpha".to_string(),
+                user_id: None,
+                is_group: false,
+                notification_settings: Some(muted_child_settings()),
+            },
+        ))
+        .unwrap();
+        wait_processed(&shared, 1, Duration::from_millis(2000));
+        let prefs = prefs_with(
+            Vec::new(),
+            vec![KeywordAlert {
+                id: 1,
+                scope: FilterScope::Global,
+                pattern: "hi".to_string(),
+                is_regex: false,
+                case_sensitive: false,
+                enabled: true,
+            }],
+        );
+        publish_prefs(&shared, 0, Arc::new(prefs));
+        // A matching message toasts and records the (chat, message) dedupe entry.
+        tx.send((0, new_message(10, "hi"))).unwrap();
+        wait_processed(&shared, 2, Duration::from_millis(2000));
+        assert_eq!(recorded_toasts(&shared).len(), 1);
+        // A later group carrying the same message id must not double-toast.
+        tx.send((0, group_message(10, "hi"))).unwrap();
+        wait_processed(&shared, 3, Duration::from_millis(2000));
+        assert_eq!(
+            recorded_toasts(&shared).len(),
+            1,
+            "a message already toasted must never double-toast"
         );
         drop(tx);
         let _ = thread.join();

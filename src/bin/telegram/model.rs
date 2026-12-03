@@ -1388,6 +1388,25 @@ pub enum TgEvent {
     GroupCall(Box<GroupCallInfo>),
     /// A parsed `updateGroupCallParticipant`: one participant's live state.
     GroupCallParticipant(GroupCallParticipantUpdate),
+    /// A TDLib notification group (`updateNotificationGroup`). TDLib has already
+    /// applied the account/chat mute rules; this is the authoritative source the
+    /// notification service drives toasts/sounds/badges from.
+    NotificationGroup {
+        group_id: i32,
+        kind: NotificationGroupKind,
+        chat_id: i64,
+        settings_chat_id: i64,
+        sound_id: i64,
+        total_count: i32,
+        added: Vec<NotificationItem>,
+        removed: Vec<i32>,
+    },
+    /// TDLib's authoritative set of currently-active notification groups
+    /// (`updateActiveNotifications`), each as `(group_id, chat_id, notification-ids)`.
+    /// Used to open/close toasts for groups TDLib has dismissed.
+    ActiveNotifications {
+        groups: Vec<(i32, i64, Vec<i32>)>,
+    },
 }
 impl TgEvent {
     /// Build an [`TgEvent::Auth`] event from a typed state, reconstructing a minimal
@@ -1399,6 +1418,54 @@ impl TgEvent {
         Self::Auth(state, serde_json::json!({ "@type": type_name }))
     }
 }
+
+/// The type of a TDLib notification group. TDLib only ever reports these four;
+/// anything unknown is [`NotificationGroupKind::Other`] and produces no toast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationGroupKind {
+    /// Ordinary unread messages (`notificationGroupTypeMessages`).
+    Messages,
+    /// Unread mentions/replies/pinned (`notificationGroupTypeMentions`).
+    Mentions,
+    /// A new secret chat (`notificationGroupTypeSecretChat`).
+    SecretChat,
+    /// A new call (`notificationGroupTypeCalls`).
+    Calls,
+    /// An unrecognized group type; fail closed to no toast.
+    Other,
+}
+
+/// The body of a [`NotificationItem`]: the specific notification type TDLib
+/// attached to it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NotificationBody {
+    /// A real message delivered in the group (`notificationTypeNewMessage`).
+    NewMessage {
+        message: Box<Message>,
+        show_preview: bool,
+    },
+    /// A push-notification-derived message (`notificationTypeNewPushMessage`).
+    NewPushMessage {
+        message_id: i64,
+        sender_name: String,
+        is_outgoing: bool,
+        text: Option<String>,
+    },
+    /// Any other notification type (new secret chat, new call, unknown); yields
+    /// no toast.
+    Other,
+}
+
+/// One notification in a notification group. Purposely small; carries only what
+/// the notification lane needs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NotificationItem {
+    pub id: i32,
+    pub date: i64,
+    pub is_silent: bool,
+    pub body: NotificationBody,
+}
+
 /// A `Debug` impl for [`TgEvent`]. Auth/proxy/secret-chat payloads carry the raw TDLib
 /// object or JSON reply, which can include a QR link, an auth code/password, or proxy
 /// credentials; those are printed as `<redacted>` so a secret never leaks into a log.
@@ -1672,6 +1739,12 @@ impl fmt::Debug for TgEvent {
             TgEvent::GroupCall(info) => f.debug_tuple("GroupCall").field(info).finish(),
             TgEvent::GroupCallParticipant(p) => {
                 f.debug_tuple("GroupCallParticipant").field(p).finish()
+            }
+            TgEvent::NotificationGroup { group_id, .. } => {
+                f.debug_tuple("NotificationGroup").field(group_id).finish()
+            }
+            TgEvent::ActiveNotifications { groups } => {
+                f.debug_tuple("ActiveNotifications").field(groups).finish()
             }
         }
     }

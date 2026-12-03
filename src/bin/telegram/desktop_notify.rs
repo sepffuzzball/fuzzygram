@@ -76,6 +76,10 @@ pub struct ToastInput {
     /// Whether this message matched a keyword alert. When set, the summary is
     /// labelled as a keyword alert (see [`compose_toast`]).
     pub keyword_alert: bool,
+    /// Whether message content must be displayed in the notification (TDLib's
+    /// `show_preview`). `false` redacts the body (stricter of the two wins over
+    /// any notification redaction) while leaving the summary intact.
+    pub show_preview: bool,
 }
 
 /// A fully-composed toast ready to hand to a [`ToastSink`].
@@ -87,6 +91,13 @@ pub struct ToastRequest {
     pub summary: String,
     /// The notification body line.
     pub body: String,
+}
+
+/// A command to the toast worker: show a toast, or close the toast for a key.
+#[derive(Debug)]
+pub enum ToastCommand {
+    Show(ToastRequest),
+    Close { key: String },
 }
 
 /// Compose a [`ToastRequest`] from a [`ToastInput`] and the current privacy
@@ -130,7 +141,7 @@ pub fn compose_toast(input: &ToastInput, prefs: &PrivacyPrefs) -> Option<ToastRe
     let hide_text = matches!(
         redaction,
         NotificationRedaction::HideText | NotificationRedaction::HideBoth
-    );
+    ) || !input.show_preview;
 
     // A keyword-alert toast is labelled as such. When the sender is hidden by the
     // effective redaction the summary is the app name plus the label; otherwise the
@@ -251,8 +262,8 @@ fn truncate_body(s: &str) -> String {
     format!("{truncated}{ELLIPSIS}")
 }
 
-/// The channel over which toasts are handed to the worker.
-type ToastChannel = std::sync::mpsc::SyncSender<ToastRequest>;
+/// The channel over which toast commands are handed to the worker.
+type ToastChannel = std::sync::mpsc::SyncSender<ToastCommand>;
 
 /// A bounded, FIFO map of the last notification id returned by the daemon per
 /// coalescing key. Used so a second notification for the same chat replaces the
@@ -294,12 +305,26 @@ impl CoalesceMap {
         self.ids.insert(key.clone(), id);
         self.order.push_back(key);
     }
+
+    /// Forget `key`. A subsequent [`CoalesceMap::get`] returns `0`, so a later
+    /// close (or a new show) never refers to a stale daemon id.
+    fn remove(&mut self, key: &str) {
+        if self.ids.remove(key).is_some()
+            && let Some(pos) = self.order.iter().position(|k| k == key)
+        {
+            self.order.remove(pos);
+        }
+    }
 }
 
 /// A sink that raises a desktop toast.
 pub trait ToastSink: Send {
     /// Show `req`. Must not block the UI thread.
     fn show(&mut self, req: ToastRequest);
+
+    /// Close the toast previously shown for `key` (if any), and forget `key` so a
+    /// later show for the same key starts fresh. Must not block the UI thread.
+    fn close(&mut self, key: &str);
 
     /// Downcast a `&dyn ToastSink` to a concrete type (used only by tests).
     #[allow(dead_code)]
@@ -325,7 +350,7 @@ impl DbusToasts {
     /// Lazily spawn the background worker and open its send channel.
     fn ensure_worker(&mut self) {
         if self.sender.is_none() {
-            let (tx, rx) = std::sync::mpsc::sync_channel::<ToastRequest>(QUEUE_CAPACITY);
+            let (tx, rx) = std::sync::mpsc::sync_channel::<ToastCommand>(QUEUE_CAPACITY);
             self.sender = Some(tx);
             std::thread::spawn(move || worker_loop(rx));
         }
@@ -343,7 +368,16 @@ impl ToastSink for DbusToasts {
         self.ensure_worker();
         if let Some(tx) = self.sender.as_ref() {
             // Never block: a full queue drops the request silently.
-            let _ = tx.try_send(req);
+            let _ = tx.try_send(ToastCommand::Show(req));
+        }
+    }
+
+    fn close(&mut self, key: &str) {
+        self.ensure_worker();
+        if let Some(tx) = self.sender.as_ref() {
+            let _ = tx.try_send(ToastCommand::Close {
+                key: key.to_string(),
+            });
         }
     }
 
@@ -352,9 +386,9 @@ impl ToastSink for DbusToasts {
     }
 }
 
-/// The worker thread: drains requests, keeps one lazy connection, and coalesces
+/// The worker thread: drains commands, keeps one lazy connection, and coalesces
 /// by key. Never logs message content.
-fn worker_loop(rx: std::sync::mpsc::Receiver<ToastRequest>) {
+fn worker_loop(rx: std::sync::mpsc::Receiver<ToastCommand>) {
     let mut conn: Option<zbus::blocking::Connection> = None;
     // Cached `GetCapabilities` result for the live connection: whether the daemon
     // advertises `body-markup`. Reset to `false` whenever the connection is
@@ -362,46 +396,73 @@ fn worker_loop(rx: std::sync::mpsc::Receiver<ToastRequest>) {
     let mut body_markup = false;
     let mut ids = CoalesceMap::new();
     let mut last_failure: Option<Instant> = None;
-    while let Ok(req) = rx.recv() {
-        if conn.is_none() {
-            let now = Instant::now();
-            let can_retry =
-                last_failure.is_none_or(|last| now.duration_since(last) >= RETRY_INTERVAL);
-            if !can_retry {
-                // Still within the 60 s cooldown: drop this request silently.
-                continue;
-            }
-            match zbus::blocking::Connection::session() {
-                Ok(c) => {
-                    body_markup = fetch_body_markup(&c);
-                    conn = Some(c);
-                    last_failure = None;
+    while let Ok(cmd) = rx.recv() {
+        match cmd {
+            ToastCommand::Show(req) => {
+                if conn.is_none() {
+                    let now = Instant::now();
+                    let can_retry =
+                        last_failure.is_none_or(|last| now.duration_since(last) >= RETRY_INTERVAL);
+                    if !can_retry {
+                        // Still within the 60 s cooldown: drop this request silently.
+                        continue;
+                    }
+                    match zbus::blocking::Connection::session() {
+                        Ok(c) => {
+                            body_markup = fetch_body_markup(&c);
+                            conn = Some(c);
+                            last_failure = None;
+                        }
+                        Err(_) => {
+                            log_once("desktop notifications unavailable");
+                            last_failure = Some(now);
+                            continue;
+                        }
+                    }
                 }
-                Err(_) => {
-                    log_once("desktop notifications unavailable");
-                    last_failure = Some(now);
-                    continue;
+                let connection = conn.as_ref().expect("connection set above");
+                let replaces_id = ids.get(&req.key);
+                // The summary is plain text and never escaped; the body is escaped only
+                // when the daemon advertises `body-markup` (fail-closed default is to
+                // escape, so a literal `&`/`<`/`>` is never mis-rendered).
+                let body = body_for_server(&req.body, body_markup);
+                match notify_dbus(connection, replaces_id, &req.summary, &body) {
+                    Ok(id) => {
+                        ids.insert(req.key, id);
+                    }
+                    Err(_) => {
+                        log_once("desktop notification call failed");
+                        last_failure = Some(Instant::now());
+                        conn = None;
+                        body_markup = false;
+                    }
                 }
             }
-        }
-        let connection = conn.as_ref().expect("connection set above");
-        let replaces_id = ids.get(&req.key);
-        // The summary is plain text and never escaped; the body is escaped only
-        // when the daemon advertises `body-markup` (fail-closed default is to
-        // escape, so a literal `&`/`<`/`>` is never mis-rendered).
-        let body = body_for_server(&req.body, body_markup);
-        match notify_dbus(connection, replaces_id, &req.summary, &body) {
-            Ok(id) => {
-                ids.insert(req.key, id);
-            }
-            Err(_) => {
-                log_once("desktop notification call failed");
-                last_failure = Some(Instant::now());
-                conn = None;
-                body_markup = false;
+            ToastCommand::Close { key } => {
+                // Close only works when a live connection and a known daemon id
+                // exist; otherwise the key is simply forgotten (nothing was shown).
+                if let Some(connection) = conn.as_ref() {
+                    let id = ids.get(&key);
+                    if id != 0 {
+                        let _ = close_notification_dbus(connection, id);
+                    }
+                }
+                ids.remove(&key);
             }
         }
     }
+}
+
+/// Issue the freedesktop `CloseNotification` call for a daemon notification id.
+fn close_notification_dbus(conn: &zbus::blocking::Connection, id: u32) -> zbus::Result<()> {
+    conn.call_method(
+        Some(NOTIFY_BUS),
+        NOTIFY_PATH,
+        Some(NOTIFY_IFACE),
+        "CloseNotification",
+        &(id,),
+    )?;
+    Ok(())
 }
 
 /// Query the daemon's `GetCapabilities` once and report whether it advertises the
@@ -459,16 +520,20 @@ fn notify_dbus(
     reply.body().deserialize()
 }
 
-/// A test fake [`ToastSink`] that records every request it was asked to show.
-/// D-Bus-free; only compiled for tests.
+/// A test fake [`ToastSink`] that records every request it was asked to show or
+/// close. D-Bus-free; only compiled for tests.
 #[cfg(test)]
 #[derive(Debug, Default)]
-pub struct RecordingToasts(pub Vec<ToastRequest>);
+pub struct RecordingToasts(pub Vec<ToastRequest>, pub Vec<String>);
 
 #[cfg(test)]
 impl ToastSink for RecordingToasts {
     fn show(&mut self, req: ToastRequest) {
         self.0.push(req);
+    }
+
+    fn close(&mut self, key: &str) {
+        self.1.push(key.to_string());
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -504,6 +569,7 @@ mod tests {
             text: "hello world".to_string(),
             chat_hidden_locally: false,
             keyword_alert: false,
+            show_preview: true,
         }
     }
 
@@ -731,6 +797,28 @@ mod tests {
     fn coalesce_map_unknown_key_returns_zero() {
         let map = CoalesceMap::new();
         assert_eq!(map.get("missing"), 0);
+    }
+
+    #[test]
+    fn dbus_close_forgets_coalesced_key() {
+        let mut map = CoalesceMap::new();
+        map.insert("0:42".to_string(), 7);
+        assert_eq!(map.get("0:42"), 7);
+        // Closing a toast forgets the daemon id for the key, so a later close or
+        // show never refers to a stale id.
+        map.remove("0:42");
+        assert_eq!(map.get("0:42"), 0);
+        assert!(!map.order.iter().any(|k| k == "0:42"));
+    }
+
+    #[test]
+    fn show_preview_false_redacts_body_but_keeps_summary() {
+        let mut inp = input();
+        inp.show_preview = false;
+        let prefs = prefs_with(true, false, false, NotificationRedaction::Off);
+        let req = compose_toast(&inp, &prefs).expect("toast");
+        assert_eq!(req.summary, "Rust Lovers Club");
+        assert_eq!(req.body, "New message");
     }
 
     #[test]

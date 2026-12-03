@@ -448,6 +448,39 @@ impl TgClient for TdClient {
     }
 }
 
+/// The single send operation the telecom worker needs from the raw TDLib ABI.
+/// Abstracted so the startup `setOption` requests can be captured by a test
+/// without loading the native library.
+trait JsonSender {
+    fn send(&self, client: i32, request: &str);
+}
+
+impl JsonSender for TdJson {
+    fn send(&self, client: i32, request: &str) {
+        self.send(client, request);
+    }
+}
+
+/// The two `setOption` requests that enable TDLib's notification API, in the exact
+/// wire format. The notification API is OFF by default: `notification_group_count_max`
+/// starts at 0, so TDLib never groups notifications. Raising that limit (to 25) and
+/// the group-size limit (to 10) turns on `updateNotificationGroup` and
+/// `updateActiveNotifications` as the authoritative notification source.
+fn notification_api_option_requests() -> [&'static str; 2] {
+    [
+        r#"{"@type":"setOption","name":"notification_group_count_max","value":{"@type":"optionValueInteger","value":25}}"#,
+        r#"{"@type":"setOption","name":"notification_group_size_max","value":{"@type":"optionValueInteger","value":10}}"#,
+    ]
+}
+
+/// Send the notification-API `setOption` requests. No `@extra`, so any bare
+/// `ok`/`error` reply is dropped by the generic parse fallback (harmless).
+fn enable_notification_api_options(json: &dyn JsonSender, client: i32) {
+    for request in notification_api_option_requests() {
+        json.send(client, request);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn worker_loop(
     json: &TdJson,
@@ -462,6 +495,7 @@ fn worker_loop(
 ) {
     // Updates only start after the first request.
     json.send(client, r#"{"@type":"getAuthorizationState"}"#);
+    enable_notification_api_options(json, client);
     let mut parameters = Some(parameters);
     loop {
         match rx.try_recv() {
@@ -602,6 +636,33 @@ impl TdConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `JsonSender` that records every request as `"{client}:{request}"`.
+    #[derive(Default)]
+    struct FakeJson {
+        requests: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl JsonSender for FakeJson {
+        fn send(&self, client: i32, request: &str) {
+            self.requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(format!("{client}:{request}"));
+        }
+    }
+
+    #[test]
+    fn client_enables_notification_api_options() {
+        let fake = FakeJson::default();
+        enable_notification_api_options(&fake, 7);
+        let requests = fake.requests.lock().unwrap_or_else(|e| e.into_inner());
+        let [first, second] = notification_api_option_requests();
+        assert_eq!(
+            requests.as_slice(),
+            &[format!("7:{first}"), format!("7:{second}")]
+        );
+    }
 
     #[test]
     fn preview_paths_allow_only_tdlib_media_cache_subtrees() {

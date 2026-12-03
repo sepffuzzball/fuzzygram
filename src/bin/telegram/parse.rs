@@ -26,8 +26,9 @@ use crate::telegram::media;
 use crate::telegram::model::{
     AuthState, ChatInfo, ChatKind, ChatPermissions, ChatUpdate, ChatVideoChat, ConnectionState,
     ContentKind, EmojiSpan, ForwardOrigin, ForwardOriginKind, GroupCallInfo,
-    GroupCallParticipantUpdate, GroupCallVideoInfo, Message, ParticipantSender, RasterPreviewRef,
-    ReplyRef, ReplyResult, TgEvent, TimelineMedia, UserInfo, UserKind,
+    GroupCallParticipantUpdate, GroupCallVideoInfo, Message, NotificationBody,
+    NotificationGroupKind, NotificationItem, ParticipantSender, RasterPreviewRef, ReplyRef,
+    ReplyResult, TgEvent, TimelineMedia, UserInfo, UserKind,
 };
 use crate::telegram::moderation::is_moderation_extra;
 use crate::telegram::network_stats::is_network_stats_extra;
@@ -657,6 +658,62 @@ pub fn parse_update(raw: &str) -> Option<TgEvent> {
                 None => Some(TgEvent::NewMessage(parsed)),
             }
         }
+        // A TDLib notification group: the authoritative source the notification
+        // service drives toasts/sounds/badges from. Fails closed: a missing
+        // required field (group id, chat id, added list) drops the update, and a
+        // malformed notification inside the group drops the whole group.
+        "updateNotificationGroup" => {
+            let group_id = i32_at(&v, "notification_group_id")?;
+            let kind = v
+                .get("type")
+                .map(notification_group_kind)
+                .unwrap_or(NotificationGroupKind::Other);
+            let chat_id = i64_at(&v, "chat_id")?;
+            let settings_chat_id = i64_at(&v, "notification_settings_chat_id").unwrap_or(0);
+            let sound_id = i64_at(&v, "notification_sound_id").unwrap_or(0);
+            let total_count = i32_at(&v, "total_count").unwrap_or(0);
+            let mut added = Vec::new();
+            for item in v.get("added_notifications")?.as_array()? {
+                added.push(notification_item_from(item)?);
+            }
+            let removed = v
+                .get("removed_notification_ids")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| val_i64(x).map(|n| n as i32))
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(TgEvent::NotificationGroup {
+                group_id,
+                kind,
+                chat_id,
+                settings_chat_id,
+                sound_id,
+                total_count,
+                added,
+                removed,
+            })
+        }
+        // TDLib's authoritative active-group list. Used by the notification
+        // service to coordinate group state, not to raise toasts itself.
+        "updateActiveNotifications" => {
+            let mut groups = Vec::new();
+            for g in v.get("notification_groups")?.as_array()? {
+                let group_id = i32_at(g, "id")?;
+                let chat_id = i64_at(g, "chat_id")?;
+                let mut ids = Vec::new();
+                for n in g.get("notifications")?.as_array()? {
+                    ids.push(i32_at(n, "id")?);
+                }
+                groups.push((group_id, chat_id, ids));
+            }
+            Some(TgEvent::ActiveNotifications { groups })
+        }
+        // A single-chat notification change (`updateNotification`) carries nothing
+        // more than a group update will; ignore it (drop rather than model).
+        "updateNotification" => None,
         "updateMessageSendSucceeded" => {
             let raw_message = v.get("message")?;
             if raw_message
@@ -1506,6 +1563,71 @@ pub(crate) fn message_from(v: &Value) -> Option<Message> {
         story,
     })
 }
+
+/// Parse a TDLib `notificationGroupType` into a [`NotificationGroupKind`].
+/// Unknown or missing `@type` fail closed to [`NotificationGroupKind::Other`].
+fn notification_group_kind(v: &Value) -> NotificationGroupKind {
+    match str_at(v, "@type") {
+        Some("notificationGroupTypeMessages") => NotificationGroupKind::Messages,
+        Some("notificationGroupTypeMentions") => NotificationGroupKind::Mentions,
+        Some("notificationGroupTypeSecretChat") => NotificationGroupKind::SecretChat,
+        Some("notificationGroupTypeCalls") => NotificationGroupKind::Calls,
+        _ => NotificationGroupKind::Other,
+    }
+}
+
+/// Parse one TDLib `notification` object. Fails closed: an unreadable required
+/// field, or a `notificationTypeNewMessage` whose `message` cannot parse, drops
+/// the whole notification (and therefore the enclosing group).
+fn notification_item_from(v: &Value) -> Option<NotificationItem> {
+    let id = i32_at(v, "id")?;
+    let date = i64_at(v, "date").unwrap_or(0);
+    let is_silent = bool_at(v, "is_silent").unwrap_or(false);
+    let type_v = v.get("type")?;
+    let body = match str_at(type_v, "@type") {
+        Some("notificationTypeNewMessage") => {
+            let message = message_from(type_v.get("message")?)?;
+            let show_preview = bool_at(type_v, "show_preview").unwrap_or(true);
+            NotificationBody::NewMessage {
+                message: Box::new(message),
+                show_preview,
+            }
+        }
+        Some("notificationTypeNewPushMessage") => {
+            let message_id = i64_at(type_v, "message_id")?;
+            let sender_name = str_at(type_v, "sender_name").unwrap_or("").to_string();
+            let is_outgoing = bool_at(type_v, "is_outgoing").unwrap_or(false);
+            let text = push_text_from(type_v.get("content"));
+            NotificationBody::NewPushMessage {
+                message_id,
+                sender_name,
+                is_outgoing,
+                text,
+            }
+        }
+        // New secret chat / new call / unknown: no toast.
+        _ => NotificationBody::Other,
+    };
+    Some(NotificationItem {
+        id,
+        date,
+        is_silent,
+        body,
+    })
+}
+
+/// Extract the display text from a `PushMessageContent`. Only
+/// `pushMessageContentText` carries a readable string; every other push content
+/// yields `None` (and so "New message").
+fn push_text_from(content: Option<&Value>) -> Option<String> {
+    let c = content?;
+    if str_at(c, "@type") == Some("pushMessageContentText") {
+        Some(str_at(c, "text").unwrap_or("").to_string())
+    } else {
+        None
+    }
+}
+
 /// Parse `forward_info` into a typed [`ForwardOrigin`]. An absent `forward_info`, an
 /// absent origin, or an unknown origin `@type` all yield `None` (the message is treated
 /// as not forwarded). The `date` is the original send time of the forwarded message.
@@ -5154,5 +5276,270 @@ mod tests {
             other => panic!("expected GroupCallParticipant, got {other:?}"),
         };
         assert_eq!(p.video.as_ref().unwrap().endpoint, "");
+    }
+
+    #[test]
+    fn parse_update_notification_group_new_message_and_push() {
+        let msg = serde_json::json!({
+            "@type": "message",
+            "id": 100,
+            "chat_id": 10,
+            "date": 100,
+            "is_outgoing": false,
+            "content": {"@type": "messageText", "text": {"@type": "formattedText", "text": "hi"}},
+        });
+        let raw = serde_json::json!({
+            "@type": "updateNotificationGroup",
+            "notification_group_id": 5,
+            "type": {"@type": "notificationGroupTypeMessages"},
+            "chat_id": 10,
+            "notification_settings_chat_id": 0,
+            "notification_sound_id": 1,
+            "total_count": 1,
+            "added_notifications": [
+                {
+                    "@type": "notification",
+                    "id": 1,
+                    "date": 100,
+                    "is_silent": false,
+                    "type": {"@type": "notificationTypeNewMessage", "message": msg, "show_preview": true}
+                },
+                {
+                    "@type": "notification",
+                    "id": 2,
+                    "date": 101,
+                    "is_silent": false,
+                    "type": {
+                        "@type": "notificationTypeNewPushMessage",
+                        "message_id": "123456789012345",
+                        "sender_name": "Bob",
+                        "is_outgoing": false,
+                        "content": {"@type": "pushMessageContentText", "text": "hi there"}
+                    }
+                }
+            ],
+            "removed_notification_ids": []
+        })
+        .to_string();
+        let ev = super::parse_update(&raw).expect("a notification group must parse");
+        match ev {
+            super::TgEvent::NotificationGroup {
+                group_id,
+                kind,
+                chat_id,
+                settings_chat_id,
+                sound_id,
+                total_count,
+                added,
+                removed,
+            } => {
+                assert_eq!(group_id, 5);
+                assert_eq!(kind, super::NotificationGroupKind::Messages);
+                assert_eq!(chat_id, 10);
+                assert_eq!(settings_chat_id, 0);
+                assert_eq!(sound_id, 1);
+                assert_eq!(total_count, 1);
+                assert_eq!(removed, Vec::<i32>::new());
+                assert_eq!(added.len(), 2);
+                match &added[0].body {
+                    super::NotificationBody::NewMessage {
+                        message,
+                        show_preview,
+                    } => {
+                        assert_eq!(message.id, 100);
+                        assert_eq!(message.chat_id, 10);
+                        assert_eq!(message.text, "hi");
+                        assert!(*show_preview);
+                    }
+                    other => panic!("expected NewMessage body, got {other:?}"),
+                }
+                match &added[1].body {
+                    super::NotificationBody::NewPushMessage {
+                        message_id,
+                        sender_name,
+                        is_outgoing,
+                        text,
+                    } => {
+                        assert_eq!(*message_id, 123456789012345);
+                        assert_eq!(sender_name, "Bob");
+                        assert!(!is_outgoing);
+                        assert_eq!(text.as_deref(), Some("hi there"));
+                    }
+                    other => panic!("expected NewPushMessage body, got {other:?}"),
+                }
+            }
+            other => panic!("expected a notification group, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_update_active_notifications() {
+        let raw = serde_json::json!({
+            "@type": "updateActiveNotifications",
+            "notification_groups": [
+                {
+                    "@type": "notificationGroup",
+                    "id": 5,
+                    "chat_id": 10,
+                    "notifications": [{"@type": "notification", "id": 1}, {"@type": "notification", "id": 2}]
+                },
+                {
+                    "@type": "notificationGroup",
+                    "id": 6,
+                    "chat_id": 11,
+                    "notifications": [{"@type": "notification", "id": 3}]
+                }
+            ]
+        })
+        .to_string();
+        let ev = super::parse_update(&raw).expect("active notifications must parse");
+        match ev {
+            super::TgEvent::ActiveNotifications { groups } => {
+                assert_eq!(groups.len(), 2);
+                assert_eq!(groups[0], (5, 10, vec![1, 2]));
+                assert_eq!(groups[1], (6, 11, vec![3]));
+            }
+            other => panic!("expected active notifications, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_notification_group_malformed_fails_closed() {
+        // A missing required chat id drops the whole update.
+        let no_chat = serde_json::json!({
+            "@type": "updateNotificationGroup",
+            "notification_group_id": 1,
+            "type": {"@type": "notificationGroupTypeMessages"},
+            "added_notifications": []
+        })
+        .to_string();
+        assert!(super::parse_update(&no_chat).is_none());
+
+        // A notification whose NewMessage cannot parse also drops the whole group.
+        let bad_msg = serde_json::json!({
+            "@type": "updateNotificationGroup",
+            "notification_group_id": 1,
+            "type": {"@type": "notificationGroupTypeMessages"},
+            "chat_id": 10,
+            "added_notifications": [
+                {
+                    "@type": "notification",
+                    "id": 1,
+                    "date": 100,
+                    "is_silent": false,
+                    "type": {"@type": "notificationTypeNewMessage", "message": {"@type": "message"}}
+                }
+            ]
+        })
+        .to_string();
+        assert!(super::parse_update(&bad_msg).is_none());
+
+        // An unrecognized notification type fails closed to a non-toast body, not a
+        // parse failure.
+        let unknown = serde_json::json!({
+            "@type": "updateNotificationGroup",
+            "notification_group_id": 1,
+            "type": {"@type": "notificationGroupTypeSecretChat"},
+            "chat_id": 10,
+            "added_notifications": [
+                {
+                    "@type": "notification",
+                    "id": 1,
+                    "date": 100,
+                    "is_silent": true,
+                    "type": {"@type": "notificationTypeNewCall", "call_id": 7}
+                }
+            ]
+        })
+        .to_string();
+        let ev = super::parse_update(&unknown).expect("an unknown notification type still parses");
+        match ev {
+            super::TgEvent::NotificationGroup { kind, added, .. } => {
+                assert_eq!(kind, super::NotificationGroupKind::SecretChat);
+                assert_eq!(added.len(), 1);
+                if super::NotificationBody::Other == added[0].body {
+                } else {
+                    panic!("expected an Other body, got {:?}", added[0].body);
+                }
+            }
+            other => panic!("expected a notification group, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_notification_ids_are_notification_not_message_ids() {
+        // TDLib's notification id and message id live in DIFFERENT id spaces: a
+        // notification gets a small int32 id, while the message it carries has a
+        // large, unrelated id. The parser must preserve both separately so the
+        // service never substitutes one for the other.
+        let msg = serde_json::json!({
+            "@type": "message",
+            "id": 1048576,
+            "chat_id": 10,
+            "date": 100,
+            "is_outgoing": false,
+            "content": {"@type": "messageText", "text": {"@type": "formattedText", "text": "hi"}},
+        });
+        let raw = serde_json::json!({
+            "@type": "updateNotificationGroup",
+            "notification_group_id": 5,
+            "type": {"@type": "notificationGroupTypeMessages"},
+            "chat_id": 10,
+            "added_notifications": [
+                {
+                    "@type": "notification",
+                    "id": 5,
+                    "date": 100,
+                    "is_silent": false,
+                    "type": {"@type": "notificationTypeNewMessage", "message": msg, "show_preview": true}
+                }
+            ],
+            "removed_notification_ids": [6]
+        })
+        .to_string();
+        let ev = super::parse_update(&raw).expect("a notification group must parse");
+        match ev {
+            super::TgEvent::NotificationGroup {
+                group_id,
+                added,
+                removed,
+                ..
+            } => {
+                assert_eq!(group_id, 5);
+                assert_eq!(removed, vec![6], "removed ids are notification ids");
+                assert_eq!(added.len(), 1);
+                assert_eq!(
+                    added[0].id, 5,
+                    "the added id is the notification id, not 1048576"
+                );
+                match &added[0].body {
+                    super::NotificationBody::NewMessage { message, .. } => {
+                        assert_eq!(message.id, 1048576, "the message keeps its own large id");
+                    }
+                    other => panic!("expected a NewMessage body, got {other:?}"),
+                }
+            }
+            other => panic!("expected a notification group, got {other:?}"),
+        }
+
+        let active = serde_json::json!({
+            "@type": "updateActiveNotifications",
+            "notification_groups": [
+                {
+                    "@type": "notificationGroup",
+                    "id": 5,
+                    "chat_id": 10,
+                    "notifications": [{"@type": "notification", "id": 5}, {"@type": "notification", "id": 6}]
+                }
+            ]
+        })
+        .to_string();
+        let ev = super::parse_update(&active).expect("active notifications must parse");
+        match ev {
+            super::TgEvent::ActiveNotifications { groups } => {
+                assert_eq!(groups, vec![(5, 10, vec![5, 6])]);
+            }
+            other => panic!("expected active notifications, got {other:?}"),
+        }
     }
 }

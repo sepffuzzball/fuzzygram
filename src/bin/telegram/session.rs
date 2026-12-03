@@ -10783,6 +10783,11 @@ impl TelegramSession {
                 is_main_list: _,
                 chat_count: _,
             } => {}
+            // TDLib notification groups and the active-notifications list feed the
+            // background notification service, not the timeline; the session only
+            // ignores them.
+            TgEvent::NotificationGroup { .. } => {}
+            TgEvent::ActiveNotifications { .. } => {}
             // A correlated story reply (loadActiveStories / open / close / reaction /
             // getStory). Exact-correlated by `@extra` token; unmatched are dropped.
             TgEvent::Stories(raw) => self.apply_stories_reply(&raw),
@@ -33927,7 +33932,34 @@ mod tests {
             hidden_chats: HashSet::new(),
             default_notification_muted: false,
         };
-        let cache = SlotCache::default();
+        // The chat is TDLib-muted: only a keyword alert can bypass the mute.
+        let mut cache = SlotCache::default();
+        cache.chats.insert(
+            10,
+            crate::telegram::notify_service::ChatEntry {
+                title: "Project Alpha".to_string(),
+                user_id: None,
+                is_group: false,
+                notification_settings: Some(crate::telegram::chat_mute::ChatNotificationSettings {
+                    use_default_mute_for: false,
+                    mute_for: 300,
+                    use_default_sound: true,
+                    sound_id: 0,
+                    use_default_show_preview: true,
+                    show_preview: true,
+                    use_default_mute_stories: true,
+                    mute_stories: false,
+                    use_default_story_sound: true,
+                    story_sound_id: 0,
+                    use_default_show_story_poster: true,
+                    show_story_poster: true,
+                    use_default_disable_pinned_message_notifications: true,
+                    disable_pinned_message_notifications: false,
+                    use_default_disable_mention_notifications: true,
+                    disable_mention_notifications: false,
+                }),
+            },
+        );
         let slot = NotifySlot {
             slot: 0,
             notify_muted: false,
@@ -33946,6 +33978,7 @@ mod tests {
         // notified toast is labelled as a keyword alert.
         let incoming = NotifyInput::NewMessage {
             chat_id: 10,
+            message_id: 1,
             is_outgoing: false,
             content_kind: ContentKind::Text,
             text: "hi".to_string(),
@@ -33979,6 +34012,7 @@ mod tests {
         // alert (and here it raises no toast or badge at all).
         let outgoing = NotifyInput::NewMessage {
             chat_id: 10,
+            message_id: 2,
             is_outgoing: true,
             content_kind: ContentKind::Text,
             text: "hi".to_string(),
