@@ -466,14 +466,6 @@ fn notify_dbus(
 pub struct RecordingToasts(pub Vec<ToastRequest>);
 
 #[cfg(test)]
-impl RecordingToasts {
-    /// The number of recorded requests.
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-}
-
-#[cfg(test)]
 impl ToastSink for RecordingToasts {
     fn show(&mut self, req: ToastRequest) {
         self.0.push(req);

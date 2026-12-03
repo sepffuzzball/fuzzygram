@@ -26,9 +26,21 @@ use crate::telegram::privacy_prefs::{FilterAction, FilterScope, PrivacyPrefs};
 /// Built with [`Matcher::compile`]; plain keywords are passed through
 /// [`regex::escape`] so a "." is literal. Only the compiled automaton is kept,
 /// never the source pattern.
+#[derive(Clone)]
 pub struct Matcher {
     regex: regex::Regex,
 }
+
+impl PartialEq for Matcher {
+    /// Two matchers are equal only when their compiled patterns are identical
+    /// (compared by escaping to the source pattern) and their flags match. Used
+    /// only to detect a change in a `NotifyPrefs` snapshot, never to run a match.
+    fn eq(&self, other: &Self) -> bool {
+        self.regex.as_str() == other.regex.as_str()
+    }
+}
+
+impl Eq for Matcher {}
 
 impl Matcher {
     /// Compile `pattern`. `is_regex` selects an expression over a literal keyword
@@ -74,6 +86,7 @@ fn classify_error(err: &regex::Error) -> String {
 }
 
 /// One compiled, enabled rule: its scope, its action and its matcher.
+#[derive(Clone, PartialEq)]
 struct CompiledRule {
     scope: FilterScope,
     action: FilterAction,
@@ -85,6 +98,7 @@ struct CompiledRule {
 /// Built with [`CompiledFilters::from_prefs`]; only [`FilterRule::enabled`] rules
 /// are compiled. A rule that fails to compile is skipped and its error recorded in
 /// [`CompiledFilters::errors`], so an invalid rule never takes the whole set down.
+#[derive(Clone, PartialEq)]
 pub struct CompiledFilters {
     rules: Vec<CompiledRule>,
     errors: BTreeMap<u64, String>,
@@ -178,6 +192,7 @@ pub enum FilterVerdict {
 }
 
 /// One compiled, enabled keyword alert: its scope and its matcher.
+#[derive(Clone, PartialEq)]
 struct CompiledAlert {
     scope: FilterScope,
     matcher: Matcher,
@@ -188,6 +203,7 @@ struct CompiledAlert {
 /// Built with [`CompiledAlerts::from_prefs`]; only [`KeywordAlert::enabled`] alerts
 /// are compiled. An alert that fails to compile is skipped and its error recorded in
 /// [`CompiledAlerts::errors`], so an invalid alert never takes the whole set down.
+#[derive(Clone, PartialEq)]
 pub struct CompiledAlerts {
     alerts: Vec<CompiledAlert>,
     errors: BTreeMap<u64, String>,

@@ -186,38 +186,6 @@ enum VideoState {
         frame: Option<Vec<u8>>,
     },
 }
-/// A record of a newly-arrived message for the host's notification lane. It
-/// carries the mute/outgoing flags the policy needs plus the display-time
-/// snapshot required to compose a desktop toast: the chat title (alias-resolved
-/// for private chats), the group sender name (alias-resolved), the friendly
-/// message text, and whether the chat is locally hidden. The text is captured
-/// only so the host never has to reach back into the message store; it is never
-/// logged.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IncomingNotice {
-    pub chat_id: i64,
-    pub chat_muted: bool,
-    pub is_outgoing: bool,
-    /// The chat title, already alias-resolved for private chats.
-    pub chat_title: String,
-    /// The group sender display name (alias-resolved), if any.
-    pub sender_name: Option<String>,
-    /// The friendly message text (text body, or a content-kind label for media),
-    /// with any spoiler entity's span masked so a hidden spoiler never leaks.
-    pub text: String,
-    /// The filter verdict for this message (Hide/Conceal/Show). The host uses it to
-    /// suppress or replace the desktop toast body.
-    pub filter: FilterVerdict,
-    /// Whether an enabled, in-scope keyword alert matched this message. The host uses
-    /// it to let the alert bypass chat mute (the notice still notifies a muted chat).
-    pub keyword_alert: bool,
-    /// Whether the chat is locally hidden.
-    pub chat_hidden_locally: bool,
-}
-/// Upper bound on the per-session incoming-notice queue (drained by the host). New
-/// notices beyond the cap push out the oldest, so the queue can never grow
-/// unboundedly.
-const MAX_INCOMING_NOTICES: usize = 64;
 /// A sentinel key used to store the "Add a filter" draft's live compile error in
 /// [`Self::filter_compile_errors`]. Never collides with a real rule id (ids start at 1).
 const FILTER_DRAFT_ERR_KEY: u64 = u64::MAX;
@@ -3570,10 +3538,6 @@ pub struct TelegramSession {
     network_stats: super::network_stats::NetworkStats,
     /// Host-owned ephemeral UI state for the network-statistics panel (network_stats_ui).
     network_stats_ui_state: super::network_stats::NetworkStatsUiState,
-    /// A bounded queue of incoming-message notices for the host's notification lane.
-    /// Drain via [`TelegramSession::take_incoming_notices`]; bounded at
-    /// [`MAX_INCOMING_NOTICES`].
-    incoming_notices: std::collections::VecDeque<IncomingNotice>,
     /// Set when a Telegram proxy/socks link was opened and staged for import, so the
     /// host knows to surface proxy settings. Consumed by `take_open_proxy_settings`.
     open_proxy_settings: bool,
@@ -4132,7 +4096,6 @@ impl TelegramSession {
             members_visible: false,
             network_stats: super::network_stats::NetworkStats::new(),
             network_stats_ui_state: super::network_stats::NetworkStatsUiState::new(),
-            incoming_notices: std::collections::VecDeque::new(),
             open_proxy_settings: false,
             moderation: super::moderation::Moderation::new(),
             join_requests: super::join_requests::JoinRequests::new(),
@@ -4416,20 +4379,6 @@ impl TelegramSession {
     }
     /// Whether an enabled, in-scope keyword alert matches this message.
     ///
-    /// Keyword alerts are for incoming content, so a message the local user sent is
-    /// never alerted: `is_outgoing` always yields `false`. Only [`ContentKind::Text`]
-    /// messages match (a media-only message with no caption cannot alert). Matching
-    /// uses the raw message text (spoilers included for matching only) with this
-    /// session's slot and the message's own chat/topic.
-    #[must_use]
-    fn keyword_alert_for(&self, m: &Message) -> bool {
-        if m.is_outgoing || m.content_kind != ContentKind::Text {
-            return false;
-        }
-        let topic = m.topic_id.map(i64::from);
-        self.compiled_alerts
-            .matches(&self.slot, m.chat_id, topic, &m.text)
-    }
     /// Whether a message is currently filter-concealed (a matching Conceal rule and no
     /// user reveal for this key this session).
     #[must_use]
@@ -5118,17 +5067,28 @@ impl TelegramSession {
         }
     }
     // ------------------------------------------------------------ host API
-    /// Drain any queued incoming-message notices, in arrival order. The host runs its
-    /// notification policy over these across sessions; the queue is bounded and drops
-    /// the oldest beyond the cap. Never contains message text.
-    pub fn take_incoming_notices(&mut self) -> Vec<IncomingNotice> {
-        self.incoming_notices.drain(..).collect()
-    }
     /// The chat currently open in this session, if any (the notification lane uses this
     /// to suppress sounds/badges for the chat being viewed).
     #[must_use]
     pub fn open_chat_id(&self) -> Option<i64> {
         self.selected_chat
+    }
+    /// Build a [`super::notify_service::NotifyPrefs`] snapshot of this session's
+    /// notification-relevant settings: the slot string, the alias map (keyed
+    /// `"{slot}:{user_id}"`), the compiled filter/keyword-alert rules, the locally
+    /// hidden chat ids, and the account-default notification-mute flag. The host
+    /// republishes this to the notification service only when it changes (Arc
+    /// identity), so the service never recompiles a rule set every message.
+    #[must_use]
+    pub fn notify_prefs(&self, slot: &str) -> super::notify_service::NotifyPrefs {
+        super::notify_service::NotifyPrefs {
+            slot: slot.to_string(),
+            aliases: self.privacy.aliases.clone(),
+            compiled_filters: self.compiled_filters.clone(),
+            compiled_alerts: self.compiled_alerts.clone(),
+            hidden_chats: self.local_chats.hidden_ids().iter().copied().collect(),
+            default_notification_muted: self.default_notification_muted,
+        }
     }
     /// Advance the proxy auto-switch logic at `now` and send any command it emits. The
     /// underlying [`proxy::ProxySettings::tick`] no-ops unless auto-switch is enabled.
@@ -10165,7 +10125,6 @@ impl TelegramSession {
                     // A pending proxy-settings flag and queued notices belong to the lost
                     // session: drop them so nothing leaks into the next epoch.
                     self.open_proxy_settings = false;
-                    self.incoming_notices.clear();
                     self.moderation.reset();
                     self.join_requests.reset();
                     self.bulk_members.reset();
@@ -10554,9 +10513,6 @@ impl TelegramSession {
             TgEvent::PollUpdated(poll) => self.apply_poll_updated(poll),
             TgEvent::Transfer(raw) => self.apply_transfer(raw),
             TgEvent::NewMessage(message) => {
-                // Queue a notification notice for the host's notification lane; the
-                // queue is bounded and carries only the display snapshot for a toast.
-                self.push_incoming_notice(&message);
                 self.insert_message(message);
             }
             TgEvent::OutgoingMessage(message) => self.on_outgoing_message(message),
@@ -20515,68 +20471,8 @@ impl TelegramSession {
             _ => {}
         }
     }
-    /// Queue a bounded incoming-notification notice for the host's notification lane.
-    /// `chat_muted` is derived only from the authoritative per-chat `notification_settings`
-    /// TDLib reports (never the mute coordinator's last edit, which only reflects a chat the
-    /// user recently toggled). A chat that inherits the account default (`use_default_mute_for`)
-    /// uses the tracked [`Self::default_notification_muted`]; when the settings are not yet
-    /// known the chat is *not* reported as muted (the account default is the host's concern).
-    ///
-    /// The notice also captures a display-time snapshot for a possible desktop toast: the
-    /// alias-resolved chat title/sender, the friendly message text, and the locally-hidden
-    /// state. These are resolved here (where the full message is in hand) so the host never
-    /// has to look the message back up, and never logs any of them.
-    fn push_incoming_notice(&mut self, message: &Message) {
-        let chat_id = message.chat_id;
-        let chat_muted = self
-            .state
-            .chats
-            .get(&chat_id)
-            .and_then(|c| c.notification_settings.as_ref())
-            .map(|s| {
-                if s.use_default_mute_for {
-                    self.default_notification_muted
-                } else {
-                    s.mute_for > 0
-                }
-            })
-            .unwrap_or(false);
-        // Best-effort display snapshot, alias-resolved (never a secret or a path).
-        let chat_title = self
-            .state
-            .chats
-            .get(&chat_id)
-            .map(|chat| self.display_name_for(&chat.title, chat.user_id).to_string())
-            .unwrap_or_else(|| "Chat".to_string());
-        let sender_name = self.sender_name(message);
-        // Mask any spoiler entity's span before storing the text (the same
-        // `mask_spoiler_spans` helper `friendly_snippet` applies), so a desktop
-        // toast never leaks hidden spoiler content. Non-text content keeps its
-        // readable media label.
-        let text = if message.content_kind == ContentKind::Text {
-            crate::telegram::rich_text::mask_spoiler_spans(&message.text, &message.entities)
-        } else {
-            friendly_label(&message.text)
-        };
-        let chat_hidden_locally = self.local_chats.is_hidden(chat_id);
-        let filter = self.filter_verdict_for(message);
-        let keyword_alert = self.keyword_alert_for(message);
-        let notice = IncomingNotice {
-            chat_id,
-            chat_muted,
-            is_outgoing: message.is_outgoing,
-            chat_title,
-            sender_name,
-            text,
-            filter,
-            keyword_alert,
-            chat_hidden_locally,
-        };
-        if self.incoming_notices.len() >= MAX_INCOMING_NOTICES {
-            self.incoming_notices.pop_front();
-        }
-        self.incoming_notices.push_back(notice);
-    }
+    /// Insert a message into the local timeline store, fetching its sender first so a
+    /// later display never has to reach back past the store for a name.
     fn insert_message(&mut self, message: Message) {
         self.maybe_fetch_sender(&message);
         let chat = message.chat_id;
@@ -33018,7 +32914,7 @@ fn paint_circled_image(
     painter.add(egui::Shape::mesh(mesh));
 }
 /// A short emoji-prefixed friendly label for a media/other content tag, never a raw `@type`.
-fn friendly_label(raw: &str) -> String {
+pub(crate) fn friendly_label(raw: &str) -> String {
     let tag = raw.strip_prefix("message").unwrap_or(raw);
     match tag {
         "Text" => tag.to_string(),
@@ -33999,34 +33895,112 @@ mod tests {
         session.set_privacy(std::sync::Arc::new(changed));
         assert_eq!(session.alert_rebuilds, initial + 1);
     }
+
     #[test]
     fn incoming_keyword_alert_sets_flag_and_outgoing_does_not() {
+        use crate::telegram::filters::{CompiledAlerts, CompiledFilters};
+        use crate::telegram::model::ContentKind;
+        use crate::telegram::notify_service::{
+            NotifyInput, NotifyPrefs, NotifySlot, SlotCache, UiPresence, decide,
+        };
         use crate::telegram::privacy_prefs::{FilterScope, KeywordAlert};
-        let mut session = TelegramSession::new(Box::new(FakeClient::new()), &dummy_config());
-        let mut prefs = PrivacyPrefs::default();
-        prefs.keyword_alerts.push(KeywordAlert {
-            id: 1,
-            scope: FilterScope::Global,
-            pattern: "deploy".to_string(),
-            is_regex: false,
-            case_sensitive: false,
-            enabled: true,
-        });
-        session.set_privacy(std::sync::Arc::new(prefs));
-        // An incoming matching message sets the keyword_alert flag.
-        session.push_incoming_notice(&text_message(1, 10, false, "the deploy is ready"));
-        let notice = session.take_incoming_notices().pop().expect("notice");
-        assert!(notice.keyword_alert);
-        // An outgoing matching message does not alert.
-        session.push_incoming_notice(&text_message(2, 10, true, "the deploy is ready"));
-        let notice = session.take_incoming_notices().pop().expect("notice");
-        assert!(!notice.keyword_alert);
-        // A non-text message never alerts, even when it matches on its stale label.
-        let mut media = text_message(3, 10, false, "deploy");
-        media.content_kind = ContentKind::NonText;
-        session.push_incoming_notice(&media);
-        let notice = session.take_incoming_notices().pop().expect("notice");
-        assert!(!notice.keyword_alert);
+        use std::collections::HashSet;
+        use std::time::Instant;
+
+        let privacy = crate::telegram::privacy_prefs::PrivacyPrefs {
+            desktop_notifications: true,
+            keyword_alerts: vec![KeywordAlert {
+                id: 1,
+                scope: FilterScope::Global,
+                pattern: "hi".to_string(),
+                is_regex: false,
+                case_sensitive: false,
+                enabled: true,
+            }],
+            ..Default::default()
+        };
+        let prefs = NotifyPrefs {
+            slot: "0".to_string(),
+            aliases: privacy.aliases.clone(),
+            compiled_filters: CompiledFilters::from_prefs(&privacy),
+            compiled_alerts: CompiledAlerts::from_prefs(&privacy),
+            hidden_chats: HashSet::new(),
+            default_notification_muted: false,
+        };
+        let cache = SlotCache::default();
+        let slot = NotifySlot {
+            slot: 0,
+            notify_muted: false,
+            sound: Some("chime".to_string()),
+        };
+        let presence = UiPresence {
+            app_focused: false,
+            window_visible: true,
+            minimized: false,
+            active_slot: 0,
+            open_chat_id: None,
+        };
+        let now = Instant::now();
+
+        // An incoming message matching the alert sets the keyword-alert flag: the
+        // notified toast is labelled as a keyword alert.
+        let incoming = NotifyInput::NewMessage {
+            chat_id: 10,
+            is_outgoing: false,
+            content_kind: ContentKind::Text,
+            text: "hi".to_string(),
+            entities: Vec::new(),
+            sender: None,
+            sender_chat: None,
+            topic_id: None,
+        };
+        let decision = decide(
+            &incoming,
+            &cache,
+            &prefs,
+            &presence,
+            slot.clone(),
+            &privacy,
+            now,
+        );
+        let toast = decision
+            .toast
+            .expect("an incoming keyword-alert message must notify");
+        assert!(
+            toast.summary.starts_with("Keyword alert"),
+            "the incoming toast must be labelled as a keyword alert: {toast:?}"
+        );
+        assert!(
+            decision.badge,
+            "an incoming keyword-alert message must badge"
+        );
+
+        // An outgoing message never alerts: it must not be labelled as a keyword
+        // alert (and here it raises no toast or badge at all).
+        let outgoing = NotifyInput::NewMessage {
+            chat_id: 10,
+            is_outgoing: true,
+            content_kind: ContentKind::Text,
+            text: "hi".to_string(),
+            entities: Vec::new(),
+            sender: None,
+            sender_chat: None,
+            topic_id: None,
+        };
+        let decision = decide(
+            &outgoing,
+            &cache,
+            &prefs,
+            &presence,
+            slot.clone(),
+            &privacy,
+            now,
+        );
+        assert!(
+            decision.toast.is_none(),
+            "an outgoing message must not raise a keyword-alert toast"
+        );
+        assert!(!decision.badge, "an outgoing message must not badge");
     }
     #[test]
     fn folder_load_error_404_marks_loaded_other_codes_backoff() {
@@ -37829,87 +37803,6 @@ mod tests {
         session.open_chat(-8);
         assert!(session.moderation.pending().is_none());
         assert!(session.moderation.selection().is_empty());
-    }
-    #[test]
-    fn chat_muted_at_startup_reports_chat_muted() {
-        let fake = FakeClient::new();
-        let handle = fake.clone();
-        let mut session =
-            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
-        establish_identity(&mut session, &handle);
-        // The chat is exported muted by TDLib at startup (explicit mute_for > 0, not a
-        // default reset). The mute coordinator has never touched it, so the authoritative
-        // per-chat notification_settings must be the source of truth.
-        let settings =
-            super::super::chat_mute::ChatNotificationSettings::parse(&serde_json::json!({
-                "use_default_mute_for": false,
-                "mute_for": 300,
-                "use_default_sound": false,
-                "sound_id": 0,
-                "use_default_show_preview": true,
-                "show_preview": true,
-                "use_default_mute_stories": true,
-                "mute_stories": false,
-                "use_default_story_sound": true,
-                "story_sound_id": 0,
-                "use_default_show_story_poster": true,
-                "show_story_poster": true,
-                "use_default_disable_pinned_message_notifications": true,
-                "disable_pinned_message_notifications": false,
-                "use_default_disable_mention_notifications": true,
-                "disable_mention_notifications": false,
-            }))
-            .expect("valid notification settings");
-        session.apply(TgEvent::Chat(ChatUpdate::Full(ChatInfo {
-            id: 5,
-            title: "Muted".to_string(),
-            unread_count: 0,
-            last_message: None,
-            order: Some(100),
-            kind: ChatKind::Private,
-            supergroup_id: None,
-            user_id: Some(5),
-            avatar: None,
-            permissions: ChatPermissions::default(),
-            message_auto_delete_time: None,
-            notification_settings: Some(settings),
-            video_chat: None,
-            positions: Vec::new(),
-        })));
-        assert!(
-            session.chat_mute.last_settings().is_none(),
-            "the mute coordinator must not have touched this chat"
-        );
-        session.apply(TgEvent::NewMessage(text_message(100, 5, false, "hi")));
-        let notices = session.take_incoming_notices();
-        assert_eq!(notices.len(), 1);
-        assert!(
-            notices[0].chat_muted,
-            "a chat muted at startup must report chat_muted=true"
-        );
-    }
-    #[test]
-    fn incoming_notice_masks_spoiler_text() {
-        let fake = FakeClient::new();
-        let handle = fake.clone();
-        let mut session =
-            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
-        establish_identity(&mut session, &handle);
-        // A message whose text contains a spoiler span: the toast body must not
-        // leak the hidden "soon" substring.
-        let mut message = text_message(100, 5, false, "see the spoiler: soon");
-        message.entities = vec![crate::telegram::rich_text::TextEntity {
-            offset_utf16: 17,
-            length_utf16: 4,
-            kind: crate::telegram::rich_text::EntityKind::Spoiler,
-        }];
-        session.apply(TgEvent::NewMessage(message));
-        let notices = session.take_incoming_notices();
-        assert_eq!(notices.len(), 1);
-        assert!(
-            !notices[0].text.contains("soon"),
-            "spoiler text must not leak into the toast body"
-        );
     }
     #[test]
     fn proxy_link_opened_never_browses_and_stages_import() {

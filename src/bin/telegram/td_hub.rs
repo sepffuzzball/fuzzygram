@@ -126,8 +126,15 @@ impl TdHub {
     /// Create one connected TDLib client on this hub. The returned client must be
     /// kept alive by its owner; dropping it unregisters it from the hub's routing
     /// table and, when it is the last client, stops the receive thread.
-    pub fn create_client(self: &Arc<Self>, config: &TdConfig) -> Result<TdClient, String> {
-        TdClient::from_hub(self, config)
+    /// Create a single TdLib client on this hub for `slot`, optionally installing a
+    /// notification tap (see [`TdClient::from_hub`]).
+    pub fn create_client(
+        self: &Arc<Self>,
+        config: &TdConfig,
+        slot: u32,
+        tap: Option<crate::telegram::notify_service::NotifyTap>,
+    ) -> Result<TdClient, String> {
+        TdClient::from_hub(self, config, slot, tap)
     }
 
     /// Stop the receive thread and wait for it to join. Called when the last
@@ -279,7 +286,7 @@ mod tests {
                 api_hash: "0123456789abcdef0123456789abcdef".to_string(),
                 db_key: "fuzzygram".to_string(),
             };
-            clients.push(hub.create_client(&config).expect("create client"));
+            clients.push(hub.create_client(&config, 0, None).expect("create client"));
         }
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut seen = [false, false];

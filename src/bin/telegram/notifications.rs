@@ -190,7 +190,10 @@ impl Notifier {
 
 /// Plays a notification sound id. The real implementation synthesizes the buffer
 /// and drives it through [`AudioOut`]; a test fake records the played ids.
-pub trait SoundPlayer {
+///
+/// `Send` so a `Box<dyn SoundPlayer>` can be moved into the background
+/// notification service thread.
+pub trait SoundPlayer: Send {
     /// Attempt to play `sound`, synthesizing it on the fly. Returns an error
     /// status on failure (an empty string means success). Errors are swallowed
     /// into the returned status; this never panics and never blocks for the

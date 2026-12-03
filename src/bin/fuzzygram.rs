@@ -25,8 +25,7 @@ use fuzzygram::{
 use telegram::accounts::{self, AccountRegistry};
 use telegram::chat_folders::ChatListId;
 use telegram::client::TdConfig;
-use telegram::desktop_notify::{DbusToasts, ToastInput, ToastSink, compose_toast};
-use telegram::filters::{FilterVerdict, Matcher};
+use telegram::filters::Matcher;
 use telegram::local_chats::{LocalChats, LocalChatsStore};
 use telegram::media_prefs::MediaPrefs;
 use telegram::message_menu::{self, MenuItemId};
@@ -35,7 +34,7 @@ use telegram::message_prefs::{
     Template, TimeFormat,
 };
 use telegram::model::AuthState;
-use telegram::notifications::{AudioSoundPlayer, NotificationPolicy, Notifier, SoundPlayer};
+use telegram::notify_service;
 use telegram::privacy_prefs::{
     FilterAction, FilterRule, FilterScope, KeywordAlert, MAX_FILTERS, MAX_KEYWORD_ALERTS,
     MAX_PATTERN_CHARS, NotificationRedaction, PrivacyPrefs,
@@ -58,6 +57,23 @@ use ui::{
 
 /// Shown at the top of every view so nobody mistakes this for a live client.
 const LOCAL_ONLY_NOTE: &str = "Local metadata only — no Telegram connection, no media playback.";
+
+/// Build the notification-service plumbing: the tap channel and the shared state,
+/// and spawn the `fznotify` worker thread. Returns the shared state and the
+/// channel sender so per-account clients can be tapped and the host can publish
+/// presence/prefs. The sink and sound player live in the shared state (the
+/// service reads them on every dispatch); tests replace them after construction.
+fn start_fznotify(
+    wake: Arc<dyn Fn() + Send + Sync>,
+) -> (Arc<notify_service::SharedState>, notify_service::NotifyTap) {
+    let (notify_tx, notify_rx) = std::sync::mpsc::channel::<(u32, notify_service::NotifyInput)>();
+    let shared = Arc::new(notify_service::SharedState::new());
+    let service = notify_service::spawn(notify_rx, shared.clone(), wake);
+    // Detach: the thread owns its sink/player and keeps processing until the
+    // channel(s) close (the last client sender dropped).
+    drop(service);
+    (shared, notify_tx)
+}
 
 // ------------------------------------------------------------------ small refs
 
@@ -1629,17 +1645,14 @@ struct TelegramApp {
     /// The base CLI config. Copied per-slot (only `session_dir` differs) so new
     /// accounts share credentials and library path.
     base_config: TdConfig,
-    /// Cross-account notification state: per-slot pending badge counts and the global
-    /// sound rate limiter. Never carries message text or sender names.
-    notifier: Notifier,
-    /// The lazily-opened notification sound player. `None` until first needed, and
-    /// stays `None` if the audio device is unavailable (play errors are swallowed,
-    /// never panicked).
-    sound_player: Option<Box<dyn SoundPlayer>>,
-    /// The lazily-created desktop toast sink. `None` until a desktop notification
-    /// is first raised, so enabling the setting never connects to D-Bus at
-    /// startup. D-Bus failures are swallowed (the worker drops them quietly).
-    toast_sink: Option<Box<dyn ToastSink>>,
+    /// Cross-account notification state, owned by the background `fznotify`
+    /// service thread: per-slot pending badge counts and the global sound rate
+    /// limiter. Never carries message text or sender names. Shared through the
+    /// service's [`notify_service::SharedState`].
+    notify_shared: Arc<notify_service::SharedState>,
+    /// The tap channel sender used to feed the notification service (one sender
+    /// end is kept here so a newly-added account can be tapped at creation).
+    notify_tx: notify_service::NotifyTap,
     /// Appearance preferences (density, bubble shape, font, wallpaper). Kept in an
     /// `Arc` so the active session can be handed a cheap clone every frame.
     appearance: Arc<AppearancePrefs>,
@@ -1870,57 +1883,61 @@ impl TelegramApp {
         // A fatal startup failure (hub/registry) is surfaced in-app so the user sees
         // a clear message instead of a silent exit; per-slot failures are non-fatal
         // and shown as a transient notice while the other accounts keep working.
-        let mut app = match Self::build(&config, wake) {
+        let mut app = match Self::build(&config, wake.clone()) {
             Ok(app) => app,
-            Err(e) => Self {
-                hub: None,
-                registry: AccountRegistry::anchored(&config.session_dir),
-                sessions: BTreeMap::new(),
-                error: Some(e),
-                tdlib_path: config.tdlib_path.clone(),
-                session_dir: config.session_dir.clone(),
-                theme: Theme::default(),
-                settings_open: false,
-                settings_nav: SettingsNav::new(),
-                presets_ui: PresetsUi::new(),
-                export_path: String::new(),
-                account_name_edit: String::new(),
-                account_color_edit: String::new(),
-                account_edit_slot: None,
-                scale: 100,
-                remove_arm: None,
-                remove_force_arm: false,
-                removing: None,
-                logout: None,
-                incarnation: 0,
-                account_notice: None,
-                notifier: Notifier::new(),
-                sound_player: None,
-                toast_sink: None,
-                appearance: Arc::new(AppearancePrefs::default()),
-                appearance_ui: AppearanceUiState::default(),
-                privacy: Arc::new(PrivacyPrefs::default()),
-                media: Arc::new(MediaPrefs::default()),
-                message_prefs: Arc::new(MessagePrefs::default()),
-                composer_ui: ComposerUiState::default(),
-                filter_editor: FilterEditorUi::default(),
-                alert_editor: AlertEditorUi::default(),
-                tray_prefs: TrayPrefs::default(),
-                tray: None,
-                window_visible: true,
-                tray_quit_requested: false,
-                was_minimized: false,
-                tray_attempted: false,
-                tray_visibility_applied: false,
-                startup_prefs: StartupPrefs::default(),
-                last_opened_per_slot: BTreeMap::new(),
-                startup_applied: HashSet::new(),
-                local_chats_seeded: HashSet::new(),
-                local_chats: LocalChatsStore::default(),
-                local_chats_path: config.session_dir.join("local_chats.json"),
-                prefs_notice: None,
-                base_config: config,
-            },
+            Err(e) => {
+                // Even on a fatal startup failure, spin up the notification
+                // service so any wired client (or a future re-add) can notify.
+                let (notify_shared, notify_tx) = start_fznotify(wake.clone());
+                Self {
+                    hub: None,
+                    registry: AccountRegistry::anchored(&config.session_dir),
+                    sessions: BTreeMap::new(),
+                    error: Some(e),
+                    tdlib_path: config.tdlib_path.clone(),
+                    session_dir: config.session_dir.clone(),
+                    theme: Theme::default(),
+                    settings_open: false,
+                    settings_nav: SettingsNav::new(),
+                    presets_ui: PresetsUi::new(),
+                    export_path: String::new(),
+                    account_name_edit: String::new(),
+                    account_color_edit: String::new(),
+                    account_edit_slot: None,
+                    scale: 100,
+                    remove_arm: None,
+                    remove_force_arm: false,
+                    removing: None,
+                    logout: None,
+                    incarnation: 0,
+                    account_notice: None,
+                    notify_shared,
+                    notify_tx,
+                    appearance: Arc::new(AppearancePrefs::default()),
+                    appearance_ui: AppearanceUiState::default(),
+                    privacy: Arc::new(PrivacyPrefs::default()),
+                    media: Arc::new(MediaPrefs::default()),
+                    message_prefs: Arc::new(MessagePrefs::default()),
+                    composer_ui: ComposerUiState::default(),
+                    filter_editor: FilterEditorUi::default(),
+                    alert_editor: AlertEditorUi::default(),
+                    tray_prefs: TrayPrefs::default(),
+                    tray: None,
+                    window_visible: true,
+                    tray_quit_requested: false,
+                    was_minimized: false,
+                    tray_attempted: false,
+                    tray_visibility_applied: false,
+                    startup_prefs: StartupPrefs::default(),
+                    last_opened_per_slot: BTreeMap::new(),
+                    startup_applied: HashSet::new(),
+                    local_chats_seeded: HashSet::new(),
+                    local_chats: LocalChatsStore::default(),
+                    local_chats_path: config.session_dir.join("local_chats.json"),
+                    prefs_notice: None,
+                    base_config: config,
+                }
+            }
         };
         app.theme = theme;
         app.scale = scale;
@@ -1953,15 +1970,19 @@ impl TelegramApp {
     /// slot without a session, so the remaining accounts can still be used.
     fn build(config: &TdConfig, wake: Arc<dyn Fn() + Send + Sync>) -> Result<Self, String> {
         let registry = AccountRegistry::load(&config.session_dir)?;
+        // Spin up the notification service first, so every account client can be
+        // tapped at construction (before any event) and the host can publish
+        // presence/prefs from the first frame.
+        let (notify_shared, notify_tx) = start_fznotify(wake.clone());
         let hub = TdHub::start(&config.tdlib_path, wake)?;
         let slots: Vec<u32> = registry.slots().iter().map(|slot| slot.id).collect();
         let mut sessions = BTreeMap::new();
         let mut account_notice = None;
         for id in slots {
-            match registry
-                .config_for(id, config)
-                .and_then(|cfg| hub.create_client(&cfg).map(|client| (cfg, client)))
-            {
+            match registry.config_for(id, config).and_then(|cfg| {
+                hub.create_client(&cfg, id, Some(notify_tx.clone()))
+                    .map(|client| (cfg, client))
+            }) {
                 Ok((cfg, client)) => {
                     sessions.insert(id, TelegramSession::new(Box::new(client), &cfg));
                 }
@@ -1993,9 +2014,8 @@ impl TelegramApp {
             logout: None,
             incarnation: 0,
             account_notice,
-            notifier: Notifier::new(),
-            sound_player: None,
-            toast_sink: None,
+            notify_shared,
+            notify_tx,
             appearance: Arc::new(AppearancePrefs::default()),
             appearance_ui: AppearanceUiState::default(),
             privacy: Arc::new(PrivacyPrefs::default()),
@@ -2070,11 +2090,12 @@ impl TelegramApp {
 
     /// Build a session for `config`. In production this creates a real client on
     /// the shared hub; the `None` hub branch only occurs in the fatal error state
-    /// or in hermetic tests.
-    fn make_session(&self, config: &TdConfig) -> Result<TelegramSession, String> {
+    /// or in hermetic tests. `slot` is the account slot the session serves and is
+    /// used to install the notification tap before any event.
+    fn make_session(&self, slot: u32, config: &TdConfig) -> Result<TelegramSession, String> {
         match &self.hub {
             Some(hub) => {
-                let client = hub.create_client(config)?;
+                let client = hub.create_client(config, slot, Some(self.notify_tx.clone()))?;
                 Ok(TelegramSession::new(Box::new(client), config))
             }
             None => self.make_test_session(config),
@@ -2137,7 +2158,7 @@ impl TelegramApp {
             label
         };
         let unread = self.total_unread(id);
-        let pending = self.notifier.pending(id) as i64;
+        let pending = notify_service::pending_badge(&self.notify_shared, id) as i64;
         let badge = unread + pending;
         if badge > 0 {
             text = format!("{text} ({badge})");
@@ -2155,7 +2176,7 @@ impl TelegramApp {
         if self.registry.set_active(id).is_ok() {
             self.remove_arm = None;
             // Viewing the account clears its pending notification badge.
-            self.notifier.clear(id);
+            notify_service::clear_badge(&self.notify_shared, id);
         }
         self.set_notice(format!("Switched to account {}.", self.account_label(id)));
         // Persist after the notice so a read-only failure can surface instead of
@@ -2176,7 +2197,7 @@ impl TelegramApp {
                 return Err(e);
             }
         };
-        match self.make_session(&cfg) {
+        match self.make_session(slot.id, &cfg) {
             Ok(session) => {
                 // A new account session is a fresh incarnation: its egui widgets must
                 // never collide with a prior one.
@@ -2400,7 +2421,7 @@ impl TelegramApp {
         // widgets by (slot, incarnation) keeps a stale proxy/form from a prior
         // incarnation out of the new one.
         self.incarnation = self.incarnation.wrapping_add(1);
-        if let Ok(session) = self.make_session(&cfg) {
+        if let Ok(session) = self.make_session(id, &cfg) {
             self.sessions.insert(id, session);
         }
         // A fresh session must resolve its own startup target once (also cleared
@@ -2446,6 +2467,11 @@ impl TelegramApp {
             ));
         }
         self.registry.remove_slot(id)?;
+        // The account is gone for good: forget its notification cache. A dead
+        // service swallows the send, so this never fails the removal.
+        let _ = self
+            .notify_tx
+            .send((id, notify_service::NotifyInput::ForgetSlot));
         self.commit_registry();
         self.removing = None;
         self.remove_arm = None;
@@ -2730,6 +2756,8 @@ impl TelegramApp {
     ) -> Self {
         let session_dir = registry.root().to_path_buf();
         let local_chats_path = session_dir.join("local_chats.json");
+        let noop_wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let (notify_shared, notify_tx) = start_fznotify(noop_wake);
         let mut app = Self {
             hub: None,
             registry,
@@ -2752,9 +2780,8 @@ impl TelegramApp {
             logout: None,
             incarnation: 0,
             account_notice: None,
-            notifier: Notifier::new(),
-            sound_player: None,
-            toast_sink: None,
+            notify_shared,
+            notify_tx,
             appearance: Arc::new(AppearancePrefs::default()),
             appearance_ui: AppearanceUiState::default(),
             privacy: Arc::new(PrivacyPrefs::default()),
@@ -2981,26 +3008,6 @@ impl TelegramApp {
         }
     }
 
-    /// Lazily open the notification sound player. Never replaces an existing player
-    /// and never panics: if the audio device is unavailable, the produced
-    /// [`AudioSoundPlayer`] stays usable (play errors are swallowed), so a failure
-    /// simply means no sound rather than a crash.
-    fn ensure_sound_player(&mut self) {
-        if self.sound_player.is_none() {
-            self.sound_player = Some(Box::new(AudioSoundPlayer::new()));
-        }
-    }
-
-    /// Lazily create the desktop toast sink. Never replaces an existing sink and
-    /// never connects to D-Bus at startup: the worker thread is only spawned once
-    /// a toast is actually shown. A missing notification daemon is swallowed by
-    /// the worker (it logs once and drops requests), so this never panics.
-    fn ensure_toast_sink(&mut self) {
-        if self.toast_sink.is_none() {
-            self.toast_sink = Some(Box::new(DbusToasts::new()));
-        }
-    }
-
     /// Advance the proxy auto-switch logic on every live session. No-op per session
     /// unless that account's auto-switch is enabled.
     fn tick_proxy_all(&mut self) {
@@ -3114,117 +3121,55 @@ impl TelegramApp {
         }
     }
 
-    /// Drain every session's incoming-message notices and run the notification policy.
-    /// Badges are recorded per-slot (shown in the switcher for other accounts) and
-    /// sounds are played through the rate-limited, lazily-opened player. No message
-    /// text or sender names are ever logged or stored here.
-    fn process_notifications(&mut self, ctx: &egui::Context) {
-        let now = Instant::now();
-        let app_focused = ctx.input(|i| i.focused);
+    /// Publish the UI-side notification state to the background `fznotify`
+    /// service: the presence snapshot, the current privacy preferences, each
+    /// registered account's mute/sound snapshot, and each session's
+    /// [`notify_service::NotifyPrefs`] (republished only when it actually
+    /// changes). The service, not this thread, runs the notification policy and
+    /// dispatches badges/sounds/toasts. Never logs message text or names.
+    /// Build the current UI presence snapshot from live `ctx` input and window
+    /// state. Shared by `publish_notify_state` and the immediate hide/show
+    /// publication so the same fields are always used.
+    fn current_presence(&self, ctx: &egui::Context) -> notify_service::UiPresence {
         let active = self.registry.active();
-        // Snapshot per-slot mute/sound prefs before borrowing any session.
-        let mut slot_prefs: std::collections::HashMap<u32, (bool, Option<String>)> =
-            std::collections::HashMap::new();
-        for slot in self.registry.slots() {
-            slot_prefs.insert(slot.id, (slot.notify_muted, slot.sound.clone()));
-        }
-        // The chat open on the active session (if any), used to suppress a badge and
-        // sound for the chat the user is currently viewing.
         let open_chat = self
             .sessions
             .get(&active)
             .and_then(TelegramSession::open_chat_id);
+        notify_service::UiPresence {
+            app_focused: ctx.input(|i| i.focused),
+            window_visible: self.window_visible,
+            minimized: ctx.input(|i| i.viewport().minimized).unwrap_or(false),
+            active_slot: active,
+            open_chat_id: open_chat,
+        }
+    }
+
+    fn publish_notify_state(&mut self, ctx: &egui::Context) {
+        let shared = Arc::clone(&self.notify_shared);
+        // Publish the presence snapshot (hidden/minimized is not focused).
+        notify_service::set_presence(&shared, self.current_presence(ctx));
+        // Publish the current privacy preferences (desktop-notification toggles,
+        // redaction policy, streamer mode). The service clones the Arc per
+        // message, so re-publishing is cheap.
+        notify_service::set_privacy(&shared, Arc::clone(&self.privacy));
+        // Publish each registered account's notification snapshot.
+        for slot in self.registry.slots() {
+            notify_service::set_slot(
+                &shared,
+                notify_service::NotifySlot {
+                    slot: slot.id,
+                    notify_muted: slot.notify_muted,
+                    sound: slot.sound.clone(),
+                },
+            );
+        }
+        // Publish each session's notification-relevant prefs, only on change.
         let slot_ids: Vec<u32> = self.sessions.keys().copied().collect();
         for slot in slot_ids {
-            let notices = self
-                .sessions
-                .get_mut(&slot)
-                .map(|session| session.take_incoming_notices())
-                .unwrap_or_default();
-            let (account_muted, account_sound) =
-                slot_prefs.get(&slot).cloned().unwrap_or((false, None));
-            let is_active_account = slot == active;
-            for notice in notices {
-                let is_open_chat = open_chat == Some(notice.chat_id);
-                // A keyword alert bypasses chat mute (unless a Hide filter suppressed
-                // it entirely), so an alerting message in a muted chat still notifies.
-                // Account mute, outgoing and the focused-open-chat suppression still
-                // apply unchanged.
-                let alert_bypasses_mute =
-                    notice.keyword_alert && notice.filter != FilterVerdict::Hide;
-                let effective_chat_muted = if alert_bypasses_mute {
-                    false
-                } else {
-                    notice.chat_muted
-                };
-                let decision = NotificationPolicy::should_notify(
-                    account_muted,
-                    effective_chat_muted,
-                    notice.is_outgoing,
-                    app_focused,
-                    is_active_account,
-                    is_open_chat,
-                );
-                // The policy suppresses sound for a muted account / muted chat / the
-                // focused open chat; a badge is additionally suppressed for a muted
-                // account and for the chat currently on screen (the user sees it).
-                let open_focused = app_focused && is_active_account && is_open_chat;
-                if decision.show_badge && !account_muted && !open_focused {
-                    self.notifier.record(slot, now);
-                }
-                if decision.play_sound {
-                    let sound = account_sound.as_deref().unwrap_or("none");
-                    // A silent ("none") slot must not reserve the global sound
-                    // cooldown, or it would swallow the next audible notice from
-                    // another account. Skip it before `allow_sound`.
-                    if sound != "none" && self.notifier.allow_sound(now) {
-                        self.ensure_sound_player();
-                        if let Some(player) = self.sound_player.as_mut() {
-                            let _ = player.play(sound);
-                        }
-                    }
-                    // Desktop toast: raised on the same policy decision as a sound
-                    // (not outgoing, chat/account not muted, not the focused open
-                    // chat). `compose_toast` applies the privacy redaction (and the
-                    // streamer-mode override) and returns None when desktop
-                    // notifications are off or streamer mode hides a locally hidden
-                    // chat. The text is redacted/escaped before it leaves this thread.
-                    //
-                    // Filter rules apply here too: a Hide verdict suppresses the toast
-                    // entirely (the badge/sound above still fire), and a Conceal verdict
-                    // replaces the toast body with the generic "Filtered message" label
-                    // so the matched text never leaks into the notification. Show leaves
-                    // the toast untouched.
-                    let toast = if notice.filter == FilterVerdict::Hide {
-                        None
-                    } else {
-                        compose_toast(
-                            &ToastInput {
-                                slot: slot.to_string(),
-                                chat_id: notice.chat_id,
-                                chat_title: notice.chat_title.clone(),
-                                sender_name: notice.sender_name.clone(),
-                                text: notice.text.clone(),
-                                chat_hidden_locally: notice.chat_hidden_locally,
-                                keyword_alert: notice.keyword_alert,
-                            },
-                            &self.privacy,
-                        )
-                        .map(|mut req| {
-                            if notice.filter == FilterVerdict::Conceal {
-                                req.body = "Filtered message".to_string();
-                            }
-                            req
-                        })
-                    };
-                    if let Some(req) = toast {
-                        self.ensure_toast_sink();
-                        if let Some(sink) = self.toast_sink.as_mut() {
-                            // Non-blocking: never stalls the UI for a daemon.
-                            sink.show(req);
-                        }
-                    }
-                }
+            if let Some(session) = self.sessions.get(&slot) {
+                let prefs = Arc::new(session.notify_prefs(&slot.to_string()));
+                notify_service::publish_prefs(&shared, slot, prefs);
             }
         }
     }
@@ -5277,11 +5222,27 @@ impl TelegramApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        // Publish the visible presence immediately so a restored window stops
+        // notifying as soon as it is shown (the next frame's regular publish
+        // reflects the OS-reported focus).
+        let mut presence = self.current_presence(ctx);
+        presence.app_focused = true;
+        presence.window_visible = true;
+        presence.minimized = false;
+        notify_service::set_presence(&self.notify_shared, presence);
     }
 
     fn hide_window(&mut self, ctx: &egui::Context) {
         self.window_visible = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        // Publish the hidden presence immediately so the service never keeps the
+        // stale "focused" snapshot (a hidden window must still notify). A hidden
+        // window is never treated as "the user is looking at it".
+        let presence = self.current_presence(ctx);
+        notify_service::set_presence(
+            &self.notify_shared,
+            notify_service::presence_after_hide(presence),
+        );
     }
 
     /// Handle the one-shot start-minimized state, close-to-tray, and minimize-to-tray.
@@ -5365,10 +5326,9 @@ impl eframe::App for TelegramApp {
         // Drain every connected account first so the switcher badges and the active
         // chat view are never stale, and so background accounts keep correlating.
         self.poll_accounts();
-        // Advance proxy auto-switch, run the notification policy over any incoming
-        // notices, and surface proxy settings if a proxy/socks link was just staged.
+        // Advance proxy auto-switch and surface proxy settings if a proxy/socks
+        // link was just staged.
         self.tick_proxy_all();
-        self.process_notifications(ctx);
         self.check_open_proxy_settings();
         // Give every session the list of other signed-in accounts it may copy packs to, then
         // dispatch any copy intents before the session UI runs so the target's preview is
@@ -5383,6 +5343,11 @@ impl eframe::App for TelegramApp {
         self.sync_local_chats();
         self.handle_tray(ctx);
         self.handle_window_commands(ctx);
+        // Publish the UI notification state AFTER window commands so a frame that
+        // hides, minimizes or shows the window publishes the post-command presence
+        // (the service never keeps a stale "focused" snapshot). The service runs
+        // the policy and dispatches badges/sounds/toasts off the UI thread.
+        self.publish_notify_state(ctx);
 
         let width = ctx.content_rect().width();
         let narrow = width < 720.0;
@@ -6200,7 +6165,9 @@ mod tests {
         }
     }
 
-    /// Enqueue an incoming message for `slot` and run the host's notification lane.
+    /// Enqueue an incoming message for `slot`, publish the current UI notification
+    /// state, and feed the background notification service so it runs the policy
+    /// (badges/sounds/toasts) off the UI thread.
     fn deliver_notice(
         app: &mut TelegramApp,
         handles: &BTreeMap<u32, super::test_client::FakeClient>,
@@ -6209,9 +6176,60 @@ mod tests {
         is_outgoing: bool,
         ctx: &egui::Context,
     ) {
-        handles[&slot].push(TgEvent::NewMessage(test_message(chat_id, is_outgoing)));
+        let event = TgEvent::NewMessage(test_message(chat_id, is_outgoing));
+        handles[&slot].push(event.clone());
         app.sessions.get_mut(&slot).unwrap().poll();
-        app.process_notifications(ctx);
+        // Publish the same UI state the real update loop would, then send the input
+        // through the tap channel. The service (not this thread) decides and
+        // dispatches, exactly as in production.
+        app.publish_notify_state(ctx);
+        feed_service(app, slot, &event);
+    }
+
+    /// Feed a single [`TgEvent`] to the background service through the app's tap
+    /// channel and wait for it to be processed. No-op (and no wait) when the event
+    /// carries nothing the notification lane needs.
+    fn feed_service(app: &mut TelegramApp, slot: u32, event: &TgEvent) {
+        let before = crate::telegram::notify_service::processed(&app.notify_shared);
+        if let Some(input) = crate::telegram::notify_service::notify_input(event) {
+            let _ = app.notify_tx.send((slot, input));
+            crate::telegram::notify_service::wait_processed(
+                &app.notify_shared,
+                before + 1,
+                std::time::Duration::from_millis(2000),
+            );
+        }
+    }
+
+    /// The recorded toast requests currently held by the shared recording sink.
+    fn recorded_toasts(app: &TelegramApp) -> Vec<crate::telegram::desktop_notify::ToastRequest> {
+        let guard = app
+            .notify_shared
+            .sink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rec = guard
+            .as_ref()
+            .as_any()
+            .downcast_ref::<RecordingToasts>()
+            .expect("recording sink");
+        rec.0.clone()
+    }
+
+    /// Install a recording toast sink (no D-Bus) into the shared service state.
+    fn install_recording_toasts(app: &mut TelegramApp) {
+        *app.notify_shared
+            .sink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Box::new(RecordingToasts::default());
+    }
+
+    /// Install a fake sound player into the shared service state.
+    fn install_fake_player(app: &mut TelegramApp, player: FakeSoundPlayer) {
+        *app.notify_shared
+            .player
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Box::new(player);
     }
 
     #[test]
@@ -6222,11 +6240,15 @@ mod tests {
         app.registry.set_sound(1, Some("chime")).unwrap();
         let player = FakeSoundPlayer::default();
         let played = Arc::clone(&player.played);
-        app.sound_player = Some(Box::new(player));
+        install_fake_player(&mut app, player);
         let ctx = egui::Context::default();
         // A muted account must suppress both the badge and the sound.
         deliver_notice(&mut app, &handles, 1, 10, false, &ctx);
-        assert_eq!(app.notifier.pending(1), 0, "muted account must not badge");
+        assert_eq!(
+            crate::telegram::notify_service::pending_badge(&app.notify_shared, 1),
+            0,
+            "muted account must not badge"
+        );
         assert!(
             played.lock().unwrap().is_empty(),
             "muted account must not sound"
@@ -6239,43 +6261,52 @@ mod tests {
         let (mut app, handles) = test_app_with_slots(&temp, 1); // slots 0, 1
         // Enable desktop notifications and install a recording sink (no D-Bus).
         Arc::make_mut(&mut app.privacy).desktop_notifications = true;
-        app.toast_sink = Some(Box::new(RecordingToasts::default()));
+        install_recording_toasts(&mut app);
         // Mute the active account so an incoming message there stays silent.
         app.registry.set_notify_muted(0, true).unwrap();
         let ctx = egui::Context::default();
         // A muted account must raise no toast.
         deliver_notice(&mut app, &handles, 0, 10, false, &ctx);
-        let rec = app
-            .toast_sink
-            .as_ref()
-            .unwrap()
-            .as_any()
-            .downcast_ref::<RecordingToasts>()
-            .expect("recording sink");
-        assert_eq!(rec.len(), 0, "muted account must not toast");
+        assert_eq!(
+            recorded_toasts(&app).len(),
+            0,
+            "muted account must not toast"
+        );
         // An unmuted account must raise exactly one toast, coalesce-keyed by slot/chat.
         deliver_notice(&mut app, &handles, 1, 20, false, &ctx);
-        let rec = app
-            .toast_sink
-            .as_ref()
-            .unwrap()
-            .as_any()
-            .downcast_ref::<RecordingToasts>()
-            .expect("recording sink");
-        assert_eq!(rec.len(), 1, "unmuted account must toast exactly once");
-        assert_eq!(rec.0[0].key, "1:20");
+        assert_eq!(
+            recorded_toasts(&app).len(),
+            1,
+            "unmuted account must toast exactly once"
+        );
+        assert_eq!(recorded_toasts(&app)[0].key, "1:20");
         // A second message in the same chat raises a second (replacing) toast, not a
         // stack; the key stays the same.
         deliver_notice(&mut app, &handles, 1, 20, false, &ctx);
-        let rec = app
-            .toast_sink
-            .as_ref()
-            .unwrap()
-            .as_any()
-            .downcast_ref::<RecordingToasts>()
-            .expect("recording sink");
-        assert_eq!(rec.len(), 2, "each message yields one request");
-        assert_eq!(rec.0[1].key, "1:20");
+        assert_eq!(
+            recorded_toasts(&app).len(),
+            2,
+            "each message yields one request"
+        );
+        assert_eq!(recorded_toasts(&app)[1].key, "1:20");
+    }
+
+    #[test]
+    fn notify_exactly_one_toast_per_message() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, handles) = test_app_with_slots(&temp, 1); // slot 0
+        Arc::make_mut(&mut app.privacy).desktop_notifications = true;
+        install_recording_toasts(&mut app);
+        let ctx = egui::Context::default();
+        // The session applies the NewMessage AND the service is fed exactly once
+        // through the tap channel: the app-level path must raise exactly one
+        // toast, never a duplicate.
+        deliver_notice(&mut app, &handles, 0, 10, false, &ctx);
+        assert_eq!(
+            recorded_toasts(&app).len(),
+            1,
+            "one message must raise exactly one toast"
+        );
     }
 
     #[test]
@@ -6297,7 +6328,7 @@ mod tests {
             ..Default::default()
         };
         app.privacy = Arc::new(prefs);
-        app.toast_sink = Some(Box::new(RecordingToasts::default()));
+        install_recording_toasts(&mut app);
         // Propagate the filter rules to the session so the Hide verdict is computed
         // when the notice is queued.
         let session = app.sessions.get_mut(&0).unwrap();
@@ -6306,15 +6337,8 @@ mod tests {
         session.set_message_prefs(app.message_prefs.clone());
         let ctx = egui::Context::default();
         deliver_notice(&mut app, &handles, 0, 10, false, &ctx);
-        let rec = app
-            .toast_sink
-            .as_ref()
-            .unwrap()
-            .as_any()
-            .downcast_ref::<RecordingToasts>()
-            .expect("recording sink");
         assert_eq!(
-            rec.len(),
+            recorded_toasts(&app).len(),
             0,
             "a Hide verdict must suppress the desktop toast"
         );
@@ -6340,27 +6364,21 @@ mod tests {
             ..Default::default()
         };
         app.privacy = Arc::new(prefs);
-        app.toast_sink = Some(Box::new(RecordingToasts::default()));
+        install_recording_toasts(&mut app);
         let session = app.sessions.get_mut(&0).unwrap();
         session.set_privacy(app.privacy.clone());
         session.set_media_prefs(app.media.clone());
         session.set_message_prefs(app.message_prefs.clone());
         let ctx = egui::Context::default();
         deliver_notice(&mut app, &handles, 0, 10, false, &ctx);
-        let rec = app
-            .toast_sink
-            .as_ref()
-            .unwrap()
-            .as_any()
-            .downcast_ref::<RecordingToasts>()
-            .expect("recording sink");
+        let rec = recorded_toasts(&app);
         assert_eq!(
             rec.len(),
             1,
             "a Conceal verdict must raise exactly one toast"
         );
         assert_eq!(
-            rec.0[0].body, "Filtered message",
+            rec[0].body, "Filtered message",
             "a Conceal verdict must not leak the matched text into the toast"
         );
     }
@@ -6389,13 +6407,16 @@ mod tests {
     }
 
     /// Queue a chat that TDLib reports as muted into `slot`'s session, so a notice for
-    /// that chat reports `chat_muted = true` while the account stays unmuted.
+    /// that chat reports `chat_muted = true` while the account stays unmuted. Also
+    /// feed the chat to the background service so its cache knows the title and mute
+    /// settings before any message for that chat is decided.
     fn push_muted_chat(
+        app: &mut TelegramApp,
         handles: &BTreeMap<u32, super::test_client::FakeClient>,
         slot: u32,
         chat_id: i64,
     ) {
-        handles[&slot].push(TgEvent::Chat(ChatUpdate::Full(ChatInfo {
+        let event = TgEvent::Chat(ChatUpdate::Full(ChatInfo {
             id: chat_id,
             title: "Project Alpha".to_string(),
             unread_count: 0,
@@ -6410,7 +6431,10 @@ mod tests {
             notification_settings: Some(muted_chat_settings()),
             video_chat: None,
             positions: Vec::new(),
-        })));
+        }));
+        handles[&slot].push(event.clone());
+        app.sessions.get_mut(&slot).unwrap().poll();
+        feed_service(app, slot, &event);
     }
 
     #[test]
@@ -6431,7 +6455,7 @@ mod tests {
             ..Default::default()
         };
         app.privacy = Arc::new(prefs);
-        app.toast_sink = Some(Box::new(RecordingToasts::default()));
+        install_recording_toasts(&mut app);
         // Propagate the alert and filter rules to the session so the match/verdict is
         // computed when the notice is queued.
         let session = app.sessions.get_mut(&0).unwrap();
@@ -6441,37 +6465,29 @@ mod tests {
         let ctx = egui::Context::default();
         // The chat is TDLib-muted, so an ordinary message would not notify. A matching
         // keyword alert must bypass the chat mute (but not account mute or Hide).
-        push_muted_chat(&handles, 0, 10);
+        push_muted_chat(&mut app, &handles, 0, 10);
         deliver_notice(&mut app, &handles, 0, 10, false, &ctx);
-        let rec = app
-            .toast_sink
-            .as_ref()
-            .unwrap()
-            .as_any()
-            .downcast_ref::<RecordingToasts>()
-            .expect("recording sink");
+        let rec = recorded_toasts(&app);
         assert_eq!(
             rec.len(),
             1,
             "a keyword alert in a muted chat must raise exactly one toast"
         );
         assert_eq!(
-            rec.0[0].summary, "Keyword alert: Project Alpha",
+            rec[0].summary, "Keyword alert: Project Alpha",
             "the toast must be labelled as a keyword alert"
         );
-        assert_eq!(rec.0[0].body, "hi");
-        assert_eq!(app.notifier.pending(0), 1, "a keyword alert must badge");
+        assert_eq!(rec[0].body, "hi");
+        assert_eq!(
+            crate::telegram::notify_service::pending_badge(&app.notify_shared, 0),
+            1,
+            "a keyword alert must badge"
+        );
         // A second matching message in the same chat raises a replacing toast (same key).
         deliver_notice(&mut app, &handles, 0, 10, false, &ctx);
-        let rec = app
-            .toast_sink
-            .as_ref()
-            .unwrap()
-            .as_any()
-            .downcast_ref::<RecordingToasts>()
-            .expect("recording sink");
+        let rec = recorded_toasts(&app);
         assert_eq!(rec.len(), 2);
-        assert_eq!(rec.0[1].key, "0:10");
+        assert_eq!(rec[1].key, "0:10");
     }
 
     #[test]
@@ -6493,30 +6509,23 @@ mod tests {
             ..Default::default()
         };
         app.privacy = Arc::new(prefs);
-        app.toast_sink = Some(Box::new(RecordingToasts::default()));
+        install_recording_toasts(&mut app);
         let session = app.sessions.get_mut(&0).unwrap();
         session.set_privacy(app.privacy.clone());
         session.set_media_prefs(app.media.clone());
         session.set_message_prefs(app.message_prefs.clone());
         let ctx = egui::Context::default();
-        push_muted_chat(&handles, 0, 10);
+        push_muted_chat(&mut app, &handles, 0, 10);
         deliver_notice(&mut app, &handles, 0, 10, false, &ctx);
-        let rec = app
-            .toast_sink
-            .as_ref()
-            .unwrap()
-            .as_any()
-            .downcast_ref::<RecordingToasts>()
-            .expect("recording sink");
         assert_eq!(
-            rec.len(),
+            recorded_toasts(&app).len(),
             0,
             "a non-matching message in a muted chat must not toast"
         );
         // Chat mute suppresses only the sound/toast, never the unread badge for an
         // incoming message (only an account mute suppresses the badge).
         assert_eq!(
-            app.notifier.pending(0),
+            crate::telegram::notify_service::pending_badge(&app.notify_shared, 0),
             1,
             "a muted chat still badges an incoming message"
         );
@@ -6550,23 +6559,16 @@ mod tests {
             ..Default::default()
         };
         app.privacy = Arc::new(prefs);
-        app.toast_sink = Some(Box::new(RecordingToasts::default()));
+        install_recording_toasts(&mut app);
         let session = app.sessions.get_mut(&0).unwrap();
         session.set_privacy(app.privacy.clone());
         session.set_media_prefs(app.media.clone());
         session.set_message_prefs(app.message_prefs.clone());
         let ctx = egui::Context::default();
-        push_muted_chat(&handles, 0, 10);
+        push_muted_chat(&mut app, &handles, 0, 10);
         deliver_notice(&mut app, &handles, 0, 10, false, &ctx);
-        let rec = app
-            .toast_sink
-            .as_ref()
-            .unwrap()
-            .as_any()
-            .downcast_ref::<RecordingToasts>()
-            .expect("recording sink");
         assert_eq!(
-            rec.len(),
+            recorded_toasts(&app).len(),
             0,
             "a Hide verdict plus a muted chat must suppress the keyword-alert toast"
         );
@@ -6574,7 +6576,7 @@ mod tests {
         // and toast), so the alert does not cause an extra badge beyond the incoming
         // message's own.
         assert_eq!(
-            app.notifier.pending(0),
+            crate::telegram::notify_service::pending_badge(&app.notify_shared, 0),
             1,
             "a muted chat still badges an incoming (hidden) message"
         );
@@ -6600,26 +6602,22 @@ mod tests {
             ..Default::default()
         };
         app.privacy = Arc::new(prefs);
-        app.toast_sink = Some(Box::new(RecordingToasts::default()));
+        install_recording_toasts(&mut app);
         let session = app.sessions.get_mut(&0).unwrap();
         session.set_privacy(app.privacy.clone());
         session.set_media_prefs(app.media.clone());
         session.set_message_prefs(app.message_prefs.clone());
         let ctx = egui::Context::default();
         deliver_notice(&mut app, &handles, 0, 10, false, &ctx);
-        let rec = app
-            .toast_sink
-            .as_ref()
-            .unwrap()
-            .as_any()
-            .downcast_ref::<RecordingToasts>()
-            .expect("recording sink");
         assert_eq!(
-            rec.len(),
+            recorded_toasts(&app).len(),
             0,
             "a matching keyword alert must not bypass an account mute"
         );
-        assert_eq!(app.notifier.pending(0), 0);
+        assert_eq!(
+            crate::telegram::notify_service::pending_badge(&app.notify_shared, 0),
+            0
+        );
     }
 
     #[test]
@@ -6629,13 +6627,17 @@ mod tests {
         app.sessions.get_mut(&0).unwrap().selected_chat = Some(10);
         let player = FakeSoundPlayer::default();
         let played = Arc::clone(&player.played);
-        app.sound_player = Some(Box::new(player));
+        install_fake_player(&mut app, player);
         let ctx = egui::Context::default();
         ctx.input_mut(|input| input.focused = true);
         // A message in the chat that is currently open and focused is already visible:
         // no badge and no sound.
         deliver_notice(&mut app, &handles, 0, 10, false, &ctx);
-        assert_eq!(app.notifier.pending(0), 0, "open chat must not badge");
+        assert_eq!(
+            crate::telegram::notify_service::pending_badge(&app.notify_shared, 0),
+            0,
+            "open chat must not badge"
+        );
         assert!(
             played.lock().unwrap().is_empty(),
             "open chat must not sound"
@@ -6650,16 +6652,24 @@ mod tests {
         app.registry.set_sound(1, Some("chime")).unwrap();
         let player = FakeSoundPlayer::default();
         let played = Arc::clone(&player.played);
-        app.sound_player = Some(Box::new(player));
+        install_fake_player(&mut app, player);
         let ctx = egui::Context::default();
         // An inactive account's message is not yet visible: it must badge and sound.
         deliver_notice(&mut app, &handles, 1, 10, false, &ctx);
-        assert_eq!(app.notifier.pending(1), 1, "inactive account must badge");
+        assert_eq!(
+            crate::telegram::notify_service::pending_badge(&app.notify_shared, 1),
+            1,
+            "inactive account must badge"
+        );
         assert_eq!(played.lock().unwrap().as_slice(), &["chime".to_string()]);
         // Switching to that account views it, clearing its pending badge.
         app.switch_account(1);
         assert_eq!(app.registry.active(), 1);
-        assert_eq!(app.notifier.pending(1), 0, "switch must clear the badge");
+        assert_eq!(
+            crate::telegram::notify_service::pending_badge(&app.notify_shared, 1),
+            0,
+            "switch must clear the badge"
+        );
     }
 
     /// A read-only snapshot that only sets the global theme (leaving account and
@@ -6818,7 +6828,7 @@ mod tests {
         app.registry.set_sound(1, Some("chime")).unwrap();
         let player = FakeSoundPlayer::default();
         let played = Arc::clone(&player.played);
-        app.sound_player = Some(Box::new(player));
+        install_fake_player(&mut app, player);
         let ctx = egui::Context::default();
         // The silent notice must not reserve the global cooldown, so the audible
         // notice from the other account still plays immediately.

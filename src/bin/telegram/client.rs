@@ -17,6 +17,8 @@ use serde_json::{Value, json};
 
 use crate::telegram::base64;
 use crate::telegram::model::{AuthState, ReplyTarget, TgEvent};
+use crate::telegram::notify_service::NotifyTap;
+use crate::telegram::notify_service::notify_input;
 use crate::telegram::parse::parse_update;
 use crate::telegram::raw::TdJson;
 use crate::telegram::td_hub::TdHub;
@@ -333,14 +335,23 @@ impl TdClient {
     ) -> Result<Self, String> {
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
         let hub = TdHub::start(&config.tdlib_path, wake)?;
-        hub.create_client(config)
+        hub.create_client(config, 0, None)
     }
 
     /// Build a client that shares `hub`'s transport. This is the real construction
     /// path used by [`TdHub::create_client`]; it prepares the per-account database
     /// and files directories, derives the `setTdlibParameters` payload, obtains a
     /// client id, registers its event route, and spawns the per-client worker.
-    pub(crate) fn from_hub(hub: &Arc<TdHub>, config: &TdConfig) -> Result<Self, String> {
+    ///
+    /// `slot` is the account slot this client serves; `tap`, when present, is the
+    /// notification tap installed **before** any event can arrive (so the worker
+    /// never misses an update that should notify, even before the UI runs).
+    pub(crate) fn from_hub(
+        hub: &Arc<TdHub>,
+        config: &TdConfig,
+        slot: u32,
+        tap: Option<NotifyTap>,
+    ) -> Result<Self, String> {
         if config.db_key.is_empty() {
             return Err("A nonempty local TDLib database key is required.".into());
         }
@@ -374,9 +385,14 @@ impl TdClient {
 
         let (ev_tx, ev_rx) = channel();
         let wake = hub.wake();
+        let worker_tap = tap.clone();
         let worker = thread::Builder::new()
             .name("tdlib".to_string())
-            .spawn(move || worker_loop(json, client_id, cmd_rx, raw_rx, ev_tx, parameters, wake))
+            .spawn(move || {
+                worker_loop(
+                    json, client_id, cmd_rx, raw_rx, ev_tx, parameters, wake, slot, worker_tap,
+                )
+            })
             .map_err(|e| e.to_string())?;
         Ok(Self {
             cmd_tx,
@@ -432,6 +448,7 @@ impl TgClient for TdClient {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn worker_loop(
     json: &TdJson,
     client: i32,
@@ -440,6 +457,8 @@ fn worker_loop(
     tx: Sender<TgEvent>,
     parameters: String,
     wake: Arc<dyn Fn() + Send + Sync>,
+    slot: u32,
+    tap: Option<NotifyTap>,
 ) {
     // Updates only start after the first request.
     json.send(client, r#"{"@type":"getAuthorizationState"}"#);
@@ -449,7 +468,7 @@ fn worker_loop(
             Ok(Cmd::Json(request)) => json.send(client, &request),
             Err(TryRecvError::Empty) => {}
             Ok(Cmd::Shutdown) | Err(TryRecvError::Disconnected) => {
-                graceful_close(json, client, &raw_rx, &tx);
+                graceful_close(json, client, &raw_rx, &tx, slot, tap.as_ref());
                 break;
             }
         }
@@ -506,6 +525,14 @@ fn worker_loop(
                 json.send(client, &parameters);
             }
             let closed = matches!(ev, TgEvent::Auth(AuthState::Closed, _));
+            // Feed the notification service from the worker thread, after parse and
+            // before the event leaves for the UI. A dead service never blocks or
+            // panics the worker: the send is non-blocking and the result is dropped.
+            if let Some(tap) = tap.as_ref()
+                && let Some(input) = notify_input(&ev)
+            {
+                let _ = tap.send((slot, input));
+            }
             let _ = tx.send(ev);
             wake();
             if closed {
@@ -515,7 +542,14 @@ fn worker_loop(
     }
 }
 
-fn graceful_close(json: &TdJson, client: i32, raw_rx: &Receiver<String>, tx: &Sender<TgEvent>) {
+fn graceful_close(
+    json: &TdJson,
+    client: i32,
+    raw_rx: &Receiver<String>,
+    tx: &Sender<TgEvent>,
+    slot: u32,
+    tap: Option<&NotifyTap>,
+) {
     json.send(client, r#"{"@type":"close"}"#);
     let deadline = Instant::now() + Duration::from_millis(2000);
     while Instant::now() < deadline {
@@ -523,6 +557,11 @@ fn graceful_close(json: &TdJson, client: i32, raw_rx: &Receiver<String>, tx: &Se
             Ok(raw) => {
                 if let Some(ev) = parse_update(&raw) {
                     let closed = matches!(ev, TgEvent::Auth(AuthState::Closed, _));
+                    if let Some(tap) = tap
+                        && let Some(input) = notify_input(&ev)
+                    {
+                        let _ = tap.send((slot, input));
+                    }
                     let _ = tx.send(ev);
                     if closed {
                         break;

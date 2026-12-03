@@ -184,6 +184,9 @@ pub mod msg_time;
 pub mod network_stats;
 /// Per-account desktop notifications: mute and sound.
 pub mod notifications;
+/// Background notification service (`fznotify`) that decides and dispatches
+/// notifications off the UI thread.
+pub mod notify_service;
 /// Runtime-loaded NTgCalls media engine (v3.0.7, LGPL-3.0) for 1:1 and group
 /// calls. Loaded from `FUZZYGRAM_NTGCALLS` via libloading like `raw` loads
 /// libtdjson; not wired into the UI yet - the spike only proves it loads and
