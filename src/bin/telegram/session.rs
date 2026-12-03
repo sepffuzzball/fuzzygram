@@ -3638,6 +3638,24 @@ pub struct TelegramSession {
     /// `@extra` tokens issued for the current call, so a stale reply/error is only
     /// acted on when it belongs to a live call. Cleared on teardown.
     call_extras: HashSet<String>,
+    /// Whether the current call is a video call. This is the source of truth for the
+    /// `discardCall.is_video` field (it must survive the times a discard fires while the
+    /// lifecycle is already `Idle`, e.g. an engine-load failure on an incoming call). The
+    /// lifecycle's own `is_video` is used for UI rendering. Cleared on call teardown.
+    call_is_video: bool,
+    /// Whether the local camera is currently capturing. This reflects the engine-confirmed
+    /// state (it only flips on `CommandDone(SetCamera)`, never optimistically). Cleared on
+    /// call teardown.
+    call_camera_on: bool,
+    /// A non-fatal reason the camera is off (set when `SetCamera` fails), shown as
+    /// "Camera unavailable". `None` when the camera is on or no failure has occurred. The
+    /// call continues; the camera state only flips again on a later `CommandDone`.
+    call_camera_off_reason: Option<String>,
+    /// The egui texture holding the most recent decoded remote (peer) video frame. Updated
+    /// once per source per new frame from the engine mailbox; cleared on call teardown.
+    call_remote_tex: Option<egui::TextureHandle>,
+    /// The egui texture holding the most recent self-camera capture frame (the local preview).
+    call_self_tex: Option<egui::TextureHandle>,
 }
 /// Whether the session can currently accept media into the composer drop target
 /// (authenticated + a writable chat is selected).
@@ -4057,6 +4075,11 @@ impl TelegramSession {
             call_cmd_pending: Vec::new(),
             call_cmd_deadline: None,
             call_extras: HashSet::new(),
+            call_is_video: false,
+            call_camera_on: false,
+            call_camera_off_reason: None,
+            call_remote_tex: None,
+            call_self_tex: None,
         }
     }
     /// Set the resolved visual palette used by the chat UI (called each frame by the shell).
@@ -11104,6 +11127,14 @@ impl TelegramSession {
         )
     }
 
+    /// The "Video call" button is shown exactly when the voice "Call" button is: both are
+    /// hidden (never disabled) for anything that is not an eligible private non-bot chat,
+    /// never Saved Messages, never while a call is active, and only when the NTgCalls path
+    /// exists. `start_call(user_id, true)` is enqueued only on an actual click.
+    fn video_call_button_visible(&self, chat_id: i64) -> bool {
+        self.call_button_eligible(chat_id)
+    }
+
     /// The peer's display name for a call window. Never logs the id.
     fn call_peer_name(&self, peer: i64) -> String {
         self.state
@@ -11155,12 +11186,21 @@ impl TelegramSession {
 
     /// Send a `discardCall` for `call_id`. `is_disconnected` matches the caller's intent
     /// (true on auth loss/account switch, false on a plain hang-up); `duration` is the
-    /// established call time (0 when the transport never came up). `is_video` is always
-    /// false for this 1:1 voice lane and `connection_id` is 0 (NTgCalls does not surface one).
+    /// established call time (0 when the transport never came up). `is_video` is taken from
+    /// the session's `call_is_video` source of truth (it must remain correct even when this
+    /// fires while the lifecycle is already `Idle`) and `connection_id` is 0 (NTgCalls does
+    /// not surface one).
     fn send_discard(&mut self, call_id: i32, is_disconnected: bool, duration: i64) {
         let extra = self.fresh_call_extra();
-        let request =
-            calls::discard_call_request(call_id, is_disconnected, duration, false, 0, "", &extra);
+        let request = calls::discard_call_request(
+            call_id,
+            is_disconnected,
+            duration,
+            self.call_is_video,
+            0,
+            "",
+            &extra,
+        );
         self.client.send(request);
     }
 
@@ -11184,10 +11224,16 @@ impl TelegramSession {
             self.call_pending_discard = Some((is_disconnected, pending_extra, peer));
         }
         if self.call_outgoing_extra.as_deref() == Some(extra)
-            && let calls::Lifecycle::Dialing { peer, call_id: 0 } = self.calls.lifecycle().clone()
+            && let calls::Lifecycle::Dialing {
+                peer, call_id: 0, ..
+            } = self.calls.lifecycle().clone()
         {
-            self.calls
-                .set_lifecycle(calls::Lifecycle::Dialing { peer, call_id: id });
+            let is_video = self.call_is_video;
+            self.calls.set_lifecycle(calls::Lifecycle::Dialing {
+                peer,
+                call_id: id,
+                is_video,
+            });
             self.call_active_id = Some(id);
         }
     }
@@ -11203,6 +11249,15 @@ impl TelegramSession {
         self.call_cmd_pending.clear();
         self.call_cmd_deadline = None;
         self.call_extras.clear();
+        // Clear all per-call video state so a stale frame/texture/camera flag from a finished
+        // call can never leak into a future one. `call_is_video` is deliberately NOT reset
+        // here: a deferred `discardCall` (a hang-up/account-switch while the id was still
+        // unknown) may be sent only later, and it must still carry the video flag of the call
+        // that ended. It is overwritten at the start of every new call before any use.
+        self.call_camera_on = false;
+        self.call_camera_off_reason = None;
+        self.call_remote_tex = None;
+        self.call_self_tex = None;
     }
 
     /// Remove `op` from the outstanding-command set, clearing the guard when none remain.
@@ -11217,30 +11272,47 @@ impl TelegramSession {
         }
     }
 
-    /// A worker confirmed an engine command. Mute state is only applied on the confirmed
-    /// outcome, never optimistically.
+    /// A worker confirmed an engine command. Mute and camera state are only applied on the
+    /// confirmed outcome, never optimistically (so a camera toggle never flips the UI to a
+    /// state the engine has not actually entered).
     fn on_call_command_done(&mut self, op: calls::CallOp) {
         self.clear_call_cmd(op);
-        if let calls::CallOp::SetMute { muted } = op
-            && matches!(self.calls.lifecycle(), calls::Lifecycle::Live { .. })
-        {
-            self.calls.set_muted(muted);
+        match op {
+            calls::CallOp::SetMute { muted } => {
+                if matches!(self.calls.lifecycle(), calls::Lifecycle::Live { .. }) {
+                    self.calls.set_muted(muted);
+                }
+            }
+            calls::CallOp::SetCamera { on } => {
+                self.call_camera_on = on;
+                self.call_camera_off_reason = None;
+            }
+            _ => {}
         }
     }
 
-    /// A worker reported an engine command failure: fail the call (never leaves it stuck).
+    /// A worker reported an engine command failure. A `SetCamera` failure is non-fatal: the
+    /// camera is treated as off, the "Camera unavailable" hint is shown, and the call
+    /// continues (the camera state only flips again on a later `CommandDone`). Any other
+    /// command failure ends the call (never leaves it stuck).
     fn on_call_command_failed(&mut self, op: calls::CallOp) {
         self.clear_call_cmd(op);
+        if let calls::CallOp::SetCamera { on: _ } = op {
+            self.call_camera_on = false;
+            self.call_camera_off_reason = Some("Camera unavailable".to_string());
+            return;
+        }
         if self.calls.is_active() {
             self.fail_call();
         }
     }
 
     /// Start an outgoing call to `peer` (a private non-bot chat). Loads the engine lazily,
-    /// builds+ sends `createCall`, and enters the Dialing lifecycle. Never blocks the UI
-    /// thread (the engine runs on its own worker). Does nothing when unavailable or when a
-    /// call is already active.
-    fn start_call(&mut self, peer: i64) {
+    /// builds+ sends `createCall` (with `is_video`), and enters the Dialing lifecycle. The
+    /// local camera starts on only for a video call when a camera device exists. Never blocks
+    /// the UI thread (the engine runs on its own worker). Does nothing when unavailable or
+    /// when a call is already active.
+    fn start_call(&mut self, peer: i64, is_video: bool) {
         if !self.calls.available() || self.calls.is_active() {
             return;
         }
@@ -11250,23 +11322,72 @@ impl TelegramSession {
             self.calls_unavailable_notice(None);
             return;
         }
+        self.call_is_video = is_video;
+        self.call_camera_off_reason = None;
+        let camera_available = self
+            .calls
+            .engine()
+            .map(|e| e.camera_available())
+            .unwrap_or(false);
+        // The camera only comes on for a VIDEO call (never for voice) and only when a
+        // camera device exists. The "Accept" path passes `true` as with_video, so this
+        // `&& is_video` guard is what stops a voice call from enabling the camera.
+        self.call_camera_on = is_video && camera_available;
+        // A video call started with the camera requested but no device configured still
+        // proceeds; surface the one-time notice and leave the camera off rather than fail.
+        if is_video && !camera_available {
+            self.call_camera_off_reason = Some("Camera unavailable".to_string());
+            self.set_forward_notice("Camera unavailable");
+        }
         let versions = self.calls.library_versions();
         let extra = self.fresh_call_extra();
         self.call_outgoing_extra = Some(extra.clone());
-        let request = calls::create_call_request(peer, &versions, false, &extra);
+        let request = calls::create_call_request(peer, &versions, is_video, &extra);
         self.client.send(request);
-        self.calls
-            .set_lifecycle(calls::Lifecycle::Dialing { peer, call_id: 0 });
+        self.calls.set_lifecycle(calls::Lifecycle::Dialing {
+            peer,
+            call_id: 0,
+            is_video,
+        });
     }
 
     /// The user accepted an incoming call: send `acceptCall` and enter the Connecting
-    /// lifecycle. The engine transport is driven on `callStateReady`.
-    fn accept_call(&mut self, peer: i64, call_id: i32) {
+    /// lifecycle. `with_video` is false when the user chose "Accept without video" (the call
+    /// is still a video call and remote video is received, but the local camera stays off).
+    /// The engine transport is driven on `callStateReady`.
+    fn accept_call(&mut self, peer: i64, call_id: i32, with_video: bool) {
+        // Whether the incoming call is a video call comes from the authoritative `updateCall`
+        // that opened the Incoming lifecycle; a voice call is never framed as video.
+        let is_video = match self.calls.lifecycle() {
+            calls::Lifecycle::Incoming {
+                is_video: video, ..
+            } => *video,
+            _ => with_video,
+        };
+        // Recorded before `ensure_engine` so an engine-load failure (which discards the
+        // incoming call) still carries the correct video flag.
+        self.call_is_video = is_video;
         if !self.calls.ensure_engine() {
             // An incoming call cannot run without media: discard it so it stops ringing,
             // latch unavailable, and tell the user.
             self.calls_unavailable_notice(Some(call_id));
             return;
+        }
+        self.call_camera_off_reason = None;
+        let camera_available = self
+            .calls
+            .engine()
+            .map(|e| e.camera_available())
+            .unwrap_or(false);
+        // The camera only comes on when the call is a video call AND the user accepted with
+        // video. A voice "Accept" passes `with_video = true`, so the `&& is_video` guard is
+        // what keeps a voice call from enabling the camera.
+        self.call_camera_on = is_video && with_video && camera_available;
+        // "Accept without video" leaves the camera off, as does a video call with no device.
+        // The latter still proceeds; surface the one-time notice instead of failing.
+        if is_video && with_video && !camera_available {
+            self.call_camera_off_reason = Some("Camera unavailable".to_string());
+            self.set_forward_notice("Camera unavailable");
         }
         let versions = self.calls.library_versions();
         let extra = self.fresh_call_extra();
@@ -11279,6 +11400,7 @@ impl TelegramSession {
             is_outgoing: false,
             started: Instant::now(),
             emojis: Vec::new(),
+            is_video,
         });
     }
 
@@ -11333,6 +11455,25 @@ impl TelegramSession {
         }
     }
 
+    /// Toggle the local camera for the live video call. The engine command is enqueued; the
+    /// camera state only changes when the worker reports `CommandDone(SetCamera)`, so a toggle
+    /// never optimistically flips the UI (a `CommandFailed` leaves it off and shows
+    /// "Camera unavailable").
+    fn toggle_call_camera(&mut self) {
+        let peer = match self.calls.lifecycle() {
+            calls::Lifecycle::Live { peer, .. } => *peer,
+            _ => return,
+        };
+        let new_on = !self.call_camera_on;
+        let ok = self.engine_enqueue_call_cmd(calls::CallOp::SetCamera { on: new_on }, |engine| {
+            engine.set_camera(peer, new_on)
+        });
+        if !ok {
+            // The worker is gone; fail the call rather than leave the button dead.
+            self.fail_call();
+        }
+    }
+
     /// Handle an `updateCall` event: advance the call state machine, drive the engine's
     /// p2p transport when the call becomes ready, and surface the end notice on discard.
     ///
@@ -11364,7 +11505,12 @@ impl TelegramSession {
             && info.id != active
         {
             if !info.is_outgoing && matches!(info.state, CallState::Pending { .. }) {
+                // The auto-discard carries the *second* call's video flag, but the active call's
+                // flag must be restored so its own later hang-up reports the right value.
+                let active_is_video = self.calls.lifecycle().is_video();
+                self.call_is_video = info.is_video;
                 self.auto_discard_new_incoming(info.id);
+                self.call_is_video = active_is_video;
             }
             return;
         }
@@ -11391,14 +11537,18 @@ impl TelegramSession {
     /// already-known id leaves the lifecycle alone. Incoming calls open the accept/decline
     /// window only on the first pending (a repeat does not reset it).
     fn apply_call_pending(&mut self, info: &CallInfo) {
+        // The server-authoritative video flag drives the lifecycle and (via `call_is_video`,
+        // which is never reset by `clear_call_cmd_state`) any discard for this call.
+        self.call_is_video = info.is_video;
         if info.is_outgoing {
-            if let calls::Lifecycle::Dialing { peer, call_id } = self.calls.lifecycle().clone()
+            if let calls::Lifecycle::Dialing { peer, call_id, .. } = self.calls.lifecycle().clone()
                 && call_id == 0
                 && peer == info.user_id
             {
                 self.calls.set_lifecycle(calls::Lifecycle::Dialing {
                     peer,
                     call_id: info.id,
+                    is_video: info.is_video,
                 });
                 self.call_active_id = Some(info.id);
             }
@@ -11406,6 +11556,7 @@ impl TelegramSession {
             self.calls.set_lifecycle(calls::Lifecycle::Incoming {
                 peer: info.user_id,
                 call_id: info.id,
+                is_video: info.is_video,
             });
             self.call_active_id = Some(info.id);
         }
@@ -11416,12 +11567,14 @@ impl TelegramSession {
     /// driven on `ready`; Connecting just marks the signalling phase.
     fn apply_call_exchanging(&mut self, info: &CallInfo) {
         self.call_active_id = Some(info.id);
+        self.call_is_video = info.is_video;
         self.calls.set_lifecycle(calls::Lifecycle::Connecting {
             peer: info.user_id,
             call_id: info.id,
             is_outgoing: info.is_outgoing,
             started: Instant::now(),
             emojis: Vec::new(),
+            is_video: info.is_video,
         });
     }
 
@@ -11435,6 +11588,9 @@ impl TelegramSession {
         if self.call_ready_driven == Some(info.id) {
             return;
         }
+        // The authoritative `is_video` flag is recorded first so a discard/end emitted by the
+        // engine-load-failure branch below still carries the right video flag.
+        self.call_is_video = info.is_video;
         if !self.calls.ensure_engine() {
             // The engine is required to carry media; discard (or end) the call cleanly.
             self.calls_unavailable_notice(Some(info.id));
@@ -11442,6 +11598,8 @@ impl TelegramSession {
         }
         self.call_ready_driven = Some(info.id);
         self.call_active_id = Some(info.id);
+        // The camera-on state was decided at start/accept time (a camera device check); it is
+        // only re-evaluated on a user toggle. `call_is_video` is already recorded above.
         let peer = info.user_id;
         let is_outgoing = info.is_outgoing;
         let servers: Vec<calls::CallServer> = ready
@@ -11461,30 +11619,32 @@ impl TelegramSession {
             })
             .collect();
         // Show "Connecting..." with the ready emojis while the transport is brought up.
+        let is_video = info.is_video;
+        let camera_on = self.call_camera_on;
         self.calls.set_lifecycle(calls::Lifecycle::Connecting {
             peer,
             call_id: info.id,
             is_outgoing,
             started: Instant::now(),
             emojis: ready.emojis.clone(),
+            is_video,
         });
         let versions = self.calls.library_versions();
         // Enqueue the three transport steps in order. Each is enqueue-only (the worker owns
         // the blocking C calls); a send failure stops the sequence and fails the call.
-        let ok = self
-            .engine_enqueue_call_cmd(calls::CallOp::CreateP2p, |engine| engine.create_p2p(peer))
-            && self.engine_enqueue_call_cmd(calls::CallOp::SkipExchange, |engine| {
-                engine.skip_exchange(peer, &ready.encryption_key, is_outgoing)
-            })
-            && self.engine_enqueue_call_cmd(calls::CallOp::ConnectP2p, |engine| {
-                engine.connect_p2p(
-                    peer,
-                    &servers,
-                    &versions,
-                    ready.allow_p2p,
-                    &ready.custom_parameters,
-                )
-            });
+        let ok = self.engine_enqueue_call_cmd(calls::CallOp::CreateP2p, |engine| {
+            engine.create_p2p(peer, is_video, camera_on)
+        }) && self.engine_enqueue_call_cmd(calls::CallOp::SkipExchange, |engine| {
+            engine.skip_exchange(peer, &ready.encryption_key, is_outgoing)
+        }) && self.engine_enqueue_call_cmd(calls::CallOp::ConnectP2p, |engine| {
+            engine.connect_p2p(
+                peer,
+                &servers,
+                &versions,
+                ready.allow_p2p,
+                &ready.custom_parameters,
+            )
+        });
         if !ok {
             self.fail_call();
         }
@@ -11559,6 +11719,7 @@ impl TelegramSession {
                             call_id,
                             is_outgoing,
                             emojis,
+                            is_video,
                             ..
                         } = self.calls.lifecycle().clone()
                         {
@@ -11569,6 +11730,7 @@ impl TelegramSession {
                                 started: Instant::now(),
                                 muted: false,
                                 emojis,
+                                is_video,
                             });
                         }
                     }
@@ -11619,6 +11781,7 @@ impl TelegramSession {
             && let Some(engine) = self.calls.engine()
         {
             let _ = engine.stop(peer);
+            engine.clear_frames();
         }
         self.calls.set_lifecycle(calls::Lifecycle::Idle);
         self.clear_call_cmd_state();
@@ -11649,50 +11812,79 @@ impl TelegramSession {
                 self.send_discard(call_id, true, duration);
             }
         }
+        if let Some(engine) = self.calls.engine() {
+            engine.clear_frames();
+        }
         self.calls.teardown();
         self.clear_call_cmd_state();
     }
 
     /// Render the incoming-call and active-call windows. Called once per frame while the
-    /// session is Ready; draws nothing when no call is pending.
+    /// session is Ready; draws nothing when no call is pending. For a video call the active
+    /// window shows the remote video area (with a "Waiting for video..." placeholder until the
+    /// first decoded frame arrives) and, when the camera is on, a small self preview; the
+    /// "Camera on"/"Camera off" toggle appears only for a live video call, never for voice.
     fn call_windows_ui(&mut self, ctx: &egui::Context) {
         let palette = self.palette;
-        // Incoming call: accept/decline window. Closing the window declines the call.
-        if let calls::Lifecycle::Incoming { peer, call_id } = self.calls.lifecycle().clone() {
+        // Incoming call: accept/decline window. Closing the window declines the call. A video
+        // call additionally offers "Accept without video" (still receive the peer's video, but
+        // do not send our own); the voice window is unchanged.
+        if let calls::Lifecycle::Incoming {
+            peer,
+            call_id,
+            is_video,
+        } = self.calls.lifecycle().clone()
+        {
             let mut open = true;
             let peer_name = self.call_peer_name(peer);
             let mut accept = false;
+            let mut accept_no_video = false;
             let mut decline = false;
-            egui::Window::new("Incoming call")
-                .id(egui::Id::new("fzvc-incoming"))
-                .collapsible(false)
-                .resizable(false)
-                .open(&mut open)
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Incoming call from").color(palette.muted));
-                        ui.label(egui::RichText::new(peer_name).strong());
-                    });
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Accept").clicked() {
-                            accept = true;
-                        }
-                        if ui.button("Decline").clicked() {
-                            decline = true;
-                        }
-                    });
+            egui::Window::new(if is_video {
+                "Incoming video call"
+            } else {
+                "Incoming call"
+            })
+            .id(egui::Id::new("fzvc-incoming"))
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let prefix = if is_video {
+                        "Incoming video call from"
+                    } else {
+                        "Incoming call from"
+                    };
+                    ui.label(egui::RichText::new(prefix).color(palette.muted));
+                    ui.label(egui::RichText::new(peer_name).strong());
                 });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Accept").clicked() {
+                        accept = true;
+                    }
+                    if is_video && ui.button("Accept without video").clicked() {
+                        accept_no_video = true;
+                    }
+                    if ui.button("Decline").clicked() {
+                        decline = true;
+                    }
+                });
+            });
             if !open {
                 decline = true;
             }
-            if accept {
-                self.accept_call(peer, call_id);
+            if accept_no_video {
+                self.accept_call(peer, call_id, false);
+            } else if accept {
+                self.accept_call(peer, call_id, true);
             } else if decline {
                 self.decline_call(call_id);
             }
         }
-        // Active call: dialing / connecting / live window with mute and hang up.
+        // Active call: dialing / connecting / live window with mute, video (for video calls),
+        // camera toggle (live video only), and hang up.
         if matches!(
             self.calls.lifecycle(),
             calls::Lifecycle::Dialing { .. }
@@ -11702,6 +11894,8 @@ impl TelegramSession {
             let life = self.calls.lifecycle().clone();
             let peer = life.peer().unwrap_or(0);
             let peer_name = self.call_peer_name(peer);
+            let is_video = life.is_video();
+            let live = matches!(&life, calls::Lifecycle::Live { .. });
             let status = match &life {
                 calls::Lifecycle::Dialing { .. } => "Ringing...".to_string(),
                 calls::Lifecycle::Connecting { .. } => "Connecting...".to_string(),
@@ -11717,8 +11911,39 @@ impl TelegramSession {
                 _ => Vec::new(),
             };
             let muted = matches!(&life, calls::Lifecycle::Live { muted: true, .. });
+            // For a video call, take only the newest decoded frame per source out of the
+            // engine mailbox (which keeps only the latest frame per source), drop the lock,
+            // then upload. The I420->RGBA conversion happens on the worker thread before the
+            // frame is stored, so the lock is held only for the swap, never while a texture
+            // is created or while a UI gesture is processed.
+            if is_video && let Some(engine) = self.calls.engine() {
+                let frames = engine.frame_views();
+                let (remote, self_view) = {
+                    let mut guard = frames.lock().unwrap_or_else(|e| e.into_inner());
+                    (guard.remote.take(), guard.self_view.take())
+                };
+                if let Some(frame) = &remote {
+                    Self::upload_call_video_texture(
+                        ctx,
+                        &mut self.call_remote_tex,
+                        "fzvc-remote",
+                        frame,
+                    );
+                }
+                if let Some(frame) = &self_view {
+                    Self::upload_call_video_texture(
+                        ctx,
+                        &mut self.call_self_tex,
+                        "fzvc-self",
+                        frame,
+                    );
+                }
+            }
             let mut hang_up = false;
             let mut toggle_mute = false;
+            let mut toggle_camera = false;
+            let camera_off_reason = self.call_camera_off_reason.clone();
+            let camera_on = self.call_camera_on;
             egui::Window::new("Active call")
                 .id(egui::Id::new("fzvc-active"))
                 .collapsible(false)
@@ -11738,24 +11963,102 @@ impl TelegramSession {
                                 emojis.iter().map(|e| format!("{e} ")).collect();
                             ui.label(egui::RichText::new(emoji_line).size(20.0));
                         }
+                        if is_video {
+                            ui.add_space(8.0);
+                            // Remote video area: de-emphasised placeholder until the first
+                            // decoded frame arrives; the frame is never a raw buffer.
+                            match &self.call_remote_tex {
+                                Some(tex) => {
+                                    ui.add(
+                                        egui::Image::new(tex).max_size(egui::vec2(320.0, 180.0)),
+                                    );
+                                }
+                                None => {
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        egui::RichText::new("Waiting for video...")
+                                            .color(palette.muted),
+                                    );
+                                }
+                            }
+                            // Small self preview shown only while the camera is capturing.
+                            if camera_on {
+                                ui.add_space(6.0);
+                                match &self.call_self_tex {
+                                    Some(tex) => {
+                                        ui.add(
+                                            egui::Image::new(tex).max_size(egui::vec2(128.0, 96.0)),
+                                        );
+                                    }
+                                    None => {
+                                        ui.label(
+                                            egui::RichText::new("Starting camera...")
+                                                .color(palette.muted),
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
                             let label = if muted { "Unmute" } else { "Mute" };
                             if ui.button(label).clicked() {
                                 toggle_mute = true;
                             }
+                            if is_video && live {
+                                let cam_label = if camera_on { "Camera off" } else { "Camera on" };
+                                if ui.button(cam_label).clicked() {
+                                    toggle_camera = true;
+                                }
+                            }
                             if ui.button("Hang up").clicked() {
                                 hang_up = true;
                             }
                         });
+                        if camera_off_reason.is_some() && !camera_on {
+                            ui.label(
+                                egui::RichText::new(camera_off_reason.as_deref().unwrap_or(""))
+                                    .color(palette.muted),
+                            );
+                        }
                     });
                 });
             if toggle_mute {
                 self.toggle_call_mute();
             }
+            if toggle_camera {
+                self.toggle_call_camera();
+            }
             if hang_up {
                 self.hang_up_call();
             }
+            // Keep repainting while a live video call is on, so decoded frames keep flowing
+            // even on a quiet connection (egui only repaints on input or a request).
+            if live && is_video {
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    /// Upload (or update) an egui texture for one decoded video frame. Creating a texture
+    /// requires a GUI context; it is only ever called from painting code. A `None` slot is
+    /// replaced in place, so the handle stays valid across frames. This mirrors the existing
+    /// TGS/autoplay texture-upload pattern.
+    fn upload_call_video_texture(
+        ctx: &egui::Context,
+        slot: &mut Option<egui::TextureHandle>,
+        name: &str,
+        frame: &calls::VideoFrame,
+    ) {
+        let w = frame.width as usize;
+        let h = frame.height as usize;
+        if w == 0 || h == 0 {
+            return;
+        }
+        let image = egui::ColorImage::from_rgba_unmultiplied([w, h], &frame.rgba);
+        match slot {
+            Some(tex) => tex.set(image, egui::TextureOptions::LINEAR),
+            None => *slot = Some(ctx.load_texture(name, image, egui::TextureOptions::LINEAR)),
         }
     }
 
@@ -24822,14 +25125,28 @@ impl TelegramSession {
                         })
                     };
                 }
-                // 1:1 voice call button. ASCII label (no emoji). Only for a private non-bot
-                // chat, never Saved Messages, not while a call is active, and only when the
-                // NTgCalls path exists (otherwise the affordance is hidden entirely).
-                if self.call_button_eligible(chat_id)
-                    && ui.button("Call").clicked()
-                    && let Some(user_id) = self.state.chats.get(&chat_id).and_then(|c| c.user_id)
-                {
-                    self.start_call(user_id);
+                // 1:1 voice and video call buttons. ASCII labels (no emoji). Both are hidden
+                // (not disabled) for a private non-bot chat, never Saved Messages, not while a
+                // call is active, and only when the NTgCalls path exists (otherwise neither
+                // affordance is shown). "Video call" is gated by its own visibility helper
+                // (currently identical to the voice eligibility, but a distinct, testable
+                // concept) and start_call is enqueued only on an actual click; "Call" keeps
+                // the original voice behaviour.
+                if self.call_button_eligible(chat_id) {
+                    let user_id = self.state.chats.get(&chat_id).and_then(|c| c.user_id);
+                    if ui.button("Call").clicked()
+                        && let Some(user_id) = user_id
+                    {
+                        self.start_call(user_id, false);
+                    }
+                }
+                if self.video_call_button_visible(chat_id) {
+                    let user_id = self.state.chats.get(&chat_id).and_then(|c| c.user_id);
+                    if ui.button("Video call").clicked()
+                        && let Some(user_id) = user_id
+                    {
+                        self.start_call(user_id, true);
+                    }
                 }
                 // Shared-media panel. It is scoped to the chat (and to the currently
                 // open forum topic, if any) and never auto-fetches; opening it sends the
@@ -51812,6 +52129,7 @@ mod tests {
         session.calls.set_lifecycle(calls::Lifecycle::Dialing {
             peer: 42,
             call_id: 1,
+            is_video: false,
         });
         assert!(!session.call_button_eligible(chat_id));
         // A secret chat (kind Secret) is not a plain private chat.
@@ -51832,7 +52150,7 @@ mod tests {
         session
             .calls
             .set_engine(Box::new(calls::FakeCallEngine::new()));
-        session.start_call(42);
+        session.start_call(42, false);
         assert!(matches!(
             session.calls.lifecycle(),
             calls::Lifecycle::Dialing { peer: 42, .. }
@@ -51886,7 +52204,11 @@ mod tests {
         assert_eq!(
             ops,
             vec![
-                calls::FakeOp::CreateP2p(42),
+                calls::FakeOp::CreateP2p {
+                    user_id: 42,
+                    is_video: false,
+                    camera_on: false,
+                },
                 calls::FakeOp::SkipExchange {
                     user_id: 42,
                     is_outgoing: true
@@ -51936,6 +52258,7 @@ mod tests {
             started: Instant::now(),
             muted: false,
             emojis: vec![],
+            is_video: false,
         });
         // Incoming peer signaling (updateNewCallSignalingData) feeds the engine.
         session.apply(TgEvent::CallSignaling(
@@ -51978,8 +52301,9 @@ mod tests {
         session.calls.set_lifecycle(calls::Lifecycle::Incoming {
             peer: 42,
             call_id: 9,
+            is_video: false,
         });
-        session.accept_call(42, 9);
+        session.accept_call(42, 9, false);
         assert_eq!(handle.sent_bodies_of_type("acceptCall").len(), 1);
         assert!(matches!(
             session.calls.lifecycle(),
@@ -51998,6 +52322,7 @@ mod tests {
             started: Instant::now() - Duration::from_secs(65),
             muted: false,
             emojis: vec![],
+            is_video: false,
         });
         session.hang_up_call();
         let discard = handle
@@ -52032,6 +52357,7 @@ mod tests {
             started: Instant::now(),
             muted: false,
             emojis: vec![],
+            is_video: false,
         });
         let info = CallInfo {
             id: 5,
@@ -52063,6 +52389,7 @@ mod tests {
         session.calls.set_lifecycle(calls::Lifecycle::Dialing {
             peer: 42,
             call_id: 0,
+            is_video: false,
         });
         // An error reply is only fatal if it belongs to a live call's own extras.
         let extra = session.fresh_call_extra();
@@ -52096,6 +52423,7 @@ mod tests {
             started: Instant::now(),
             muted: false,
             emojis: vec![],
+            is_video: false,
         });
         session.toggle_call_mute();
         // The mute command is enqueued; the UI state only changes after the worker reports
@@ -52127,7 +52455,7 @@ mod tests {
         session
             .calls
             .set_engine(Box::new(calls::FakeCallEngine::new()));
-        session.start_call(42);
+        session.start_call(42, false);
         let bodies = handle.sent_bodies_of_type("createCall");
         assert_eq!(bodies.len(), 1);
         let body = &bodies[0];
@@ -52172,6 +52500,7 @@ mod tests {
             started: Instant::now(),
             muted: false,
             emojis: vec![],
+            is_video: false,
         });
         session.call_active_id = Some(5);
         let info = CallInfo {
@@ -52213,6 +52542,7 @@ mod tests {
         session.calls.set_lifecycle(calls::Lifecycle::Incoming {
             peer: 42,
             call_id: 9,
+            is_video: false,
         });
         session.call_active_id = Some(9);
         let pending = || CallInfo {
@@ -52232,7 +52562,8 @@ mod tests {
             session.calls.lifecycle(),
             &calls::Lifecycle::Incoming {
                 peer: 42,
-                call_id: 9
+                call_id: 9,
+                is_video: false,
             }
         );
         assert_eq!(session.call_active_id, Some(9));
@@ -52249,7 +52580,7 @@ mod tests {
         session
             .calls
             .set_engine(Box::new(calls::FakeCallEngine::new()));
-        session.start_call(42);
+        session.start_call(42, false);
         assert!(matches!(
             session.calls.lifecycle(),
             calls::Lifecycle::Dialing { call_id: 0, .. }
@@ -52272,6 +52603,7 @@ mod tests {
             calls::Lifecycle::Dialing {
                 peer: 42,
                 call_id: 7,
+                is_video: false,
             }
         ));
         assert_eq!(session.call_active_id, Some(7));
@@ -52293,6 +52625,7 @@ mod tests {
             calls::Lifecycle::Dialing {
                 peer: 42,
                 call_id: 7,
+                is_video: false,
             }
         ));
         assert_eq!(session.call_active_id, Some(7));
@@ -52328,7 +52661,14 @@ mod tests {
         // The transport sequence is enqueued only once; still Connecting (no Connected event).
         let ops = records.lock().unwrap().clone();
         assert_eq!(ops.len(), 3);
-        assert_eq!(ops[0], calls::FakeOp::CreateP2p(42));
+        assert_eq!(
+            ops[0],
+            calls::FakeOp::CreateP2p {
+                user_id: 42,
+                is_video: false,
+                camera_on: false,
+            }
+        );
         assert_eq!(
             ops[1],
             calls::FakeOp::SkipExchange {
@@ -52368,6 +52708,7 @@ mod tests {
             started: Instant::now(),
             muted: false,
             emojis: vec![],
+            is_video: false,
         });
         session.call_active_id = Some(5);
         // An exchangingKeys update for a different call id is dropped.
@@ -52396,7 +52737,7 @@ mod tests {
         session
             .calls
             .set_engine(Box::new(calls::FakeCallEngine::new()));
-        session.start_call(42);
+        session.start_call(42, false);
         let create_extra = handle
             .last_extra_of_type("createCall")
             .expect("a createCall request must carry an @extra");
@@ -52431,7 +52772,7 @@ mod tests {
         session
             .calls
             .set_engine(Box::new(calls::FakeCallEngine::new()));
-        session.start_call(42);
+        session.start_call(42, false);
         session.hang_up_call();
         assert!(handle.sent_bodies_of_type("discardCall").is_empty());
         // The outgoing pending update reveals the id while no call is active.
@@ -52465,7 +52806,7 @@ mod tests {
         session
             .calls
             .set_engine(Box::new(calls::FakeCallEngine::new()));
-        session.start_call(42);
+        session.start_call(42, false);
         let create_extra = handle
             .last_extra_of_type("createCall")
             .expect("a createCall request must carry an @extra");
@@ -52496,13 +52837,13 @@ mod tests {
             .calls
             .set_engine(Box::new(calls::FakeCallEngine::new()));
         // First call: dial, then hang up before the id is known (deferred discard owed).
-        session.start_call(42);
+        session.start_call(42, false);
         let first_extra = handle
             .last_extra_of_type("createCall")
             .expect("first createCall must carry an @extra");
         session.hang_up_call();
         // A second call starts while the old deferred discard is still outstanding.
-        session.start_call(42);
+        session.start_call(42, false);
         let _second_extra = handle.last_extra_of_type("createCall");
         // The second call's pending assigns its id (and must not be discarded).
         let info = CallInfo {
@@ -52522,6 +52863,7 @@ mod tests {
             calls::Lifecycle::Dialing {
                 peer: 42,
                 call_id: 7,
+                is_video: false,
             }
         ));
         assert_eq!(session.call_active_id, Some(7));
@@ -52540,6 +52882,7 @@ mod tests {
             calls::Lifecycle::Dialing {
                 peer: 42,
                 call_id: 7,
+                is_video: false,
             }
         ));
         assert_eq!(session.call_active_id, Some(7));
@@ -52584,6 +52927,7 @@ mod tests {
             started: Instant::now(),
             muted: false,
             emojis: vec![],
+            is_video: false,
         });
         session.call_active_id = Some(5);
         // A stale extra (not issued for this call) does not fail it.
@@ -52716,6 +53060,7 @@ mod tests {
             started: Instant::now(),
             muted: false,
             emojis: vec![],
+            is_video: false,
         });
         session.call_active_id = Some(5);
         session.toggle_call_mute();
@@ -52775,7 +53120,8 @@ mod tests {
             session.calls.lifecycle(),
             &calls::Lifecycle::Incoming {
                 peer: 42,
-                call_id: 9
+                call_id: 9,
+                is_video: false,
             }
         );
         assert_eq!(session.call_active_id, Some(9));
@@ -52795,6 +53141,7 @@ mod tests {
         session.calls.set_lifecycle(calls::Lifecycle::Incoming {
             peer: 42,
             call_id: 9,
+            is_video: false,
         });
         session.call_active_id = Some(9);
         session.decline_call(9);
@@ -52831,6 +53178,7 @@ mod tests {
             started: Instant::now(),
             muted: false,
             emojis: vec![],
+            is_video: false,
         });
         session.call_active_id = Some(5);
         // A second incoming call rings while busy: auto-discarded (is_disconnected false).
@@ -52888,6 +53236,7 @@ mod tests {
             started: Instant::now(),
             muted: false,
             emojis: vec![],
+            is_video: false,
         });
         session.call_active_id = Some(5);
         let info = CallInfo {
@@ -52922,6 +53271,7 @@ mod tests {
             started: Instant::now() - Duration::from_secs(20),
             muted: false,
             emojis: vec![],
+            is_video: false,
         });
         session.call_active_id = Some(5);
         // Leaving Ready (auth loss) must discard the active call as disconnected.
@@ -52953,6 +53303,7 @@ mod tests {
             started: Instant::now() - Duration::from_secs(20),
             muted: false,
             emojis: vec![],
+            is_video: false,
         });
         session.call_active_id = Some(5);
         // An account identity change must discard the active call as disconnected.
@@ -52992,6 +53343,7 @@ mod tests {
             started: Instant::now(),
             muted: false,
             emojis: vec![],
+            is_video: false,
         });
         session.call_active_id = Some(5);
         // Switching chats through the normal path must not tear down the active call.
@@ -53013,7 +53365,7 @@ mod tests {
         // Latch the lazy load as failed (test seam): no engine is injected, so the first
         // call's `ensure_engine` sees the failure and the session latches unavailable.
         session.calls.set_engine_load_failure();
-        session.start_call(42);
+        session.start_call(42, false);
         assert_eq!(
             session.forward_notice.as_ref().map(|(n, _)| n.as_str()),
             Some("Calls unavailable")
@@ -53038,10 +53390,11 @@ mod tests {
             session.calls.lifecycle(),
             &calls::Lifecycle::Incoming {
                 peer: 42,
-                call_id: 9
+                call_id: 9,
+                is_video: false,
             }
         );
-        session.accept_call(42, 9);
+        session.accept_call(42, 9, false);
         assert_eq!(
             session.forward_notice.as_ref().map(|(n, _)| n.as_str()),
             Some("Calls unavailable")
@@ -53051,6 +53404,677 @@ mod tests {
         assert_eq!(discards[0]["call_id"], 9);
         assert_eq!(discards[0]["is_disconnected"], false);
         assert_eq!(session.calls.lifecycle(), &calls::Lifecycle::Idle);
+    }
+
+    #[test]
+    fn call_video_start_sends_create_call_with_video_and_enables_camera() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        let mut engine = calls::FakeCallEngine::new();
+        engine.set_camera_available(true);
+        session.calls.set_engine(Box::new(engine));
+        session.start_call(42, true);
+        // The lifecycle and the discard source of truth both carry is_video.
+        assert!(session.call_is_video);
+        assert!(session.call_camera_on);
+        assert!(matches!(
+            session.calls.lifecycle(),
+            calls::Lifecycle::Dialing { is_video: true, .. }
+        ));
+        // createCall carries is_video: true.
+        let bodies = handle.sent_bodies_of_type("createCall");
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["is_video"], true);
+    }
+
+    #[test]
+    fn call_video_camera_toggle_enqueues_and_only_flips_on_ack() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        let mut engine = calls::FakeCallEngine::new();
+        engine.set_camera_available(true);
+        let records = engine.records_handle();
+        session.calls.set_engine(Box::new(engine));
+        session.call_is_video = true;
+        session.call_camera_on = true;
+        session.calls.set_lifecycle(calls::Lifecycle::Live {
+            peer: 42,
+            call_id: 5,
+            is_outgoing: true,
+            started: Instant::now(),
+            muted: false,
+            emojis: vec![],
+            is_video: true,
+        });
+        // The toggle only enqueues the command; the UI state does not change yet.
+        session.toggle_call_camera();
+        assert_eq!(
+            records.lock().unwrap().clone(),
+            vec![calls::FakeOp::SetCamera {
+                user_id: 42,
+                on: false
+            }]
+        );
+        assert!(session.call_camera_on);
+        // The worker ack (CommandDone) is what flips the camera state.
+        session.poll_calls_at(Instant::now());
+        assert!(!session.call_camera_on);
+        assert!(session.call_camera_off_reason.is_none());
+    }
+
+    #[test]
+    fn call_video_set_camera_failure_is_non_fatal_and_shows_unavailable() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        let mut engine = calls::FakeCallEngine::new();
+        engine.set_camera_available(true);
+        engine.set_fail(Some("boom".to_string()));
+        session.calls.set_engine(Box::new(engine));
+        session.call_is_video = true;
+        session.call_camera_on = true;
+        session.calls.set_lifecycle(calls::Lifecycle::Live {
+            peer: 42,
+            call_id: 5,
+            is_outgoing: true,
+            started: Instant::now(),
+            muted: false,
+            emojis: vec![],
+            is_video: true,
+        });
+        session.toggle_call_camera();
+        // A SetCamera failure must NOT fail the call; it only turns the camera off and
+        // surfaces "Camera unavailable".
+        session.poll_calls_at(Instant::now());
+        assert!(matches!(
+            session.calls.lifecycle(),
+            calls::Lifecycle::Live { .. }
+        ));
+        assert!(!session.call_camera_on);
+        assert_eq!(
+            session.call_camera_off_reason.as_deref(),
+            Some("Camera unavailable")
+        );
+        assert_eq!(session.forward_notice, None);
+    }
+
+    #[test]
+    fn call_video_frames_uploaded_and_cleared_on_end() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        let mut engine = calls::FakeCallEngine::new();
+        engine.set_camera_available(true);
+        session.calls.set_engine(Box::new(engine));
+        session.call_is_video = true;
+        session.call_camera_on = true;
+        session.calls.set_lifecycle(calls::Lifecycle::Live {
+            peer: 42,
+            call_id: 5,
+            is_outgoing: true,
+            started: Instant::now(),
+            muted: false,
+            emojis: vec![],
+            is_video: true,
+        });
+        // Inject one decoded remote frame and one self frame into the shared mailbox.
+        let views = session.calls.engine().unwrap().frame_views();
+        let mut views = views.lock().unwrap_or_else(|e| e.into_inner());
+        views.remote = Some(calls::VideoFrame {
+            width: 4,
+            height: 4,
+            rgba: vec![0; 64],
+        });
+        views.self_view = Some(calls::VideoFrame {
+            width: 2,
+            height: 2,
+            rgba: vec![0; 16],
+        });
+        drop(views);
+        // Upload to textures via the UI (a fresh egui context registers the texture
+        // handle). `ctx.run` is required: egui windows read `available_rect`, which
+        // panics before the context has run at least once.
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                session.call_windows_ui(ctx);
+            },
+        );
+        assert!(session.call_remote_tex.is_some());
+        assert!(session.call_self_tex.is_some());
+        // The active-window upload `take()`s the frames out of the mailbox, so only new
+        // frames are ever re-uploaded; the mailbox is empty for both sources afterward.
+        // The guard must be dropped before hang_up_call (which locks the same mailbox in
+        // clear_frames), so the empty-mailbox check is scoped tightly and never held across
+        // ending the call.
+        {
+            let views = session.calls.engine().unwrap().frame_views();
+            let views = views.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(views.remote.is_none());
+            assert!(views.self_view.is_none());
+        }
+        // Ending the call clears the video state and textures.
+        session.hang_up_call();
+        assert_eq!(session.calls.lifecycle(), &calls::Lifecycle::Idle);
+        assert!(session.call_remote_tex.is_none());
+        assert!(session.call_self_tex.is_none());
+        // `call_is_video` is deliberately preserved on end (a deferred `discardCall` may
+        // still be sent whose `is_video` must match the call that ended); it is overwritten
+        // at the next call's start, and the camera flag is the one reset.
+        assert!(session.call_is_video);
+        assert!(!session.call_camera_on);
+    }
+
+    fn pending_call_info(id: i32, user_id: i64, is_video: bool) -> CallInfo {
+        CallInfo {
+            id,
+            unique_id: id as i64 * 11,
+            user_id,
+            is_outgoing: false,
+            is_video,
+            state: CallState::Pending {
+                is_created: false,
+                is_received: true,
+            },
+        }
+    }
+
+    fn ready_call_info(id: i32, user_id: i64, is_outgoing: bool, is_video: bool) -> CallInfo {
+        CallInfo {
+            id,
+            unique_id: id as i64 * 11,
+            user_id,
+            is_outgoing,
+            is_video,
+            state: CallState::Ready(CallReady {
+                protocol: Default::default(),
+                servers: vec![],
+                config: String::new(),
+                encryption_key: vec![1, 2, 3],
+                emojis: vec!["\u{1F600}".to_string()],
+                allow_p2p: true,
+                custom_parameters: String::new(),
+            }),
+        }
+    }
+
+    #[test]
+    fn video_call_button_visibility_mirrors_call() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        let chat_id = 42; // private chat, peer user 42 (a regular user).
+        session
+            .calls
+            .set_engine(Box::new(calls::FakeCallEngine::new()));
+        // The "Video call" button is shown exactly where the voice "Call" button is.
+        assert!(session.call_button_eligible(chat_id));
+        assert!(session.video_call_button_visible(chat_id));
+        assert_eq!(
+            session.video_call_button_visible(chat_id),
+            session.call_button_eligible(chat_id)
+        );
+        // A bot peer: both hidden.
+        let mut bot_session = bot_chat_session(&handle, UserKind::Bot);
+        bot_session.calls.set_available(true);
+        assert!(!bot_session.video_call_button_visible(chat_id));
+        assert_eq!(
+            bot_session.video_call_button_visible(chat_id),
+            bot_session.call_button_eligible(chat_id)
+        );
+        // Saved Messages (chat id == own user id): both hidden.
+        let own = session.self_user_id().expect("identity is set");
+        assert!(!session.video_call_button_visible(own));
+        assert_eq!(
+            session.video_call_button_visible(own),
+            session.call_button_eligible(own)
+        );
+        // Calls unavailable: both hidden.
+        session.calls.set_available(false);
+        assert!(!session.video_call_button_visible(chat_id));
+        assert_eq!(
+            session.video_call_button_visible(chat_id),
+            session.call_button_eligible(chat_id)
+        );
+        // Active call: both hidden.
+        session.calls.set_available(true);
+        session.calls.set_lifecycle(calls::Lifecycle::Dialing {
+            peer: 42,
+            call_id: 1,
+            is_video: false,
+        });
+        assert!(!session.video_call_button_visible(chat_id));
+        assert_eq!(
+            session.video_call_button_visible(chat_id),
+            session.call_button_eligible(chat_id)
+        );
+        // A secret chat (kind Secret) is not a plain private chat: both hidden.
+        let mut secret =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        establish_identity(&mut secret, &handle);
+        secret.apply(secret_chat(9, 100, 42));
+        secret.calls.set_available(true);
+        assert!(!secret.video_call_button_visible(9));
+        assert_eq!(
+            secret.video_call_button_visible(9),
+            secret.call_button_eligible(9)
+        );
+    }
+
+    #[test]
+    fn incoming_video_pending_opens_incoming_video_lifecycle() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        session
+            .calls
+            .set_engine(Box::new(calls::FakeCallEngine::new()));
+        session.apply(TgEvent::Call(Box::new(pending_call_info(9, 42, true))));
+        // The window title "Incoming video call" derives from this lifecycle flag.
+        assert_eq!(
+            session.calls.lifecycle(),
+            &calls::Lifecycle::Incoming {
+                peer: 42,
+                call_id: 9,
+                is_video: true,
+            }
+        );
+        assert_eq!(session.call_active_id, Some(9));
+        assert!(session.call_is_video);
+    }
+
+    #[test]
+    fn incoming_video_accept_sends_accept_and_creates_video_p2p() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        let mut engine = calls::FakeCallEngine::new();
+        engine.set_camera_available(true);
+        let records = engine.records_handle();
+        session.calls.set_engine(Box::new(engine));
+        session.apply(TgEvent::Call(Box::new(pending_call_info(9, 42, true))));
+        session.accept_call(42, 9, true);
+        assert!(session.call_is_video);
+        assert!(session.call_camera_on);
+        let accepts = handle.sent_bodies_of_type("acceptCall");
+        assert_eq!(accepts.len(), 1);
+        // On ready the transport is driven with a video p2p and the camera on.
+        session.apply(TgEvent::Call(Box::new(ready_call_info(9, 42, false, true))));
+        let ops = records.lock().unwrap().clone();
+        assert_eq!(
+            ops[0],
+            calls::FakeOp::CreateP2p {
+                user_id: 42,
+                is_video: true,
+                camera_on: true,
+            }
+        );
+        assert!(matches!(
+            session.calls.lifecycle(),
+            calls::Lifecycle::Connecting { is_video: true, .. }
+        ));
+    }
+
+    #[test]
+    fn incoming_video_accept_without_video_keeps_receiving_and_camera_off() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        let mut engine = calls::FakeCallEngine::new();
+        engine.set_camera_available(true);
+        let records = engine.records_handle();
+        session.calls.set_engine(Box::new(engine));
+        session.apply(TgEvent::Call(Box::new(pending_call_info(9, 42, true))));
+        // "Accept without video": the call is still video (remote video is received), but the
+        // local camera stays off.
+        session.accept_call(42, 9, false);
+        assert!(session.call_is_video);
+        assert!(!session.call_camera_on);
+        let accepts = handle.sent_bodies_of_type("acceptCall");
+        assert_eq!(accepts.len(), 1);
+        session.apply(TgEvent::Call(Box::new(ready_call_info(9, 42, false, true))));
+        let ops = records.lock().unwrap().clone();
+        assert_eq!(
+            ops[0],
+            calls::FakeOp::CreateP2p {
+                user_id: 42,
+                is_video: true,
+                camera_on: false,
+            }
+        );
+        // No SetCamera op is enqueued by accept/ready.
+        assert!(
+            !ops.iter()
+                .any(|o| matches!(o, calls::FakeOp::SetCamera { .. }))
+        );
+    }
+
+    #[test]
+    fn voice_call_accept_never_requests_camera() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        let mut engine = calls::FakeCallEngine::new();
+        engine.set_camera_available(true);
+        let records = engine.records_handle();
+        session.calls.set_engine(Box::new(engine));
+        // An incoming VOICE (non-video) call; the camera device exists but must not be
+        // switched on.
+        session.apply(TgEvent::Call(Box::new(pending_call_info(9, 42, false))));
+        // Accept through the same path the voice "Accept" button uses (`with_video = true`).
+        // The `&& is_video` guard in accept_call must keep a voice call audio-only.
+        session.accept_call(42, 9, true);
+        assert!(!session.call_is_video);
+        assert!(!session.call_camera_on);
+        let accepts = handle.sent_bodies_of_type("acceptCall");
+        assert_eq!(accepts.len(), 1);
+        // On ready the transport is driven audio-only, with no camera request.
+        session.apply(TgEvent::Call(Box::new(ready_call_info(
+            9, 42, false, false,
+        ))));
+        let ops = records.lock().unwrap().clone();
+        assert_eq!(
+            ops[0],
+            calls::FakeOp::CreateP2p {
+                user_id: 42,
+                is_video: false,
+                camera_on: false,
+            }
+        );
+        // No SetCamera op is enqueued by accept/ready.
+        assert!(
+            !ops.iter()
+                .any(|o| matches!(o, calls::FakeOp::SetCamera { .. }))
+        );
+        assert!(matches!(
+            session.calls.lifecycle(),
+            calls::Lifecycle::Connecting {
+                is_video: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn video_call_ready_drives_p2p_transport_sequence() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        let mut engine = calls::FakeCallEngine::new();
+        engine.set_camera_available(true);
+        let records = engine.records_handle();
+        session.calls.set_engine(Box::new(engine));
+        session.start_call(42, true);
+        session.apply(TgEvent::Call(Box::new(ready_call_info(5, 42, true, true))));
+        let ops = records.lock().unwrap().clone();
+        assert_eq!(
+            ops,
+            vec![
+                calls::FakeOp::CreateP2p {
+                    user_id: 42,
+                    is_video: true,
+                    camera_on: true,
+                },
+                calls::FakeOp::SkipExchange {
+                    user_id: 42,
+                    is_outgoing: true
+                },
+                calls::FakeOp::ConnectP2p {
+                    user_id: 42,
+                    servers: 0,
+                    versions: 4,
+                    allow_p2p: true,
+                    custom_parameters: String::new(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn video_call_with_no_camera_shows_unavailable_and_proceeds() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        // The fake engine reports no camera by default.
+        session
+            .calls
+            .set_engine(Box::new(calls::FakeCallEngine::new()));
+        session.start_call(42, true);
+        // The call proceeds (createCall sent, Dialing) even without a camera.
+        assert!(matches!(
+            session.calls.lifecycle(),
+            calls::Lifecycle::Dialing { .. }
+        ));
+        let bodies = handle.sent_bodies_of_type("createCall");
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["is_video"], true);
+        assert!(!session.call_camera_on);
+        assert_eq!(
+            session.call_camera_off_reason.as_deref(),
+            Some("Camera unavailable")
+        );
+        let (notice, _) = session.forward_notice.as_ref().expect("notice set");
+        assert_eq!(notice, "Camera unavailable");
+    }
+
+    #[test]
+    fn hangup_sends_discard_with_is_video_matching_call() {
+        // Video call hang-up.
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        session
+            .calls
+            .set_engine(Box::new(calls::FakeCallEngine::new()));
+        session.call_is_video = true;
+        session.call_camera_on = true;
+        session.calls.set_lifecycle(calls::Lifecycle::Live {
+            peer: 42,
+            call_id: 7,
+            is_outgoing: true,
+            started: Instant::now(),
+            muted: false,
+            emojis: vec![],
+            is_video: true,
+        });
+        session.call_active_id = Some(7);
+        session.hang_up_call();
+        let discards = handle.sent_bodies_of_type("discardCall");
+        assert_eq!(discards.len(), 1);
+        assert_eq!(discards[0]["call_id"], 7);
+        assert_eq!(discards[0]["is_video"], true);
+
+        // Voice call hang-up carries is_video false.
+        let fake2 = FakeClient::new();
+        let handle2 = fake2.clone();
+        let mut voice = bot_chat_session(&handle2, UserKind::Regular);
+        voice.calls.set_available(true);
+        voice
+            .calls
+            .set_engine(Box::new(calls::FakeCallEngine::new()));
+        voice.call_is_video = false;
+        voice.calls.set_lifecycle(calls::Lifecycle::Live {
+            peer: 42,
+            call_id: 8,
+            is_outgoing: true,
+            started: Instant::now(),
+            muted: false,
+            emojis: vec![],
+            is_video: false,
+        });
+        voice.call_active_id = Some(8);
+        voice.hang_up_call();
+        let discards2 = handle2.sent_bodies_of_type("discardCall");
+        assert_eq!(discards2.len(), 1);
+        assert_eq!(discards2[0]["call_id"], 8);
+        assert_eq!(discards2[0]["is_video"], false);
+    }
+
+    #[test]
+    fn video_call_auth_loss_clears_video_state_and_discards_with_video_flag() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        let engine = calls::FakeCallEngine::new();
+        engine.push_frame(
+            calls::VideoSource::Remote,
+            calls::VideoFrame {
+                width: 4,
+                height: 4,
+                rgba: vec![0; 64],
+            },
+        );
+        session.calls.set_engine(Box::new(engine));
+        session.call_is_video = true;
+        session.call_camera_on = true;
+        let ctx = egui::Context::default();
+        let tex = ctx.load_texture(
+            "fzvc-test",
+            egui::ColorImage::new([2, 2], vec![egui::Color32::BLACK; 4]),
+            egui::TextureOptions::LINEAR,
+        );
+        session.call_remote_tex = Some(tex.clone());
+        session.call_self_tex = Some(tex.clone());
+        session.calls.set_lifecycle(calls::Lifecycle::Live {
+            peer: 42,
+            call_id: 5,
+            is_outgoing: true,
+            started: Instant::now() - Duration::from_secs(20),
+            muted: false,
+            emojis: vec![],
+            is_video: true,
+        });
+        session.call_active_id = Some(5);
+        // Leaving Ready (auth loss) discards the active call as disconnected and clears video.
+        session.apply(TgEvent::auth(AuthState::Closed));
+        let discards = handle.sent_bodies_of_type("discardCall");
+        assert_eq!(discards.len(), 1);
+        assert_eq!(discards[0]["is_disconnected"], true);
+        assert_eq!(discards[0]["is_video"], true);
+        assert_eq!(session.calls.lifecycle(), &calls::Lifecycle::Idle);
+        assert!(session.call_remote_tex.is_none());
+        assert!(session.call_self_tex.is_none());
+        assert!(!session.call_camera_on);
+        let views = session.calls.engine().unwrap().frame_views();
+        let views = views.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(views.remote.is_none());
+        assert!(views.self_view.is_none());
+    }
+
+    #[test]
+    fn video_call_account_switch_clears_video_state_and_discards_with_video_flag() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        session
+            .calls
+            .set_engine(Box::new(calls::FakeCallEngine::new()));
+        session.call_is_video = true;
+        session.call_camera_on = true;
+        session.calls.set_lifecycle(calls::Lifecycle::Live {
+            peer: 42,
+            call_id: 5,
+            is_outgoing: true,
+            started: Instant::now() - Duration::from_secs(20),
+            muted: false,
+            emojis: vec![],
+            is_video: true,
+        });
+        session.call_active_id = Some(5);
+        // An account identity change must discard the active call as disconnected.
+        session.pending_me = Some(PendingMe {
+            extra: "acct".to_string(),
+            started_at: Instant::now(),
+        });
+        session.apply(TgEvent::Me {
+            account: AccountId::new(8).unwrap(),
+            extra: "acct".to_string(),
+            info: me_user("B"),
+        });
+        let discards = handle.sent_bodies_of_type("discardCall");
+        assert_eq!(discards.len(), 1);
+        assert_eq!(discards[0]["is_disconnected"], true);
+        assert_eq!(discards[0]["is_video"], true);
+        assert_eq!(session.calls.lifecycle(), &calls::Lifecycle::Idle);
+        assert!(session.call_remote_tex.is_none());
+        assert!(session.call_self_tex.is_none());
+        assert!(!session.call_camera_on);
+    }
+
+    #[test]
+    fn video_call_camera_open_failure_is_non_fatal_and_call_continues() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Regular);
+        session.calls.set_available(true);
+        let mut engine = calls::FakeCallEngine::new();
+        engine.set_camera_available(true);
+        engine.set_ack(false); // hold the auto-acks; inject the retry pair ourselves
+        let records = engine.records_handle();
+        let events = engine.events_handle();
+        session.calls.set_engine(Box::new(engine));
+        session.start_call(42, true);
+        assert!(session.call_camera_on);
+        session.apply(TgEvent::Call(Box::new(ready_call_info(5, 42, true, true))));
+        // The worker hit a camera-open failure, retried without it, and reported the camera
+        // as unavailable (non-fatally) BEFORE acknowledging the CreateP2p.
+        events
+            .lock()
+            .unwrap()
+            .push_back(calls::CallEngineEvent::CommandFailed {
+                op: calls::CallOp::SetCamera { on: true },
+            });
+        events
+            .lock()
+            .unwrap()
+            .push_back(calls::CallEngineEvent::CommandDone {
+                op: calls::CallOp::CreateP2p,
+            });
+        session.poll_calls_at(Instant::now());
+        // The call continues (Connecting, still video), the camera is off, and "Camera
+        // unavailable" is shown; no call-ending notice was raised.
+        assert!(matches!(
+            session.calls.lifecycle(),
+            calls::Lifecycle::Connecting { is_video: true, .. }
+        ));
+        assert!(!session.call_camera_on);
+        assert_eq!(
+            session.call_camera_off_reason.as_deref(),
+            Some("Camera unavailable")
+        );
+        assert!(session.forward_notice.is_none());
+        let ops = records.lock().unwrap().clone();
+        assert_eq!(
+            ops[0],
+            calls::FakeOp::CreateP2p {
+                user_id: 42,
+                is_video: true,
+                camera_on: true,
+            }
+        );
     }
 }
 /// Non-content sidebar affordance that lets the user pick a gated recognized

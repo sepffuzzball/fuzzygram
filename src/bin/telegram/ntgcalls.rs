@@ -29,6 +29,7 @@
 use std::ffi::{CStr, OsStr, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 
+use super::calls::VideoFrame;
 use super::calls::{CallEngineEvent, CallbackCtx, ConnectionKind};
 use libloading::Library;
 
@@ -39,11 +40,37 @@ use libloading::Library;
 pub const DEFAULT_NTGCALLS_PATH: &str = "/usr/local/lib/libntgcalls.so";
 
 const NTG_OK: c_int = 0;
-/// `ntg_stream_mode::NTG_STREAM_MODE_CAPTURE` (see ntgcalls.h).
-const NTG_STREAM_MODE_CAPTURE: c_int = 0;
-/// `ntg_media_source::NTG_MEDIA_SOURCE_DEVICE` (see ntgcalls.h).
+/// `ntg_stream_mode::NTG_STREAM_MODE_CAPTURE` (see ntgcalls.h). `pub(crate)` so the call
+/// engine can select the capture lane when configuring the video camera source.
+pub(crate) const NTG_STREAM_MODE_CAPTURE: c_int = 0;
+/// `ntg_stream_mode::NTG_STREAM_MODE_PLAYBACK` (see ntgcalls.h). `pub(crate)` so the call
+/// engine can select the playback lane when attaching the remote external camera source.
+pub(crate) const NTG_STREAM_MODE_PLAYBACK: c_int = 1;
+/// `ntg_stream_device::NTG_STREAM_DEVICE_CAMERA` (see ntgcalls.h). Only camera
+/// frames are surfaced to the 1:1 video lane; microphone/speaker frames do not
+/// reach the frames callback.
+const NTG_STREAM_DEVICE_CAMERA: c_int = 2;
+/// `ntg_media_source::NTG_MEDIA_SOURCE_DEVICE` (see ntgcalls.h): an actual
+/// capture device (microphone/speaker/camera) named by `input`.
 #[allow(dead_code)]
-const NTG_MEDIA_SOURCE_DEVICE: c_int = 5;
+const NTG_MEDIA_SOURCE_DEVICE: c_int = 4;
+/// `ntg_media_source::NTG_MEDIA_SOURCE_EXTERNAL` (see ntgcalls.h): the peer
+/// pushes frames into the receiver; `input` is unused. Setting the playback
+/// camera description to this source is what makes remote video frames flow to
+/// the frames callback.
+const NTG_MEDIA_SOURCE_EXTERNAL: c_int = 6;
+/// `ntg_video_rotation::NTG_VIDEO_ROTATION_VIDEO_ROTATION_90` (see ntgcalls.h).
+const NTG_VIDEO_ROTATION_90: c_int = 1;
+/// `ntg_video_rotation::NTG_VIDEO_ROTATION_VIDEO_ROTATION_180` (see ntgcalls.h).
+const NTG_VIDEO_ROTATION_180: c_int = 2;
+/// `ntg_video_rotation::NTG_VIDEO_ROTATION_VIDEO_ROTATION_270` (see ntgcalls.h).
+const NTG_VIDEO_ROTATION_270: c_int = 3;
+/// The maximum video resolution the UI can show. Frames wider than 1280 or
+/// taller than 720 are downscaled (nearest-neighbour) to fit, preserving aspect
+/// ratio; they are never rejected. The cap is applied before the YUV->RGB
+/// conversion so the UI never allocates more than 1280x720x4 bytes per source.
+const VIDEO_MAX_WIDTH: u32 = 1280;
+const VIDEO_MAX_HEIGHT: u32 = 720;
 /// `ntg_connection_state` constants (see ntgcalls.h). Public so the call engine
 /// maps a C state into a typed lifecycle event.
 #[allow(dead_code)]
@@ -85,6 +112,54 @@ impl AudioDescription {
     }
 }
 
+/// `ntg_video_description` (see ntgcalls.h v3.0.7): a camera/screen video
+/// source. For a camera we use `NTG_MEDIA_SOURCE_DEVICE` and point `input` at a
+/// NUL-terminated device name that must stay alive for the duration of the call.
+/// For the playback (remote) camera we use `NTG_MEDIA_SOURCE_EXTERNAL` (see
+/// [`VideoDescription::external`]); that is how NTgCalls is told to deliver
+/// remote video frames to the frames callback instead of writing them out.
+/// `width`/`height`/`fps` of 0 request auto-resolution. Transcribed `#[repr(C)]`
+/// so it matches the C layout exactly.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VideoDescription {
+    media_source: c_int,
+    width: i16,
+    height: i16,
+    fps: u8,
+    input: *mut c_char,
+    keep_open: bool,
+}
+
+impl VideoDescription {
+    /// A camera device description. `input` points to the (already
+    /// NUL-terminated) device name; the caller keeps the bytes alive until the
+    /// call that uses it is stopped. Auto-resolution is requested.
+    pub fn camera(input: *mut c_char) -> Self {
+        Self {
+            media_source: NTG_MEDIA_SOURCE_DEVICE,
+            width: 0,
+            height: 0,
+            fps: 0,
+            input,
+            keep_open: false,
+        }
+    }
+
+    /// An external (non-`input`) video source used to receive remote video
+    /// frames via the frames callback. `input` is not read.
+    pub fn external() -> Self {
+        Self {
+            media_source: NTG_MEDIA_SOURCE_EXTERNAL,
+            width: 0,
+            height: 0,
+            fps: 0,
+            input: std::ptr::null_mut(),
+            keep_open: false,
+        }
+    }
+}
+
 /// Mirrors the by-value C struct `ntg_media_description` from ntgcalls.h. Each
 /// field is a pointer to a description struct; a NULL field means "no source
 /// for that stream". An all-NULL value requests streams that need no device and
@@ -94,8 +169,8 @@ impl AudioDescription {
 pub struct MediaDescription {
     microphone: *mut AudioDescription,
     speaker: *mut AudioDescription,
-    camera: *mut c_void,
-    screen: *mut c_void,
+    camera: *mut VideoDescription,
+    screen: *mut VideoDescription,
 }
 
 impl MediaDescription {
@@ -106,10 +181,33 @@ impl MediaDescription {
         mic: Option<*mut AudioDescription>,
         speaker: Option<*mut AudioDescription>,
     ) -> Self {
+        Self::capture(mic, speaker, None)
+    }
+
+    /// A capture media description from the given devices. `camera` is `None`
+    /// for a voice call or when the camera is off; `Some(camera)` attaches the
+    /// camera as a capture source. `screen` is never used by this lane.
+    pub fn capture(
+        mic: Option<*mut AudioDescription>,
+        speaker: Option<*mut AudioDescription>,
+        camera: Option<*mut VideoDescription>,
+    ) -> Self {
         Self {
             microphone: mic.unwrap_or(std::ptr::null_mut()),
             speaker: speaker.unwrap_or(std::ptr::null_mut()),
-            camera: std::ptr::null_mut(),
+            camera: camera.unwrap_or(std::ptr::null_mut()),
+            screen: std::ptr::null_mut(),
+        }
+    }
+
+    /// A playback media description with only an external camera source. This is
+    /// what tells NTgCalls to surface remote video frames to the frames callback
+    /// for a 1:1 video call; microphone/speaker playback stays unused.
+    pub fn playback_external_camera(camera: *mut VideoDescription) -> Self {
+        Self {
+            microphone: std::ptr::null_mut(),
+            speaker: std::ptr::null_mut(),
+            camera,
             screen: std::ptr::null_mut(),
         }
     }
@@ -215,6 +313,50 @@ pub type ConnectionCb = unsafe extern "C" fn(*mut c_void, i64, ConnectionInfo, *
 /// worker thread; it must only copy the bytes and enqueue an event.
 pub type SignalingCb = unsafe extern "C" fn(*mut c_void, i64, *const u8, usize, *mut c_void);
 
+/// `ntg_video_rotation` (see ntgcalls.h v3.0.7) is carried as an `int` on the C
+/// side; the Rust callback maps it before converting. Kept private because no
+/// external module needs the raw enum.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VideoRotation {
+    Zero = 0,
+    Ninety = 1,
+    OneEighty = 2,
+    TwoSeventy = 3,
+}
+
+/// `ntg_frame_data` (see ntgcalls.h v3.0.7): per-frame metadata. `rotation`
+/// tells us how the frame must be rotated for display; `width`/`height` are the
+/// dimensions of the raw I420 buffer the frame data points to. Transcribed
+/// `#[repr(C)]` so it matches the C layout exactly.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct FrameData {
+    pub(crate) absolute_capture_timestamp_ms: i64,
+    pub(crate) rotation: c_int,
+    pub(crate) width: u16,
+    pub(crate) height: u16,
+}
+
+/// `ntg_frame` (see ntgcalls.h v3.0.7): a single video frame. `data` points to
+/// `data_len` bytes of I420 (`YUV420p`) pixel data owned by NTgCalls for the
+/// duration of the frames callback, so it must be converted/copied before the
+/// callback returns. Transcribed `#[repr(C)]` so it matches the C layout.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Frame {
+    pub(crate) ssrc: i64,
+    pub(crate) data: *mut u8,
+    pub(crate) data_len: usize,
+    pub(crate) frame_data: FrameData,
+}
+
+/// `ntg_frames_callback_cb` (see ntgcalls.h v3.0.7). Fires on an NTgCalls worker
+/// thread with an array of in-flight frames; it converts the I420 frames to RGBA
+/// (off the UI thread), caps the resolution, and stores only the latest frame per
+/// source in the shared mailbox, never touching UI state.
+pub type FramesCb =
+    unsafe extern "C" fn(*mut c_void, i64, c_int, c_int, *const Frame, usize, *mut c_void);
+
 type CreateInstance = unsafe extern "C" fn() -> *mut c_void;
 type Destroy = unsafe extern "C" fn(*mut c_void);
 type GetVersion = unsafe extern "C" fn() -> *const c_char;
@@ -245,6 +387,12 @@ type Unmute = unsafe extern "C" fn(*mut c_void, i64, *mut bool) -> c_int;
 type GetMediaDevices = unsafe extern "C" fn(*mut MediaDevices) -> c_int;
 type ProtocolFree = unsafe extern "C" fn(*mut Protocol);
 type MediaDevicesFree = unsafe extern "C" fn(*mut MediaDevices);
+type OnFramesCallback = unsafe extern "C" fn(*mut c_void, FramesCb, *mut c_void) -> c_int;
+
+/// The (microphone, speaker, camera) device names reported by the library's first
+/// matching entries, each `None` when that device kind is absent. Factored into a
+/// type alias so `default_devices` keeps a readable signature.
+type DefaultDevices = (Option<String>, Option<String>, Option<String>);
 
 /// A loaded NTgCalls instance handle plus the C functions the call lane uses.
 /// The [`Library`] is leaked (never `dlclose`d) so the NTgCalls worker threads
@@ -268,6 +416,7 @@ pub struct Ntgcalls {
     send_signaling_data: SendSignalingData,
     on_signaling_data_callback: OnSignalingDataCallback,
     on_connection_change_callback: OnConnectionChangeCallback,
+    on_frames_callback: OnFramesCallback,
     mute: Mute,
     unmute: Unmute,
     get_media_devices: GetMediaDevices,
@@ -319,6 +468,7 @@ impl Ntgcalls {
             get_media_devices,
             protocol_free,
             media_devices_free,
+            on_frames_callback,
             // SAFETY: each fn-pointer type alias is transcribed from ntgcalls.h
             // v3.0.7 and must match the exported signature; library.get
             // dereferences the symbol address and yields a fn pointer. The
@@ -380,6 +530,9 @@ impl Ntgcalls {
                 *library
                     .get::<MediaDevicesFree>(b"ntg_media_devices_free\0")
                     .map_err(missing)?,
+                *library
+                    .get::<OnFramesCallback>(b"ntg_on_frames_callback\0")
+                    .map_err(missing)?,
             )
         };
 
@@ -417,6 +570,7 @@ impl Ntgcalls {
             send_signaling_data,
             on_signaling_data_callback,
             on_connection_change_callback,
+            on_frames_callback,
             mute,
             unmute,
             get_media_devices,
@@ -455,17 +609,21 @@ impl Ntgcalls {
         Ok(payload)
     }
 
-    /// Set capture sources for a call. An all-NULL [`MediaDescription`] means no
-    /// microphone/speaker/camera/screen is attached, so no audio device and no
-    /// ffmpeg child are required. Callers keep any `AudioDescription`/device-name
-    /// byte buffers alive for the duration of the call.
-    pub fn set_stream_sources(&self, chat_id: i64, media: MediaDescription) -> Result<(), String> {
+    /// Set stream sources for a call in the given `mode` (`NTG_STREAM_MODE_CAPTURE`
+    /// to configure what we send, `NTG_STREAM_MODE_PLAYBACK` to configure what we
+    /// receive). An all-NULL [`MediaDescription`] means no source for any stream.
+    /// Callers keep any `AudioDescription`/`VideoDescription`/device-name byte
+    /// buffers alive for the duration of the call.
+    pub fn set_stream_sources(
+        &self,
+        chat_id: i64,
+        mode: c_int,
+        media: MediaDescription,
+    ) -> Result<(), String> {
         // SAFETY: signature matches ntgcalls.h; media is passed by value. The
-        // audio-description pointers are read synchronously by the library, and
-        // the caller guarantees they stay alive for the call's lifetime.
-        let rc = unsafe {
-            (self.set_stream_sources)(self.instance, chat_id, NTG_STREAM_MODE_CAPTURE, media)
-        };
+        // audio/video-description pointers are read synchronously by the library,
+        // and the caller guarantees they stay alive for the call's lifetime.
+        let rc = unsafe { (self.set_stream_sources)(self.instance, chat_id, mode, media) };
         if rc != NTG_OK {
             return Err(self.map_error(rc));
         }
@@ -630,6 +788,19 @@ impl Ntgcalls {
         Ok(())
     }
 
+    /// Register the frames callback. `cb` fires on an NTgCalls worker thread with
+    /// in-flight video frames; `user_data` is handed back verbatim and must
+    /// outlive the instance (see the engine's leaked context in `calls.rs`).
+    pub fn on_frames_callback(&self, cb: FramesCb, user_data: *mut c_void) -> Result<(), String> {
+        // SAFETY: registration signature matches ntgcalls.h; user_data validity is
+        // documented by the caller (engine) and must outlive this instance.
+        let rc = unsafe { (self.on_frames_callback)(self.instance, cb, user_data) };
+        if rc != NTG_OK {
+            return Err(self.map_error(rc));
+        }
+        Ok(())
+    }
+
     /// Mute the microphone for the call. Returns the new mute state written to
     /// `out` (the library reports the actual state it set).
     pub fn mute(&self, user_id: i64) -> Result<bool, String> {
@@ -654,10 +825,10 @@ impl Ntgcalls {
         Ok(out)
     }
 
-    /// Enumerate audio devices and return the names of the first microphone and
-    /// first speaker (the system defaults we use). A `None` element means no
-    /// such device was found.
-    pub fn default_audio_devices(&self) -> Result<(Option<String>, Option<String>), String> {
+    /// Enumerate audio+videos devices and return the names of the first
+    /// microphone, first speaker, and first camera (the system defaults we use).
+    /// A `None` element means no such device was found.
+    pub fn default_devices(&self) -> Result<DefaultDevices, String> {
         let mut devices = MediaDevices {
             microphone: std::ptr::null_mut(),
             microphone_len: 0,
@@ -692,10 +863,19 @@ impl Ntgcalls {
         };
         let mic = first(devices.microphone, devices.microphone_len);
         let speaker = first(devices.speaker, devices.speaker_len);
+        let camera = first(devices.camera, devices.camera_len);
         // SAFETY: devices was allocated/filled by the library and is released exactly
         // once here.
         unsafe { (self.media_devices_free)(&mut devices) };
-        Ok((mic, speaker))
+        Ok((mic, speaker, camera))
+    }
+
+    /// Enumerate audio devices and return the names of the first microphone and
+    /// first speaker (the system defaults we use). A `None` element means no
+    /// such device was found.
+    pub fn default_audio_devices(&self) -> Result<(Option<String>, Option<String>), String> {
+        self.default_devices()
+            .map(|(mic, speaker, _camera)| (mic, speaker))
     }
 
     /// Stop a call. After this the call can no longer be used.
@@ -828,9 +1008,160 @@ pub(crate) unsafe extern "C" fn connection_cb(
     let _ = ctx.tx.send(CallEngineEvent::Connection { chat_id, state });
 }
 
+/// NTgCalls frames callback. Fires on an NTgCalls C++ thread as video frames are
+/// produced; it only converts the I420 pixels to RGBA (capped to 1280x720) and
+/// stores the latest frame per source in the shared mailbox, never touching UI
+/// state. Defined here so every `unsafe` block stays in this module.
+///
+/// # SAFETY
+/// `user_data` must be the leaked [`CallbackCtx`] (never null, valid for the
+/// process lifetime). `frames` points to `frames_len` contiguous [`Frame`]s and
+/// each `Frame.data` to `data_len` bytes owned by NTgCalls for the duration of
+/// this callback; both are read before the callback returns.
+pub(crate) unsafe extern "C" fn frames_cb(
+    _handle: *mut c_void,
+    _chat_id: i64,
+    mode: c_int,
+    device: c_int,
+    frames: *const Frame,
+    frames_len: usize,
+    user_data: *mut c_void,
+) {
+    if user_data.is_null() || frames.is_null() || frames_len == 0 {
+        return;
+    }
+    // Only camera video frames matter for the 1:1 lane. NTgCalls does not
+    // surface microphone/speaker frames, and screen capture is unused here.
+    if device != NTG_STREAM_DEVICE_CAMERA {
+        return;
+    }
+    let is_self = mode == NTG_STREAM_MODE_CAPTURE;
+    // SAFETY: user_data is the leaked CallbackCtx, valid for the process lifetime.
+    let ctx = unsafe { &*(user_data as *const CallbackCtx) };
+    // SAFETY: frames points to frames_len contiguous Frame values (ntgcalls.h
+    // documents this), and each Frame.data points to frame.data_len bytes owned
+    // by NTgCalls for the duration of this callback. We convert before returning.
+    //
+    // Every frame is converted to RGBA *before* the mailbox lock is taken: the
+    // conversion is the expensive and potentially fallible step, so keeping it
+    // out of the critical section minimizes lock hold-time and ensures a panic
+    // during conversion can neither block other callbacks nor poison the lock.
+    let mut converted: Vec<VideoFrame> = Vec::new();
+    for i in 0..frames_len {
+        let frame = unsafe { &*frames.add(i) };
+        if frame.data.is_null() || frame.data_len == 0 {
+            continue;
+        }
+        let width = frame.frame_data.width as u32;
+        let height = frame.frame_data.height as u32;
+        // SAFETY: frame.data is a valid pointer to frame.data_len bytes, as
+        // documented above; the slice lives only for this callback.
+        let data = unsafe { std::slice::from_raw_parts(frame.data, frame.data_len) };
+        if let Some((out_w, out_h, rgba)) =
+            convert_i420_to_rgba(data, width, height, frame.frame_data.rotation)
+        {
+            converted.push(VideoFrame {
+                width: out_w,
+                height: out_h,
+                rgba,
+            });
+        }
+    }
+    if converted.is_empty() {
+        return;
+    }
+    // A panic must never cross the FFI boundary, so a poisoned mailbox is recovered
+    // in-place rather than unwrapped (the frames themselves are always valid). The
+    // lock is taken only after conversion, and the last frame per source wins.
+    let mut mailbox = ctx.frames.lock().unwrap_or_else(|e| e.into_inner());
+    for video in converted {
+        if is_self {
+            mailbox.self_view = Some(video);
+        } else {
+            mailbox.remote = Some(video);
+        }
+    }
+}
+
+/// Convert an I420 (`YUV420p`) frame to RGBA, capping the resolution at
+/// 1280x720 before conversion. The source is never upscaled; if it is larger
+/// than the cap it is downscaled (nearest-neighbour) preserving aspect ratio.
+/// `rotation` carries the C `ntg_video_rotation` value, and 90/270 degree
+/// rotations swap the output dimensions and transpose the pixels so the UI never
+/// has to rotate the texture. Returns `None` for degenerate input.
+fn convert_i420_to_rgba(
+    data: &[u8],
+    src_w: u32,
+    src_h: u32,
+    rotation: c_int,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if src_w == 0 || src_h == 0 || data.is_empty() {
+        return None;
+    }
+    // Resolve the C rotation enum to a typed value; anything unknown is 0.
+    let rotation = match rotation {
+        NTG_VIDEO_ROTATION_90 => VideoRotation::Ninety,
+        NTG_VIDEO_ROTATION_180 => VideoRotation::OneEighty,
+        NTG_VIDEO_ROTATION_270 => VideoRotation::TwoSeventy,
+        _ => VideoRotation::Zero,
+    };
+    // Downscale to fit the cap, preserving aspect ratio; never upscale.
+    let scale = (VIDEO_MAX_WIDTH as f32 / src_w as f32)
+        .min(VIDEO_MAX_HEIGHT as f32 / src_h as f32)
+        .min(1.0);
+    let cap_w = ((src_w as f32 * scale).floor() as u32).max(1);
+    let cap_h = ((src_h as f32 * scale).floor() as u32).max(1);
+    let (out_w, out_h) = match rotation {
+        VideoRotation::Ninety | VideoRotation::TwoSeventy => (cap_h, cap_w),
+        _ => (cap_w, cap_h),
+    };
+    let y_size = (src_w as usize) * (src_h as usize);
+    let uv_w = (src_w as usize / 2).max(1);
+    let uv_h = (src_h as usize / 2).max(1);
+    let uv_size = uv_w * uv_h;
+    let needed = y_size + 2 * uv_size;
+    if data.len() < needed {
+        return None;
+    }
+    let mut rgba = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+    for oy in 0..out_h {
+        for ox in 0..out_w {
+            // Map the output pixel to the capture-space coordinate.
+            let (cx, cy) = match rotation {
+                VideoRotation::Zero => (ox, oy),
+                VideoRotation::Ninety => (oy, cap_h - 1 - ox),
+                VideoRotation::OneEighty => (cap_w - 1 - ox, cap_h - 1 - oy),
+                VideoRotation::TwoSeventy => (cap_w - 1 - oy, ox),
+            };
+            // Map the capture-space coordinate back to the source (downscale sample).
+            let sx = ((cx as u64 * src_w as u64) / cap_w as u64).min(src_w as u64 - 1) as usize;
+            let sy = ((cy as u64 * src_h as u64) / cap_h as u64).min(src_h as u64 - 1) as usize;
+            let y = data[sy * (src_w as usize) + sx] as f32;
+            let ux = (sx / 2).min(uv_w - 1);
+            let uy = (sy / 2).min(uv_h - 1);
+            let u = data[y_size + uy * uv_w + ux] as f32;
+            let v = data[y_size + uv_size + uy * uv_w + ux] as f32;
+            // BT.601 limited-range YUV->RGB (libyuv-style).
+            let c = y - 16.0;
+            let d = u - 128.0;
+            let e = v - 128.0;
+            let r = (1.164 * c + 1.596 * e).clamp(0.0, 255.0) as u8;
+            let g = (1.164 * c - 0.392 * d - 0.813 * e).clamp(0.0, 255.0) as u8;
+            let b = (1.164 * c + 2.017 * d).clamp(0.0, 255.0) as u8;
+            let idx = (oy as usize * out_w as usize + ox as usize) * 4;
+            rgba[idx] = r;
+            rgba[idx + 1] = g;
+            rgba[idx + 2] = b;
+            rgba[idx + 3] = 255;
+        }
+    }
+    Some((out_w, out_h, rgba))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::CString;
     use std::path::Path;
 
     #[test]
@@ -938,7 +1269,11 @@ mod tests {
         // reads NULL as "no source for that stream", so this needs no device and
         // no ffmpeg child.
         calls
-            .set_stream_sources(chat_id, MediaDescription::default())
+            .set_stream_sources(
+                chat_id,
+                NTG_STREAM_MODE_CAPTURE,
+                MediaDescription::default(),
+            )
             .expect("set no-microphone capture sources");
         calls.stop(chat_id).expect("stop the group call");
     }
@@ -964,8 +1299,151 @@ mod tests {
         let user_id: i64 = 123456789;
         calls.create_p2p_call(user_id).expect("create a p2p call");
         calls
-            .set_stream_sources(user_id, MediaDescription::default())
+            .set_stream_sources(
+                user_id,
+                NTG_STREAM_MODE_CAPTURE,
+                MediaDescription::default(),
+            )
             .expect("set no-device source on the p2p call");
         calls.stop(user_id).expect("stop the p2p call");
+    }
+
+    /// Requires FUZZYGRAM_NTGCALLS to point at the v3.0.7 libntgcalls.so. No
+    /// network and no credentials: enumerates the camera devices (printing only
+    /// the count, never a device name), creates a p2p call with a video camera
+    /// description when a camera exists (otherwise without), attaches it on the
+    /// capture lane, stops, and reports success. Exercises the actual `is_video`
+    /// path through the real shared library.
+    #[test]
+    #[ignore = "requires FUZZYGRAM_NTGCALLS pointing at the v3.0.7 libntgcalls.so; no network"]
+    fn ntgcalls_video_spike_enumerates_cameras_and_stops() {
+        let path = resolve_library_path()
+            .expect("set FUZZYGRAM_NTGCALLS to the absolute path of the v3.0.7 libntgcalls.so");
+        let calls = Ntgcalls::load(&path).expect("load the NTgCalls shared library");
+        let (_, _, camera_name) = calls
+            .default_devices()
+            .expect("enumerate the media devices");
+        if let Some(name) = &camera_name {
+            // Report the count only; never log the device name (it may be a
+            // hardware identifier not meaningful to the user).
+            println!("camera available = 1/1 ({} bytes of name)", name.len());
+        } else {
+            println!("camera available = 0/1");
+        }
+        let user_id: i64 = 987654321;
+        calls.create_p2p_call(user_id).expect("create a p2p call");
+        // Attach the camera when it exists (is_video path); otherwise create the
+        // call without a camera source, as the session does when none is present.
+        // Keep the CString and the VideoDescription alive across the synchronous
+        // set_stream_sources call.
+        let camera_c = camera_name
+            .as_deref()
+            .map(|name| CString::new(name).unwrap_or_default());
+        let camera_desc = camera_c
+            .as_ref()
+            .map(|c| VideoDescription::camera(c.as_ptr() as *mut c_char));
+        let media = MediaDescription::capture(
+            None,
+            None,
+            camera_desc
+                .as_ref()
+                .map(|v| v as *const VideoDescription as *mut VideoDescription),
+        );
+        calls
+            .set_stream_sources(user_id, NTG_STREAM_MODE_CAPTURE, media)
+            .expect("set capture sources on the video p2p call");
+        calls
+            .set_stream_sources(
+                user_id,
+                NTG_STREAM_MODE_PLAYBACK,
+                MediaDescription::playback_external_camera(&VideoDescription::external()
+                    as *const VideoDescription
+                    as *mut VideoDescription),
+            )
+            .expect("set playback external camera for the video p2p call");
+        calls
+            .skip_exchange(user_id, &[], false)
+            .expect("skip exchange on the video p2p call");
+        calls.stop(user_id).expect("stop the video p2p call");
+    }
+
+    #[test]
+    fn i420_conversion_black_frame_preserves_dims() {
+        // A 2x2 I420 frame: Y plane 4 bytes, U and V planes 1 byte each.
+        // Y=16, U=128, V=128 is the limited-range black point.
+        let data = [16u8, 16, 16, 16, 128, 128];
+        let (w, h, rgba) = convert_i420_to_rgba(&data, 2, 2, 0).expect("convert the frame");
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(rgba.len(), 2 * 2 * 4);
+        assert!(rgba.iter().all(|&b| b == 0 || b == 255));
+        // Each pixel is opaque black (RGBA) => all RGB bytes 0, alpha 255.
+        for px in rgba.chunks_exact(4) {
+            assert_eq!(&px[0..3], &[0, 0, 0]);
+            assert_eq!(px[3], 255);
+        }
+    }
+
+    #[test]
+    fn i420_conversion_swaps_dims_on_90_rotation() {
+        // 4x2 source; a 90 degree rotation must swap width/height.
+        let data = vec![0u8; 4 * 2 + 2 * 2];
+        let (w, h, rgba) = convert_i420_to_rgba(&data, 4, 2, 1).expect("convert the frame");
+        assert_eq!((w, h), (2, 4));
+        assert_eq!(rgba.len(), 2 * 4 * 4);
+    }
+
+    #[test]
+    fn i420_conversion_downscales_to_cap_and_keeps_aspect() {
+        // 2560x720 is above the 1280x720 cap; it must be downscaled (never
+        // rejected), preserving the aspect ratio to 1280x360.
+        let src_w = 2560u32;
+        let src_h = 720u32;
+        let y_size = (src_w * src_h) as usize;
+        let uv_w = (src_w / 2) as usize;
+        let uv_h = (src_h / 2) as usize;
+        let uv_size = uv_w * uv_h;
+        let mut data = vec![0u8; y_size + 2 * uv_size];
+        // Black point.
+        for b in data.iter_mut() {
+            *b = 16;
+        }
+        for b in data[y_size..].iter_mut() {
+            *b = 128;
+        }
+        let (w, h, rgba) = convert_i420_to_rgba(&data, src_w, src_h, 0).expect("convert the frame");
+        assert_eq!((w, h), (1280, 360));
+        assert_eq!(rgba.len(), (1280 * 360 * 4) as usize);
+    }
+
+    #[test]
+    fn i420_conversion_2560x1440_downscales_within_cap_keeping_aspect() {
+        // 2560x1440 (16:9) is above the cap; it must be downscaled to at most 1280x720,
+        // preserving the aspect ratio exactly.
+        let src_w = 2560u32;
+        let src_h = 1440u32;
+        let y_size = (src_w * src_h) as usize;
+        let uv_w = (src_w / 2) as usize;
+        let uv_h = (src_h / 2) as usize;
+        let uv_size = uv_w * uv_h;
+        let mut data = vec![0u8; y_size + 2 * uv_size];
+        // Black point so every RGB byte is 0 and alpha 255; the dims are what matters.
+        for b in data.iter_mut() {
+            *b = 16;
+        }
+        for b in data[y_size..].iter_mut() {
+            *b = 128;
+        }
+        let (w, h, rgba) = convert_i420_to_rgba(&data, src_w, src_h, 0).expect("convert the frame");
+        assert_eq!((w, h), (1280, 720));
+        assert_eq!(rgba.len(), (1280 * 720 * 4) as usize);
+    }
+
+    #[test]
+    fn i420_conversion_rejects_degenerate_input() {
+        // A zero-dimension frame (even with data) is rejected as None.
+        assert!(convert_i420_to_rgba(&[0u8; 4], 0, 0, 0).is_none());
+        assert!(convert_i420_to_rgba(&[], 0, 0, 0).is_none());
+        // Too-short buffer for the claimed dimensions.
+        assert!(convert_i420_to_rgba(&[0u8; 3], 4, 4, 0).is_none());
     }
 }

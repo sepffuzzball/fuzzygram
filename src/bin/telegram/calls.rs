@@ -21,12 +21,14 @@
 
 use std::ffi::{CString, c_char, c_void};
 use std::fmt;
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use super::ntgcalls::{self, AudioDescription, MediaDescription, Ntgcalls, RtcServer};
+use super::ntgcalls::{
+    self, AudioDescription, MediaDescription, Ntgcalls, RtcServer, VideoDescription,
+};
 
 /// `@extra` prefix for correlated call requests.
 pub const EXTRA_PREFIX: &str = "fzvc";
@@ -91,6 +93,53 @@ pub enum ConnectionKind {
     Closed,
 }
 
+/// A decoded video frame for the UI. Conversion from the NTgCalls I420 frame
+/// happens off the UI thread (in the frames callback inside [`super::ntgcalls`]),
+/// so the UI only ever receives an RGBA pixel buffer plus its dimensions. The
+/// frame is bounded (a single latest frame per source is kept), so it can never
+/// grow without limit.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VideoFrame {
+    /// Decoded width in pixels (already rotation- and cap-applied).
+    pub width: u32,
+    /// Decoded height in pixels (already rotation- and cap-applied).
+    pub height: u32,
+    /// `width * height * 4` RGBA bytes (opaque alpha = 255).
+    pub rgba: Vec<u8>,
+}
+
+/// The mailbox keeping only the newest decoded frame per source (remote and
+/// self preview). Older frames are dropped rather than queued, so the mailbox is
+/// never unbounded. Shared between the NTgCalls frames callback (writer) and the
+/// session UI (reader) via `Arc<Mutex<VideoFrames>>`.
+#[derive(Default)]
+pub struct VideoFrames {
+    /// Latest incoming (remote peer) video frame.
+    pub remote: Option<VideoFrame>,
+    /// Latest self-camera (capture) frame, used for the local preview.
+    pub self_view: Option<VideoFrame>,
+}
+
+/// Which video source a [`VideoFrame`] belongs to (remote peer vs local camera
+/// preview). The frames callback uses this to route a frame to the right mailbox
+/// slot; tests inject frames the same way. Test-only (references come from the
+/// `#[cfg(test)]` fake engine's frame injection).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoSource {
+    /// Incoming video from the remote peer (playback external camera).
+    Remote,
+    /// The local camera capture (self preview).
+    SelfView,
+}
+
+/// A convenience getter for the number of bytes an RGBA [`VideoFrame`] would
+/// need, used only for bounds checks in tests.
+#[cfg(test)]
+pub fn video_frame_byte_len(width: u32, height: u32) -> usize {
+    (width as usize) * (height as usize) * 4
+}
+
 /// One engine command op, matched back to the [`CallEngineEvent::CommandDone`] /
 /// [`CallEngineEvent::CommandFailed`] the worker emits for it. The session uses it
 /// to gate state changes (e.g. mute only applies on `CommandDone`).
@@ -101,6 +150,7 @@ pub enum CallOp {
     ConnectP2p,
     SendSignaling,
     SetMute { muted: bool },
+    SetCamera { on: bool },
     Stop,
 }
 
@@ -160,8 +210,15 @@ pub struct CallServer {
 /// egui thread never waits on a C call.
 pub trait CallEngine: Send {
     /// Open the p2p transport to `user_id` (the NTgCalls counterpart of
-    /// `createCall`/`acceptCall`; no network is dialled yet).
-    fn create_p2p(&self, user_id: i64) -> Result<(), CallError>;
+    /// `createCall`/`acceptCall`; no network is dialled yet). `is_video` enables
+    /// the video lane (the worker attaches the remote external camera source so
+    /// incoming frames flow); `camera_on` additionally requests the local camera
+    /// capture source when a camera device exists.
+    fn create_p2p(&self, user_id: i64, is_video: bool, camera_on: bool) -> Result<(), CallError>;
+    /// Toggle the local camera for the call (enqueue-only). The resulting state
+    /// is reported asynchronously via `CommandDone(SetCamera { on })`, so it
+    /// carries no return value.
+    fn set_camera(&self, user_id: i64, on: bool) -> Result<(), CallError>;
     /// Hand the derived DH encryption key to NTgCalls, skipping key exchange.
     fn skip_exchange(&self, user_id: i64, key: &[u8], is_outgoing: bool) -> Result<(), CallError>;
     /// Connect the p2p transport using the negotiated relay servers.
@@ -182,6 +239,19 @@ pub trait CallEngine: Send {
     fn stop(&self, user_id: i64) -> Result<(), CallError>;
     /// Pop the next pending engine event, or `None` when nothing is pending.
     fn try_next_event(&self) -> Option<CallEngineEvent>;
+    /// The shared mailbox holding only the latest video frame per source. The
+    /// default returns an empty mailbox (used by the fake engine); the real
+    /// engine returns its actual shared handle.
+    fn frame_views(&self) -> Arc<Mutex<VideoFrames>> {
+        Arc::new(Mutex::new(VideoFrames::default()))
+    }
+    /// Clear both stored video frames (on call end). The default is a no-op.
+    fn clear_frames(&self) {}
+    /// Whether a local camera device exists (used to decide the initial camera
+    /// state). Defaults to `false`; the fake engine may override it.
+    fn camera_available(&self) -> bool {
+        false
+    }
     /// The WebRTC library versions to advertise in `callProtocol`, when the
     /// engine is loaded and has reported them (via `ntg_get_protocol`).
     fn library_versions(&self) -> Option<Vec<String>> {
@@ -282,9 +352,17 @@ pub enum Lifecycle {
     /// No call known.
     Idle,
     /// Outgoing dialing, waiting for the peer to accept.
-    Dialing { peer: i64, call_id: i32 },
+    Dialing {
+        peer: i64,
+        call_id: i32,
+        is_video: bool,
+    },
     /// Incoming, awaiting the user's accept/decline.
-    Incoming { peer: i64, call_id: i32 },
+    Incoming {
+        peer: i64,
+        call_id: i32,
+        is_video: bool,
+    },
     /// Exchanging keys / connecting before the transport is established. The ready
     /// emojis are already known and shown while connecting.
     Connecting {
@@ -293,6 +371,7 @@ pub enum Lifecycle {
         is_outgoing: bool,
         started: Instant,
         emojis: Vec<String>,
+        is_video: bool,
     },
     /// An established, in-progress call.
     Live {
@@ -302,6 +381,7 @@ pub enum Lifecycle {
         started: Instant,
         muted: bool,
         emojis: Vec<String>,
+        is_video: bool,
     },
 }
 
@@ -326,6 +406,16 @@ impl Lifecycle {
     }
     pub fn is_active(&self) -> bool {
         !matches!(self, Lifecycle::Idle)
+    }
+    /// Whether this is a video call. `false` for `Idle` and for voice calls.
+    pub fn is_video(&self) -> bool {
+        match self {
+            Lifecycle::Dialing { is_video, .. }
+            | Lifecycle::Incoming { is_video, .. }
+            | Lifecycle::Connecting { is_video, .. }
+            | Lifecycle::Live { is_video, .. } => *is_video,
+            Lifecycle::Idle => false,
+        }
     }
     /// The elapsed call duration in whole seconds, counted only once the call is
     /// actually established (`Live`); `None` while dialing/connecting, so a discard
@@ -494,6 +584,8 @@ impl CallSession {
 enum Command {
     CreateP2p {
         user_id: i64,
+        is_video: bool,
+        camera_on: bool,
     },
     SkipExchange {
         user_id: i64,
@@ -515,19 +607,25 @@ enum Command {
         user_id: i64,
         muted: bool,
     },
+    SetCamera {
+        user_id: i64,
+        on: bool,
+    },
     Stop {
         user_id: i64,
     },
 }
 
-/// The context handed to NTgCalls callbacks as `user_data`. It only carries an
-/// mpsc sender; callbacks (which fire on NTgCalls C++ threads) enqueue a typed
-/// event and never touch UI state. It is leaked for the process lifetime so a
-/// late callback never dereferences a freed pointer. `pub(crate)` because the C
-/// callback trampolines live in [`super::ntgcalls`] (keeping every `unsafe` block
-/// in that module) and must reach the sender through this context.
+/// The context handed to NTgCalls callbacks as `user_data`. It carries an mpsc
+/// sender and the shared video-frame mailbox. Callbacks (which fire on NTgCalls
+/// C++ threads) enqueue a typed event and write frames into the mailbox, never
+/// touching UI state. It is leaked for the process lifetime so a late callback
+/// never dereferences a freed pointer. `pub(crate)` because the C callback
+/// trampolines live in [`super::ntgcalls`] (keeping every `unsafe` block in that
+/// module) and must reach the sender/mailbox through this context.
 pub(crate) struct CallbackCtx {
     pub(crate) tx: Sender<CallEngineEvent>,
+    pub(crate) frames: Arc<Mutex<VideoFrames>>,
 }
 
 /// The real call engine. Commands are sent to one dedicated worker thread (the
@@ -543,6 +641,13 @@ pub struct NtgcallsEngine {
     /// construction. The session reads this to build `callProtocol` before a call;
     /// the worker never re-queries it (the value is stable for the process).
     worker_versions: Option<Vec<String>>,
+    /// The shared mailbox keeping only the latest video frame per source. The
+    /// worker's frames callback writes to it; the session reads it to render the
+    /// remote/self video. Drops older frames, so it is always bounded.
+    frames: Arc<Mutex<VideoFrames>>,
+    /// Whether a camera device exists, determined during engine setup. The
+    /// session uses this to decide the initial camera-on state for a video call.
+    camera_available: bool,
 }
 
 impl NtgcallsEngine {
@@ -554,25 +659,46 @@ impl NtgcallsEngine {
             .protocol()
             .ok()
             .map(|protocol| protocol.library_versions.clone());
+        // Enumerate the default media devices once, at setup, so the worker can
+        // attach the camera and the session can decide the initial camera state.
+        // No device on a headless host yields None for each.
+        let (mic_name, speaker_name, camera_name) =
+            calls.default_devices().unwrap_or((None, None, None));
+        let camera_available = camera_name.is_some();
+        let frames = Arc::new(Mutex::new(VideoFrames::default()));
         let (events_tx, events_rx) = mpsc::channel();
         let (commands_tx, commands_rx) = mpsc::channel();
         // Leak the callback context: it must outlive the NTgCalls instance (and any of
         // its worker threads). Since NTgCalls threads may outlive a call, a leaked
         // (process-lifetime) context guarantees the user_data pointer handed to the C
         // callbacks never dangles. The sender stays valid for as long as the context
-        // is leaked; the receiver is the engine's `events` channel.
+        // is leaked; the receiver is the engine's `events` channel. The shared frame
+        // mailbox is cloned in so the frames callback can write to it.
         let ctx = Arc::new(CallbackCtx {
             tx: events_tx.clone(),
+            frames: Arc::clone(&frames),
         });
         let worker = std::thread::Builder::new()
             .name("fzvc".to_string())
-            .spawn(move || worker_loop(calls, commands_rx, events_tx, ctx))
+            .spawn(move || {
+                worker_loop(
+                    calls,
+                    commands_rx,
+                    events_tx,
+                    ctx,
+                    mic_name,
+                    speaker_name,
+                    camera_name,
+                )
+            })
             .expect("spawn the call engine worker thread");
         Self {
             commands: commands_tx,
             events: events_rx,
             worker: Some(worker),
             worker_versions,
+            frames,
+            camera_available,
         }
     }
 
@@ -599,8 +725,15 @@ impl Drop for NtgcallsEngine {
 }
 
 impl CallEngine for NtgcallsEngine {
-    fn create_p2p(&self, user_id: i64) -> Result<(), CallError> {
-        self.dispatch(Command::CreateP2p { user_id })
+    fn create_p2p(&self, user_id: i64, is_video: bool, camera_on: bool) -> Result<(), CallError> {
+        self.dispatch(Command::CreateP2p {
+            user_id,
+            is_video,
+            camera_on,
+        })
+    }
+    fn set_camera(&self, user_id: i64, on: bool) -> Result<(), CallError> {
+        self.dispatch(Command::SetCamera { user_id, on })
     }
     fn skip_exchange(&self, user_id: i64, key: &[u8], is_outgoing: bool) -> Result<(), CallError> {
         self.dispatch(Command::SkipExchange {
@@ -640,6 +773,18 @@ impl CallEngine for NtgcallsEngine {
     fn try_next_event(&self) -> Option<CallEngineEvent> {
         self.events.try_recv().ok()
     }
+    fn frame_views(&self) -> Arc<Mutex<VideoFrames>> {
+        Arc::clone(&self.frames)
+    }
+    fn clear_frames(&self) {
+        // Recover a poisoned mailbox in place; clearing the frames is always safe.
+        let mut frames = self.frames.lock().unwrap_or_else(|e| e.into_inner());
+        frames.remote = None;
+        frames.self_view = None;
+    }
+    fn camera_available(&self) -> bool {
+        self.camera_available
+    }
     fn library_versions(&self) -> Option<Vec<String>> {
         self.worker_versions.as_ref().cloned()
     }
@@ -659,61 +804,130 @@ fn emit_cmd_result(events_tx: &Sender<CallEngineEvent>, op: CallOp, result: Resu
     }
 }
 
-/// The NTgCalls worker thread. Owns the instance, enumerates the default audio
-/// devices once, registers the callbacks, and processes every command in order.
-/// All blocking `ntg_*` calls happen here, never on the UI thread. Each command's
-/// outcome is reported back asynchronously (a `CommandDone`/`CommandFailed`), so the
-/// UI thread never waits.
+/// The NTgCalls worker thread. Owns the instance, registers the callbacks,
+/// builds the device CStrings from the pre-enumerated default devices, and
+/// processes every command in order. All blocking `ntg_*` calls happen here,
+/// never on the UI thread. Each command's outcome is reported back asynchronously
+/// (a `CommandDone`/`CommandFailed`), so the UI thread never waits.
 fn worker_loop(
     calls: Ntgcalls,
     commands: Receiver<Command>,
     events_tx: Sender<CallEngineEvent>,
     ctx: Arc<CallbackCtx>,
+    mic_name: Option<String>,
+    speaker_name: Option<String>,
+    camera_name: Option<String>,
 ) {
     // Leak one Arc for the C callbacks: they must stay valid for the process lifetime
     // (NTgCalls worker threads may fire long after the engine is dropped). The worker's
     // own `ctx` Arc is dropped on exit, leaving only this leaked reference, so the
     // context is never freed.
     let callback_ctx = Arc::into_raw(Arc::clone(&ctx)) as *mut c_void;
-    // Register the signaling-data and connection-change callbacks. Errors here
-    // are non-fatal (a missing callback means we just don't receive events).
+    // Register the signaling-data, connection-change and frames callbacks. Errors
+    // here are non-fatal (a missing callback means we just don't receive events).
     let _ = calls.on_signaling_data_callback(ntgcalls::signaling_cb, callback_ctx);
     let _ = calls.on_connection_change_callback(ntgcalls::connection_cb, callback_ctx);
+    let _ = calls.on_frames_callback(ntgcalls::frames_cb, callback_ctx);
 
-    // Enumerate the default audio devices once (microphone + speaker). No device
-    // on a headless host yields None, and the all-NULL media description is used.
-    let (mic_name, speaker_name) = calls.default_audio_devices().unwrap_or((None, None));
+    // Build the device-name CStrings (the engine already enumerated the default
+    // devices at setup; the names are re-encoded here and kept alive for the
+    // duration of every call this worker drives).
     let mic_c = mic_name
         .as_deref()
         .map(|name| CString::new(name).unwrap_or_default());
     let speaker_c = speaker_name
         .as_deref()
         .map(|name| CString::new(name).unwrap_or_default());
+    let camera_c = camera_name
+        .as_deref()
+        .map(|name| CString::new(name).unwrap_or_default());
 
     while let Ok(command) = commands.recv() {
         match command {
-            Command::CreateP2p { user_id } => {
-                let result = calls
-                    .create_p2p_call(user_id)
-                    .and_then(|()| {
-                        // Attach the default microphone/speaker sources. The
-                        // descriptions and device-name CStrings are local and stay
-                        // alive for the (synchronous) set_stream_sources call.
-                        let mic = mic_c
+            Command::CreateP2p {
+                user_id,
+                is_video,
+                camera_on,
+            } => {
+                let result: Result<(), CallError> = (|| {
+                    calls.create_p2p_call(user_id).map_err(CallError::new)?;
+                    // Attach the default microphone/speaker sources. Camera is
+                    // attached only for a video call with the camera switched on
+                    // and a camera device present (never for voice, so a stray
+                    // camera_on flag cannot enable the capture camera on voice).
+                    let mic = mic_c
+                        .as_ref()
+                        .map(|name| AudioDescription::device(name.as_ptr() as *mut c_char));
+                    let speaker = speaker_c
+                        .as_ref()
+                        .map(|name| AudioDescription::device(name.as_ptr() as *mut c_char));
+                    let with_camera = is_video && camera_on;
+                    let camera = if with_camera {
+                        camera_c
                             .as_ref()
-                            .map(|name| AudioDescription::device(name.as_ptr() as *mut c_char));
-                        let speaker = speaker_c
+                            .map(|name| VideoDescription::camera(name.as_ptr() as *mut c_char))
+                    } else {
+                        None
+                    };
+                    let mut capture = MediaDescription::capture(
+                        mic.as_ref()
+                            .map(|a| a as *const AudioDescription as *mut AudioDescription),
+                        speaker
                             .as_ref()
-                            .map(|name| AudioDescription::device(name.as_ptr() as *mut c_char));
-                        let media = MediaDescription::with_devices(
-                            mic.as_ref().map(|a| a as *const _ as *mut AudioDescription),
+                            .map(|a| a as *const AudioDescription as *mut AudioDescription),
+                        camera
+                            .as_ref()
+                            .map(|v| v as *const VideoDescription as *mut VideoDescription),
+                    );
+                    // Bring the capture lane up with the camera. If the camera device
+                    // fails to open, retry once without it: the audio still works and
+                    // the call proceeds with the camera off (never fail the whole call).
+                    let mut camera_open_failed = false;
+                    let mut rc = calls
+                        .set_stream_sources(user_id, ntgcalls::NTG_STREAM_MODE_CAPTURE, capture)
+                        .map_err(CallError::new);
+                    if rc.is_err() && with_camera {
+                        camera_open_failed = true;
+                        capture = MediaDescription::capture(
+                            mic.as_ref()
+                                .map(|a| a as *const AudioDescription as *mut AudioDescription),
                             speaker
                                 .as_ref()
-                                .map(|a| a as *const _ as *mut AudioDescription),
+                                .map(|a| a as *const AudioDescription as *mut AudioDescription),
+                            None,
                         );
-                        calls.set_stream_sources(user_id, media)
-                    })
-                    .map_err(CallError::new);
+                        rc = calls
+                            .set_stream_sources(user_id, ntgcalls::NTG_STREAM_MODE_CAPTURE, capture)
+                            .map_err(CallError::new);
+                    }
+                    rc?;
+                    if is_video {
+                        // Configure the playback camera as an external source so
+                        // NTgCalls delivers remote video frames to the frames
+                        // callback (which stores only the latest per source).
+                        let external = VideoDescription::external();
+                        let playback = MediaDescription::playback_external_camera(
+                            &external as *const VideoDescription as *mut VideoDescription,
+                        );
+                        calls
+                            .set_stream_sources(
+                                user_id,
+                                ntgcalls::NTG_STREAM_MODE_PLAYBACK,
+                                playback,
+                            )
+                            .map_err(CallError::new)?;
+                    }
+                    if camera_open_failed {
+                        // Report the camera as unavailable, non-fatally, BEFORE the
+                        // CreateP2p CommandDone. The session's bookkeeping treats an
+                        // unsolicited SetCamera failure as harmless (see
+                        // on_call_command_failed) and the call continues without a camera.
+                        let _ = events_tx.send(CallEngineEvent::CommandFailed {
+                            op: CallOp::SetCamera { on: true },
+                        });
+                    }
+                    Ok(())
+                })();
                 emit_cmd_result(&events_tx, CallOp::CreateP2p, result);
             }
             Command::SkipExchange {
@@ -826,6 +1040,44 @@ fn worker_loop(
                     }
                 }
             }
+            Command::SetCamera { user_id, on } => {
+                // Re-run the capture source configuration with the camera attached
+                // or detached. This is `ntg_set_stream_sources` on the CAPTURE lane
+                // (NOT `ntg_pause`/`ntg_resume`, which would pause every capture
+                // stream including the microphone). It does not touch the playback
+                // source, so remote video keeps flowing.
+                // A block (not an immediately-invoked closure) scopes the device
+                // descriptions so they outlive the synchronous `set_stream_sources`.
+                let result: Result<(), CallError> = {
+                    let mic = mic_c
+                        .as_ref()
+                        .map(|name| AudioDescription::device(name.as_ptr() as *mut c_char));
+                    let speaker = speaker_c
+                        .as_ref()
+                        .map(|name| AudioDescription::device(name.as_ptr() as *mut c_char));
+                    let camera = if on {
+                        camera_c
+                            .as_ref()
+                            .map(|name| VideoDescription::camera(name.as_ptr() as *mut c_char))
+                    } else {
+                        None
+                    };
+                    let capture = MediaDescription::capture(
+                        mic.as_ref()
+                            .map(|a| a as *const AudioDescription as *mut AudioDescription),
+                        speaker
+                            .as_ref()
+                            .map(|a| a as *const AudioDescription as *mut AudioDescription),
+                        camera
+                            .as_ref()
+                            .map(|v| v as *const VideoDescription as *mut VideoDescription),
+                    );
+                    calls
+                        .set_stream_sources(user_id, ntgcalls::NTG_STREAM_MODE_CAPTURE, capture)
+                        .map_err(CallError::new)
+                };
+                emit_cmd_result(&events_tx, CallOp::SetCamera { on }, result);
+            }
             Command::Stop { user_id } => {
                 let result = calls.stop(user_id).map_err(CallError::new);
                 emit_cmd_result(&events_tx, CallOp::Stop, result);
@@ -840,8 +1092,6 @@ fn worker_loop(
 
 #[cfg(test)]
 use std::collections::VecDeque;
-#[cfg(test)]
-use std::sync::Mutex;
 
 /// A headless [`CallEngine`] for tests. It records every dispatched call and can
 /// inject events. No NTgCalls/TDLib involved. Set a failure to have every command
@@ -858,13 +1108,22 @@ pub struct FakeCallEngine {
     /// reports back; it then injects the outcome itself via [`FakeCallEngine::push_event`].
     ack: bool,
     library_versions: Vec<String>,
+    /// Whether a camera device is reported as available (mirrors the real engine's
+    /// `ntg_get_media_devices` result). Defaults to `false`.
+    camera_available: bool,
+    /// The shared video-frame mailbox (mirrors the real engine's shared handle).
+    frames: Arc<Mutex<VideoFrames>>,
 }
 
 /// A recorded fake-engine operation and its arguments (for assertions).
 #[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum FakeOp {
-    CreateP2p(i64),
+    CreateP2p {
+        user_id: i64,
+        is_video: bool,
+        camera_on: bool,
+    },
     SkipExchange {
         user_id: i64,
         is_outgoing: bool,
@@ -881,6 +1140,10 @@ pub enum FakeOp {
         user_id: i64,
         muted: bool,
     },
+    SetCamera {
+        user_id: i64,
+        on: bool,
+    },
     Stop(i64),
 }
 
@@ -896,6 +1159,22 @@ impl FakeCallEngine {
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
+            camera_available: false,
+            frames: Arc::new(Mutex::new(VideoFrames::default())),
+        }
+    }
+    /// Mark whether a camera device is available (used by video-call tests).
+    pub fn set_camera_available(&mut self, available: bool) {
+        self.camera_available = available;
+    }
+    /// Inject a decoded video frame into the mailbox, as the real frames callback
+    /// would. `remote`/`self_view` select which source the frame is stored under.
+    pub fn push_frame(&self, source: VideoSource, frame: VideoFrame) {
+        // Recover a poisoned mailbox in place so a test can keep injecting frames.
+        let mut frames = self.frames.lock().unwrap_or_else(|e| e.into_inner());
+        match source {
+            VideoSource::Remote => frames.remote = Some(frame),
+            VideoSource::SelfView => frames.self_view = Some(frame),
         }
     }
     /// A shared handle to the recorded ops, kept before the engine is boxed so a test can
@@ -950,8 +1229,25 @@ impl FakeCallEngine {
 
 #[cfg(test)]
 impl CallEngine for FakeCallEngine {
-    fn create_p2p(&self, user_id: i64) -> Result<(), CallError> {
-        self.run(CallOp::CreateP2p, FakeOp::CreateP2p(user_id))
+    fn create_p2p(&self, user_id: i64, is_video: bool, camera_on: bool) -> Result<(), CallError> {
+        self.run(
+            CallOp::CreateP2p,
+            FakeOp::CreateP2p {
+                user_id,
+                is_video,
+                camera_on,
+            },
+        )
+    }
+    fn set_camera(&self, user_id: i64, on: bool) -> Result<(), CallError> {
+        // Enqueue-only, matching the real `NtgcallsEngine`: the synchronous call never
+        // fails. The worker reports success/failure through a `CommandDone`/`CommandFailed`
+        // event, which the session treats as non-fatal for the camera (the call continues
+        // with the camera off). Returning `Err` here would wrongly make `engine_enqueue_call_cmd`
+        // conclude the worker is gone and end the call.
+        let result = self.record(FakeOp::SetCamera { user_id, on });
+        self.ack_outcome(CallOp::SetCamera { on }, &result);
+        Ok(())
     }
     fn skip_exchange(&self, user_id: i64, _key: &[u8], is_outgoing: bool) -> Result<(), CallError> {
         self.run(
@@ -1007,6 +1303,18 @@ impl CallEngine for FakeCallEngine {
     }
     fn library_versions(&self) -> Option<Vec<String>> {
         Some(self.library_versions.clone())
+    }
+    fn frame_views(&self) -> Arc<Mutex<VideoFrames>> {
+        Arc::clone(&self.frames)
+    }
+    fn clear_frames(&self) {
+        // Recover a poisoned mailbox in place; clearing the frames is always safe.
+        let mut frames = self.frames.lock().unwrap_or_else(|e| e.into_inner());
+        frames.remote = None;
+        frames.self_view = None;
+    }
+    fn camera_available(&self) -> bool {
+        self.camera_available
     }
 }
 
@@ -1078,6 +1386,7 @@ mod tests {
             started: now - Duration::from_secs(65),
             muted: false,
             emojis: vec![],
+            is_video: false,
         };
         assert_eq!(live.peer(), Some(9));
         assert_eq!(live.call_id(), Some(1));
@@ -1114,8 +1423,15 @@ mod tests {
     #[test]
     fn fake_engine_records_and_reports_library_versions() {
         let engine = FakeCallEngine::new();
-        engine.create_p2p(11).unwrap();
-        assert_eq!(engine.records(), vec![FakeOp::CreateP2p(11)]);
+        engine.create_p2p(11, false, false).unwrap();
+        assert_eq!(
+            engine.records(),
+            vec![FakeOp::CreateP2p {
+                user_id: 11,
+                is_video: false,
+                camera_on: false,
+            }]
+        );
         assert_eq!(
             engine.library_versions(),
             Some(
@@ -1134,7 +1450,10 @@ mod tests {
         // failed command under default ack would otherwise emit a CommandFailed).
         engine.set_ack(false);
         engine.set_fail(Some("boom".to_string()));
-        assert_eq!(engine.create_p2p(1), Err(CallError::new("boom")));
+        assert_eq!(
+            engine.create_p2p(1, false, false),
+            Err(CallError::new("boom"))
+        );
         // Clearing the failure restores normal behaviour; injected events are drained.
         engine.set_fail(None);
         engine.push_event(CallEngineEvent::SignalingOut {
@@ -1149,5 +1468,118 @@ mod tests {
             })
         );
         assert_eq!(engine.try_next_event(), None);
+    }
+
+    #[test]
+    fn fake_engine_camera_available_mailbox_and_set_camera() {
+        let mut engine = FakeCallEngine::new();
+        // Default: no camera device.
+        assert!(!engine.camera_available());
+        engine.set_camera_available(true);
+        assert!(engine.camera_available());
+        // A decoded frame is kept per source; only the latest survives.
+        engine.push_frame(
+            VideoSource::Remote,
+            VideoFrame {
+                width: 2,
+                height: 2,
+                rgba: vec![0; 16],
+            },
+        );
+        let views = engine.frame_views();
+        let views = views.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(views.remote.is_some());
+        assert!(views.self_view.is_none());
+        assert_eq!(views.remote.as_ref().unwrap().width, 2);
+        assert_eq!(
+            video_frame_byte_len(2, 2),
+            views.remote.as_ref().unwrap().rgba.len()
+        );
+    }
+
+    #[test]
+    fn fake_engine_clear_frames_empties_mailbox() {
+        let engine = FakeCallEngine::new();
+        engine.push_frame(
+            VideoSource::Remote,
+            VideoFrame {
+                width: 4,
+                height: 4,
+                rgba: vec![0; 64],
+            },
+        );
+        engine.push_frame(
+            VideoSource::SelfView,
+            VideoFrame {
+                width: 2,
+                height: 2,
+                rgba: vec![0; 16],
+            },
+        );
+        engine.clear_frames();
+        let views = engine.frame_views();
+        let views = views.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(views.remote.is_none());
+        assert!(views.self_view.is_none());
+    }
+
+    #[test]
+    fn set_camera_records_op_and_acks() {
+        let engine = FakeCallEngine::new();
+        let records = engine.records_handle();
+        let events = engine.events_handle();
+        engine.set_camera(7, true).unwrap();
+        assert_eq!(
+            records.lock().unwrap().clone(),
+            vec![FakeOp::SetCamera {
+                user_id: 7,
+                on: true
+            }]
+        );
+        // The auto-ack is a CommandDone carrying the requested state.
+        let event = events.lock().unwrap().pop_front().unwrap();
+        assert_eq!(
+            event,
+            CallEngineEvent::CommandDone {
+                op: CallOp::SetCamera { on: true }
+            }
+        );
+    }
+
+    #[test]
+    fn video_frame_byte_len_matches_rgba_bytes() {
+        assert_eq!(video_frame_byte_len(1, 1), 4);
+        assert_eq!(video_frame_byte_len(0, 0), 0);
+        assert_eq!(video_frame_byte_len(3, 2), 24);
+    }
+
+    #[test]
+    fn fake_engine_mailbox_keeps_only_latest_and_take_empties() {
+        let engine = FakeCallEngine::new();
+        // Two stores to the same source: only the latest survives (never unbounded).
+        engine.push_frame(
+            VideoSource::Remote,
+            VideoFrame {
+                width: 1,
+                height: 1,
+                rgba: vec![0; 4],
+            },
+        );
+        engine.push_frame(
+            VideoSource::Remote,
+            VideoFrame {
+                width: 4,
+                height: 4,
+                rgba: vec![0; 64],
+            },
+        );
+        let views = engine.frame_views();
+        let mut guard = views.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(guard.remote.as_ref().unwrap().width, 4);
+        // A `take()` (as the upload path does) leaves the slot empty.
+        let remote = guard.remote.take();
+        assert!(remote.is_some());
+        assert!(guard.remote.is_none());
+        assert!(guard.self_view.is_none());
     }
 }
