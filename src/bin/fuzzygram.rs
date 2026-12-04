@@ -3894,6 +3894,22 @@ impl TelegramApp {
             }
             ui.add_space(6.0);
         }
+        if self.settings_nav.entry_visible("draft_translate_to") {
+            ui.label(egui::RichText::new("Translate my drafts to").strong());
+            ui.weak("The target language for the Translate draft menu item (in-app only).");
+            let mut current = self.language_prefs.draft_translate_to.clone();
+            egui::ComboBox::from_id_salt("draft-translate-to")
+                .selected_text(current.clone())
+                .show_ui(ui, |ui| {
+                    for lang in telegram::translate::TRANSLATE_LANGUAGES {
+                        ui.selectable_value(&mut current, (*lang).to_string(), *lang);
+                    }
+                });
+            if current != self.language_prefs.draft_translate_to {
+                Arc::make_mut(&mut self.language_prefs).draft_translate_to = current;
+            }
+            ui.add_space(6.0);
+        }
     }
 
     /// Notification scope (account-level default) sections: per-scope preview / sound /
@@ -8098,6 +8114,60 @@ mod tests {
             app.tray_rows_ui(ui);
             app.startup_rows_ui(ui);
         });
+    }
+
+    /// Run one headless frame drawing the host's Language settings rows and return every text
+    /// string the frame emitted (mirrors the session test collection helper).
+    fn language_rows_text(app: &mut TelegramApp) -> String {
+        let ctx = egui::Context::default();
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 800.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.language_rows_ui(ui));
+            },
+        );
+        fn collect(shape: &egui::epaint::Shape, out: &mut String) {
+            match shape {
+                egui::epaint::Shape::Text(ts) if !ts.galley.job.text.is_empty() => {
+                    out.push_str(&ts.galley.job.text);
+                    out.push('\n');
+                }
+                egui::epaint::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        collect(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = String::new();
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    /// Settings > Language must offer the "Translate my drafts to" ComboBox alongside the
+    /// existing "Translate to" picker.
+    #[test]
+    fn language_rows_render_draft_translate_combo() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 0);
+        let text = language_rows_text(&mut app);
+        assert!(
+            text.contains("Translate to"),
+            "the message-translation target combo must render: {text}"
+        );
+        assert!(
+            text.contains("Translate my drafts to"),
+            "the draft-translation target combo must render: {text}"
+        );
     }
 
     fn input_state(mods: egui::Modifiers, key: egui::Key) -> egui::InputState {

@@ -48,8 +48,8 @@ use crate::telegram::search::{is_search_extra, parse_search_reply};
 use crate::telegram::stories;
 use crate::telegram::transfers::is_transfer_extra;
 use crate::telegram::translate::{
-    decode_text_translate_extra, decode_translate_extra, is_text_translate_extra,
-    is_translate_extra,
+    decode_draft_translate_extra, decode_text_translate_extra, decode_translate_extra,
+    is_draft_translate_extra, is_text_translate_extra, is_translate_extra,
 };
 use serde_json::Value;
 
@@ -192,6 +192,29 @@ pub fn parse_update(raw: &str) -> Option<TgEvent> {
             return None;
         };
         return Some(TgEvent::TextTranslated { seq, result });
+    }
+    // `fztd`-prefixed replies belong to the composer-draft translate lane (`translateText`):
+    // a `formattedText`, or an `error`. Only the request `seq` travels in the `@extra`;
+    // the translated draft was part of the request payload. Entities are ignored: the
+    // plain text is extracted, or the error message on failure.
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(is_draft_translate_extra)
+    {
+        let extra = v.get("@extra")?.as_str()?.to_string();
+        let seq = decode_draft_translate_extra(&extra)?;
+        let result = if kind == "formattedText" {
+            match v.get("text").and_then(Value::as_str) {
+                Some(txt) => Ok(txt.to_string()),
+                None => Err("Translated text unavailable.".to_string()),
+            }
+        } else if kind == "error" {
+            Err(str_at(&v, "message").unwrap_or("").to_string())
+        } else {
+            return None;
+        };
+        return Some(TgEvent::DraftTranslated { seq, result });
     }
     // `fza`-prefixed replies belong to the message-action coordinator (reply/edit/delete).
     // They carry a `messageProperties` permission reply, or the `message`/`ok`/`error`
@@ -5135,6 +5158,7 @@ mod tests {
         "fzyx",
         "fzvc",
         "fzvg",
+        "fztd",
         "fztr",
         "fztx",
     ];
@@ -5202,6 +5226,24 @@ mod tests {
             assert!(
                 !cand_prefix_of_known && !known_prefix_of_cand,
                 "fztx and {known:?} are not prefix-disjoint"
+            );
+        }
+    }
+    #[test]
+    fn draft_translate_prefix_is_disjoint_from_existing_lanes() {
+        // The `fztd` composer-draft translate lane must never be a prefix of, nor
+        // prefixed by, any other lane tag, so a draft-translate reply is never
+        // mis-claimed by a sibling lane. `fztd` is itself a member of
+        // `KNOWN_PREFIXES`, so the self-comparison is excluded.
+        for known in KNOWN_PREFIXES {
+            if *known == "fztd" {
+                continue;
+            }
+            let cand_prefix_of_known = known.starts_with("fztd");
+            let known_prefix_of_cand = "fztd".starts_with(known);
+            assert!(
+                !cand_prefix_of_known && !known_prefix_of_cand,
+                "fztd and {known:?} are not prefix-disjoint"
             );
         }
     }
@@ -6275,6 +6317,57 @@ mod tests {
                 assert_eq!(err, "TRANSLATE_TEXT_FAILED_PREMIUM_REQUIRED");
             }
             other => panic!("expected TextTranslated, got {other:?}"),
+        }
+    }
+    /// A `formattedText` reply under a real `fztd` `@extra` routes to the typed
+    /// `TgEvent::DraftTranslated`, keeping only the plain text (entities ignored).
+    #[test]
+    fn draft_translate_reply_routes_text() {
+        let extra = crate::telegram::translate::build_draft_translate_extra(3);
+        let raw = serde_json::json!({
+            "@type": "formattedText",
+            "text": "Bonjour le monde",
+            "entities": [
+                {
+                    "@type": "textEntity",
+                    "offset": 0,
+                    "length": 7,
+                    "type": {"@type": "textEntityTypeBold"},
+                }
+            ],
+            "@extra": extra,
+        })
+        .to_string();
+        let ev = super::parse_update(&raw).expect("formattedText reply must parse");
+        match ev {
+            super::TgEvent::DraftTranslated { seq, result } => {
+                assert_eq!(seq, 3);
+                let txt = result.expect("formattedText resolves to Ok");
+                assert_eq!(txt, "Bonjour le monde");
+            }
+            other => panic!("expected DraftTranslated, got {other:?}"),
+        }
+    }
+    /// An `error` reply under a real `fztd` `@extra` routes to the typed
+    /// `TgEvent::DraftTranslated` with a failed result.
+    #[test]
+    fn draft_translate_error_routes_failed() {
+        let extra = crate::telegram::translate::build_draft_translate_extra(4);
+        let raw = serde_json::json!({
+            "@type": "error",
+            "code": 400,
+            "message": "TRANSLATE_TEXT_FAILED_PREMIUM_REQUIRED",
+            "@extra": extra,
+        })
+        .to_string();
+        let ev = super::parse_update(&raw).expect("error reply must parse");
+        match ev {
+            super::TgEvent::DraftTranslated { seq, result } => {
+                assert_eq!(seq, 4);
+                let err = result.expect_err("error resolves to Err");
+                assert_eq!(err, "TRANSLATE_TEXT_FAILED_PREMIUM_REQUIRED");
+            }
+            other => panic!("expected DraftTranslated, got {other:?}"),
         }
     }
 }

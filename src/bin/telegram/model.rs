@@ -1495,6 +1495,15 @@ pub enum TgEvent {
         seq: u64,
         result: Result<String, String>,
     },
+    /// A correlated `fztd`-prefixed composer-draft `translateText` reply. The request
+    /// carries the draft in its payload; only the request `seq` travels in the `@extra`,
+    /// so the event carries the plain text `result` (entities are ignored) or the TDLib
+    /// error message. `seq` correlates the reply to the exact in-flight request; a stale
+    /// or mismatched reply is dropped by the session.
+    DraftTranslated {
+        seq: u64,
+        result: Result<String, String>,
+    },
 }
 impl TgEvent {
     /// Build an [`TgEvent::Auth`] event from a typed state, reconstructing a minimal
@@ -1888,6 +1897,16 @@ impl fmt::Debug for TgEvent {
                     Err(_) => "error",
                 };
                 f.debug_struct("TextTranslated")
+                    .field("seq", seq)
+                    .field("result", &outcome)
+                    .finish()
+            }
+            TgEvent::DraftTranslated { seq, result } => {
+                let outcome = match result {
+                    Ok(_) => "ok",
+                    Err(_) => "error",
+                };
+                f.debug_struct("DraftTranslated")
                     .field("seq", seq)
                     .field("result", &outcome)
                     .finish()

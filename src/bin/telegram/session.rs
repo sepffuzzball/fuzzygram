@@ -111,8 +111,8 @@ use crate::telegram::startup::LastOpened;
 use crate::telegram::stories;
 use crate::telegram::translate::{
     LanguagePrefs, TRANSLATE_PENDING_CAP, TRANSLATION_CACHE_CAP, TranslationCache,
-    TranslationEntry, TranslationKey, TranslationState, build_text_translate_extra,
-    build_translate_extra,
+    TranslationEntry, TranslationKey, TranslationState, build_draft_translate_extra,
+    build_text_translate_extra, build_translate_extra,
 };
 use crate::ui::appearance::{AppearancePrefs, bubble_corners, control_radius, paint_tail};
 use crate::ui::media_folders;
@@ -2408,6 +2408,78 @@ struct ReplacementUndo {
     original: String,
 }
 
+/// The active composer surface a draft translate applies to. A forum chat always uses
+/// the forum topic composer even with no topic selected, so the target cannot be inferred
+/// from the topic alone and must be recorded at request time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DraftComposer {
+    /// The ordinary `composer` of the selected non-forum chat.
+    Composer,
+    /// The `forum_composer` of a forum chat's topic composer.
+    ForumComposer,
+}
+
+/// The in-flight state of a composer-draft `translateText` request (`fztd` lane).
+/// Accepting a reply requires an exact match against every field, so a reply
+/// for a superseded request, another chat, or another topic is dropped.
+#[derive(Debug, Clone)]
+struct DraftTranslate {
+    /// The chat the draft lives in.
+    chat_id: i64,
+    /// The forum topic the draft lives in (`None` for the ordinary composer).
+    topic: Option<i32>,
+    /// The session-unique correlation sequence for the in-flight request.
+    seq: u64,
+    /// The exact composer/forum draft text at click time. A reply is only
+    /// applied while the active composer still equals this string exactly.
+    sent: String,
+    /// The composer surface that owns the draft.
+    composer: DraftComposer,
+    /// The target language code shipped as `to_language_code` in the request. Captured at
+    /// request time so the undo label reflects the code the text was actually translated
+    /// to, even if the user changes the setting while the request is in flight.
+    lang: String,
+    /// The current status of the request.
+    status: DraftTranslateStatus,
+}
+
+/// The status of a [`DraftTranslate`] request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DraftTranslateStatus {
+    /// The `translateText` request is in flight.
+    Pending,
+    /// The request failed (e.g. non-Premium); may be retried or dismissed.
+    Failed,
+}
+
+/// An armed one-click undo for a composer-draft translation. Restoring it puts
+/// the exact original text back; any edit to the translated text clears it.
+#[derive(Debug, Clone)]
+struct DraftUndo {
+    /// The chat the draft lives in.
+    chat_id: i64,
+    /// The forum topic the draft lives in (`None` for the ordinary composer).
+    topic: Option<i32>,
+    /// The composer surface that owns the draft.
+    composer: DraftComposer,
+    /// The target language code the translation used (never logged as an id).
+    lang: String,
+    /// The exact text before translation.
+    original: String,
+    /// The exact text after translation.
+    translated: String,
+}
+
+/// A deferred action collected from the "Aa" composer format menu. The menu is a
+/// free procedure (it cannot mutate session state), so each rendered item returns
+/// one of these and the session caller applies it after the menu closure.
+enum ComposerMenuAction {
+    /// Toggle the "Show formatting toolbar" checkbox.
+    ToggleFormatToolbar(bool),
+    /// Fire a draft-translate request for the active composer.
+    RequestDraftTranslation,
+}
+
 /// A screenshot request that is correlated with an in-flight
 /// [`ViewportCommand::Screenshot`]. The request captures the *next* painted
 /// frame, so the crop rect and pixels-per-point are snapshotted at request time;
@@ -3469,6 +3541,17 @@ pub struct TelegramSession {
     /// [`Self::request_text_translation`] and never reset on popup open, so a reply to a
     /// superseded popup (or request) can never be mistaken for one to a newer popup/request.
     select_text_seq: u64,
+    /// The in-flight composer-draft `translateText` request, if any. Only one is tracked;
+    /// when a new request is fired for the active composer it replaces the old state (a
+    /// stale reply is dropped by the seq guard).
+    draft_translate: Option<DraftTranslate>,
+    /// Session-wide monotonic sequence for composer-draft `translateText` requests
+    /// (`fztd` lane). Never reset, so a reply to a superseded request can never be
+    /// mistaken for a reply to a newer one.
+    draft_translate_seq: u64,
+    /// The armed one-click undo for the last applied composer-draft translation, if any.
+    /// Cleared on any edit to the translated text, on send, or on a chat/topic switch.
+    draft_undo: Option<DraftUndo>,
     /// Per-frame `(chat_id, message_id) -> on-screen bubble rect` map recorded while
     /// rendering the timeline, used by the selection-bar "Screenshot" action to crop
     /// the window capture to the selected messages. Cleared at the start of every
@@ -3526,6 +3609,22 @@ pub struct TelegramSession {
     /// popup renders so a headless test can click it deterministically.
     #[cfg(test)]
     select_text_translate_rect: Option<egui::Rect>,
+    /// The rect of the "Aa" composer format-menu button, recorded while a composer
+    /// renders so a headless test can open the menu deterministically.
+    #[cfg(test)]
+    composer_aa_rect: Option<egui::Rect>,
+    /// The rect of the "Undo" button in the composer-draft translation line, recorded while
+    /// it renders so a headless test can click it deterministically. Cleared each render.
+    #[cfg(test)]
+    undo_button_rect: Option<egui::Rect>,
+    /// The rect of the "Retry" button in the failed composer-draft translation line,
+    /// recorded while it renders so a headless test can click it deterministically.
+    #[cfg(test)]
+    retry_button_rect: Option<egui::Rect>,
+    /// The rect of the "Dismiss" button in the failed composer-draft translation line,
+    /// recorded while it renders so a headless test can click it deterministically.
+    #[cfg(test)]
+    dismiss_button_rect: Option<egui::Rect>,
     /// Rect(s) of the last-rendered cloud-favorites tiles, so a headless test can locate
     /// and hover one to induce inline-playback activation. Cleared each cloud render.
     #[cfg(test)]
@@ -4127,6 +4226,9 @@ impl TelegramSession {
             message_details: None,
             select_text: None,
             select_text_seq: 0,
+            draft_translate: None,
+            draft_translate_seq: 0,
+            draft_undo: None,
             screenshot_bubble_rects: HashMap::new(),
             screenshot_clip: None,
             screenshot_pending: None,
@@ -4146,6 +4248,14 @@ impl TelegramSession {
             sfw_tile_rect: None,
             #[cfg(test)]
             select_text_translate_rect: None,
+            #[cfg(test)]
+            composer_aa_rect: None,
+            #[cfg(test)]
+            undo_button_rect: None,
+            #[cfg(test)]
+            retry_button_rect: None,
+            #[cfg(test)]
+            dismiss_button_rect: None,
             #[cfg(test)]
             cloud_tile_rects: Vec::new(),
             sponsored: SponsoredController::new(SponsoredConfig::default()),
@@ -5938,6 +6048,7 @@ impl TelegramSession {
             self.folder_delete_confirm = None;
             self.message_details = None;
             self.select_text = None;
+            self.clear_draft_translation();
             self.reminder = None;
             self.clear_auto_translate_state();
             self.clear_screenshot_state();
@@ -9331,6 +9442,8 @@ impl TelegramSession {
         }
         self.route_forum_commands(cmds);
         self.forum_composer.clear();
+        // Sending consumes any armed composer-draft translation undo.
+        self.draft_undo = None;
         // Replying is one-shot: clear the banner only once the send is issued.
         self.reply = None;
         self.forum_send_note = None;
@@ -10366,6 +10479,7 @@ impl TelegramSession {
                     self.close_scheduled_queue();
                     self.message_details = None;
                     self.select_text = None;
+                    self.clear_draft_translation();
                     self.reminder = None;
                     self.clear_auto_translate_state();
                     self.clear_screenshot_state();
@@ -10959,6 +11073,9 @@ impl TelegramSession {
             }
             TgEvent::TextTranslated { seq, result } => {
                 self.on_text_translated(seq, result);
+            }
+            TgEvent::DraftTranslated { seq, result } => {
+                self.on_draft_translated(seq, result);
             }
             TgEvent::ChatReadInbox {
                 chat_id,
@@ -20350,6 +20467,241 @@ impl TelegramSession {
             Err(_) => SelectResult::Failed,
         };
     }
+    /// Whether the draft-translate menu item is offered for the active composer of
+    /// `chat_id`/`topic` with the given draft text. Shown only when the draft is non-empty
+    /// after trim, the chat is not a secret chat, and no draft-translate request is currently
+    /// Pending for this chat/topic. The active composer text is supplied by the caller.
+    fn draft_translate_visible(&self, chat_id: i64, topic: Option<i32>, text: &str) -> bool {
+        if text.trim().is_empty() {
+            return false;
+        }
+        if self.chat_is_secret(chat_id) {
+            return false;
+        }
+        !self.draft_translate.as_ref().is_some_and(|dt| {
+            dt.status == DraftTranslateStatus::Pending && dt.chat_id == chat_id && dt.topic == topic
+        })
+    }
+    /// Clear any composer-draft translation state (in-flight request and armed undo).
+    /// Called wherever chat-scoped transient UI is reset: auth/epoch reset, chat switch,
+    /// and chat close, just like `select_text`.
+    fn clear_draft_translation(&mut self) {
+        self.draft_translate = None;
+        self.draft_undo = None;
+    }
+    /// Fire a `translateText` request for the active composer draft of `chat_id`/`topic`.
+    /// Snapshots the exact composer text at click time and records in-flight state so the
+    /// reply can be accepted only while the composer is unchanged, the chat/topic is open,
+    /// and the same composer surface is active. Replaces any previous in-flight state (the
+    /// seq guard drops a stale reply to the superseded request).
+    fn request_draft_translation(
+        &mut self,
+        chat_id: i64,
+        topic: Option<i32>,
+        composer: DraftComposer,
+    ) {
+        let sent = match composer {
+            DraftComposer::Composer => self.composer.clone(),
+            DraftComposer::ForumComposer => self.forum_composer.clone(),
+        };
+        self.draft_translate_seq += 1;
+        let seq = self.draft_translate_seq;
+        let code = self.language_prefs.draft_translate_to.clone();
+        let extra = build_draft_translate_extra(seq);
+        self.draft_translate = Some(DraftTranslate {
+            chat_id,
+            topic,
+            seq,
+            sent: sent.clone(),
+            composer,
+            lang: code.clone(),
+            status: DraftTranslateStatus::Pending,
+        });
+        // A fresh request invalidates any armed undo for this surface: the composer text is
+        // about to change again, so a stale undo must never resurface after this resolves.
+        self.draft_undo = None;
+        let req = serde_json::json!({
+            "@type": "translateText",
+            "text": {"@type": "formattedText", "text": sent, "entities": []},
+            "to_language_code": code,
+            "tone": "",
+            "@extra": extra,
+        })
+        .to_string();
+        self.client.send(req);
+    }
+    /// Apply a composer-draft `translateText` reply. Accepted only while a draft translation
+    /// is in flight, its result is Pending, the reply's `seq` matches the in-flight request,
+    /// the chat/topic is still the open one, and the active composer's text still equals the
+    /// `sent` snapshot exactly; otherwise the reply is dropped and the in-flight state is
+    /// cleared. On success the composer text is replaced by the translation (clearing any
+    /// `replacement_undo`), and a one-click undo is armed. On failure the state is marked
+    /// Failed so the composer shows a retry line.
+    fn on_draft_translated(&mut self, seq: u64, result: Result<String, String>) {
+        let Some(dt) = self.draft_translate.as_ref() else {
+            return;
+        };
+        if dt.seq != seq || dt.status != DraftTranslateStatus::Pending {
+            return;
+        }
+        // The chat (and topic) must still be the open one.
+        if self.selected_chat != Some(dt.chat_id) {
+            self.draft_translate = None;
+            return;
+        }
+        if let Some(topic) = dt.topic
+            && self.forum_selected_topic != Some(topic)
+        {
+            self.draft_translate = None;
+            return;
+        }
+        // The active composer must still equal the `sent` snapshot exactly.
+        let active = match dt.composer {
+            DraftComposer::Composer => &self.composer,
+            DraftComposer::ForumComposer => &self.forum_composer,
+        };
+        if *active != dt.sent {
+            self.draft_translate = None;
+            return;
+        }
+        match result {
+            Ok(text) => {
+                let original = dt.sent.clone();
+                let translated = text.clone();
+                match dt.composer {
+                    DraftComposer::Composer => self.composer = text,
+                    DraftComposer::ForumComposer => self.forum_composer = text,
+                }
+                self.replacement_undo = None;
+                let lang = dt.lang.clone();
+                self.draft_undo = Some(DraftUndo {
+                    chat_id: dt.chat_id,
+                    topic: dt.topic,
+                    composer: dt.composer,
+                    lang,
+                    original,
+                    translated,
+                });
+                self.draft_translate = None;
+            }
+            Err(_) => {
+                if let Some(dt) = self.draft_translate.as_mut() {
+                    dt.status = DraftTranslateStatus::Failed;
+                }
+            }
+        }
+    }
+    /// Render the weak line above the active composer for any composer-draft translation
+    /// state of `chat_id`/`topic`/`composer`. Draws nothing when there is none: Pending shows
+    /// "Translating draft...", a failure shows "Draft translation unavailable" with Retry and
+    /// Dismiss, and an armed undo shows "Translated to <code>" with Undo. Theme colors only;
+    /// no per-frame repaint requested. Also clears a stale `draft_undo` when the composer no
+    /// longer equals the translation (an edit).
+    fn render_draft_translation_line(
+        &mut self,
+        ui: &mut egui::Ui,
+        chat_id: i64,
+        topic: Option<i32>,
+        composer: DraftComposer,
+    ) {
+        // No per-frame repaint is requested; only the button rects are refreshed so a
+        // headless test can click the matching control deterministically.
+        #[cfg(test)]
+        {
+            self.undo_button_rect = None;
+            self.retry_button_rect = None;
+            self.dismiss_button_rect = None;
+        }
+        let (pending, failed) = match self.draft_translate.as_ref() {
+            Some(dt) if dt.chat_id == chat_id && dt.topic == topic && dt.composer == composer => {
+                match dt.status {
+                    DraftTranslateStatus::Pending => (true, false),
+                    DraftTranslateStatus::Failed => (false, true),
+                }
+            }
+            _ => (false, false),
+        };
+        if pending {
+            ui.label(egui::RichText::new("Translating draft...").weak());
+            return;
+        }
+        if failed {
+            let mut retry = false;
+            let mut dismiss = false;
+            let mut retry_rect = None;
+            let mut dismiss_rect = None;
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Draft translation unavailable").weak());
+                let r = ui.button("Retry");
+                if r.clicked() {
+                    retry = true;
+                }
+                retry_rect = Some(r.rect);
+                let d = ui.button("Dismiss");
+                if d.clicked() {
+                    dismiss = true;
+                }
+                dismiss_rect = Some(d.rect);
+            });
+            #[cfg(test)]
+            {
+                self.retry_button_rect = retry_rect;
+                self.dismiss_button_rect = dismiss_rect;
+            }
+            if retry {
+                self.request_draft_translation(chat_id, topic, composer);
+            } else if dismiss {
+                self.draft_translate = None;
+            }
+            return;
+        }
+        // Armed undo for this surface. Only shown while the composer still equals the
+        // translation; an edit clears it.
+        let undo_match = self
+            .draft_undo
+            .as_ref()
+            .is_some_and(|u| u.chat_id == chat_id && u.topic == topic && u.composer == composer);
+        if !undo_match {
+            return;
+        }
+        let active = match composer {
+            DraftComposer::Composer => self.composer.clone(),
+            DraftComposer::ForumComposer => self.forum_composer.clone(),
+        };
+        let same_as_translated = self
+            .draft_undo
+            .as_ref()
+            .is_some_and(|u| u.translated == active);
+        if !same_as_translated {
+            self.draft_undo = None;
+            return;
+        }
+        let code = self
+            .draft_undo
+            .as_ref()
+            .map(|u| u.lang.clone())
+            .unwrap_or_default();
+        let mut do_undo = false;
+        let mut undo_rect = None;
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(format!("Translated to {code}")).weak());
+            let resp = ui.button("Undo");
+            if resp.clicked() {
+                do_undo = true;
+            }
+            undo_rect = Some(resp.rect);
+        });
+        #[cfg(test)]
+        {
+            self.undo_button_rect = undo_rect;
+        }
+        if do_undo && let Some(undo) = self.draft_undo.take() {
+            match undo.composer {
+                DraftComposer::Composer => self.composer = undo.original,
+                DraftComposer::ForumComposer => self.forum_composer = undo.original,
+            }
+        }
+    }
     /// Render the "Select text" popup window, if open. The body is a read-only, selectable
     /// text box over the snapshot; "Translate"/"Copy" act on the selected character range
     /// (or the whole text when nothing/whitespace is selected), and the result area shows
@@ -21552,6 +21904,7 @@ impl TelegramSession {
             self.chat_filters_seeded = None;
             self.message_details = None;
             self.select_text = None;
+            self.clear_draft_translation();
             self.reminder = None;
             self.clear_screenshot_state();
             self.reset_voice();
@@ -22029,6 +22382,7 @@ impl TelegramSession {
         self.chat_filters_seeded = None;
         self.message_details = None;
         self.select_text = None;
+        self.clear_draft_translation();
         self.reminder = None;
         self.clear_screenshot_state();
         self.reset_voice();
@@ -23621,6 +23975,8 @@ impl TelegramSession {
         self.composer.clear();
         // Sending consumes any armed replacement undo.
         self.replacement_undo = None;
+        // Sending also consumes any armed composer-draft translation undo.
+        self.draft_undo = None;
         // Replying is one-shot: clear the banner once the send is issued.
         self.reply = None;
     }
@@ -27488,6 +27844,9 @@ impl TelegramSession {
         ui.add_space(6.0);
         let mut editor_response: Option<egui::Response> = None;
         let mut send_clicked = false;
+        // Any in-flight / failed / undoable composer-draft translation for this chat/topic
+        // surfaces as a weak line above the editor.
+        self.render_draft_translation_line(ui, chat_id, topic, DraftComposer::ForumComposer);
         ui.vertical(|ui| {
             let frame = egui::Frame::new()
                 .fill(palette.raised)
@@ -27541,14 +27900,32 @@ impl TelegramSession {
         // The active video-note recorder meter / round preview strip (no-op while idle).
         self.video_panel_ui(ui);
         // The "Aa" format menu for the forum topic composer draft.
-        if let Some(show) = composer_format_menu_ui(
+        let draft_lang = if self.draft_translate_visible(chat_id, topic, &self.forum_composer) {
+            Some(self.language_prefs.draft_translate_to.as_str())
+        } else {
+            None
+        };
+        let mut aa_rect = None;
+        match composer_format_menu_ui(
             ui,
             egui::Id::new(("forum-topic-composer", chat_id, self.forum_selected_topic)),
             &mut self.forum_composer,
             self.message_prefs.show_format_toolbar,
             &self.message_prefs,
+            draft_lang,
+            &mut aa_rect,
         ) {
-            self.with_message_prefs_edit(|p| p.show_format_toolbar = show);
+            Some(ComposerMenuAction::ToggleFormatToolbar(show)) => {
+                self.with_message_prefs_edit(|p| p.show_format_toolbar = show);
+            }
+            Some(ComposerMenuAction::RequestDraftTranslation) => {
+                self.request_draft_translation(chat_id, topic, DraftComposer::ForumComposer);
+            }
+            None => {}
+        }
+        #[cfg(test)]
+        if let Some(rect) = aa_rect {
+            self.composer_aa_rect = Some(rect);
         }
         let can_send = topic.is_some()
             && !self.forum_composer.trim().is_empty()
@@ -29791,6 +30168,11 @@ impl TelegramSession {
                 self.forward_notice = None;
             }
         }
+        // Any in-flight / failed / undoable composer-draft translation for the selected chat
+        // surfaces as a weak line above the composer.
+        if let Some(chat_id) = self.selected_chat {
+            self.render_draft_translation_line(ui, chat_id, None, DraftComposer::Composer);
+        }
         ui.vertical(|ui| {
             // While a Mini App is open, its native chrome (main/secondary/back/settings)
             // is drawn above the composer; it is a no-op otherwise.
@@ -29877,16 +30259,35 @@ impl TelegramSession {
         self.render_album_uploads(ui);
         // The "Aa" format menu (bold/italic/underline/strike/spoiler/code/link) applied to
         // the current composer selection.
-        if self.selected_chat.is_some()
-            && let Some(show) = composer_format_menu_ui(
+        if let Some(chat_id) = self.selected_chat {
+            let draft_lang = if self.draft_translate_visible(chat_id, None, &self.composer) {
+                Some(self.language_prefs.draft_translate_to.as_str())
+            } else {
+                None
+            };
+            let mut aa_rect = None;
+            if let Some(action) = composer_format_menu_ui(
                 ui,
                 editor_id,
                 &mut self.composer,
                 self.message_prefs.show_format_toolbar,
                 &self.message_prefs,
-            )
-        {
-            self.with_message_prefs_edit(|p| p.show_format_toolbar = show);
+                draft_lang,
+                &mut aa_rect,
+            ) {
+                match action {
+                    ComposerMenuAction::ToggleFormatToolbar(show) => {
+                        self.with_message_prefs_edit(|p| p.show_format_toolbar = show);
+                    }
+                    ComposerMenuAction::RequestDraftTranslation => {
+                        self.request_draft_translation(chat_id, None, DraftComposer::Composer);
+                    }
+                }
+            }
+            #[cfg(test)]
+            if let Some(rect) = aa_rect {
+                self.composer_aa_rect = Some(rect);
+            }
         }
         if self.drop_overlay {
             ui.label(egui::RichText::new("Drop files to add to the message").weak());
@@ -34691,13 +35092,15 @@ fn composer_format_menu_ui(
     text: &mut String,
     show_format_toolbar: bool,
     prefs: &MessagePrefs,
-) -> Option<bool> {
+    draft_translate_lang: Option<&str>,
+    aa_rect: &mut Option<egui::Rect>,
+) -> Option<ComposerMenuAction> {
     let sel = egui::TextEdit::load_state(ui.ctx(), id)
         .and_then(|s| s.cursor.char_range())
         .map(|cr| cr.as_sorted_char_range())
         .unwrap_or(0..0);
-    let mut toggled = None;
-    ui.menu_button("Aa", |ui| {
+    let mut action = None;
+    let menu = ui.menu_button("Aa", |ui| {
         ui.label(egui::RichText::new("Format").weak());
         for style in rich_text::MarkupStyle::ALL {
             ui.horizontal(|ui| {
@@ -34729,10 +35132,18 @@ fn composer_format_menu_ui(
         ui.separator();
         let mut show = show_format_toolbar;
         if ui.checkbox(&mut show, "Show formatting toolbar").changed() {
-            toggled = Some(show);
+            action = Some(ComposerMenuAction::ToggleFormatToolbar(show));
+        }
+        if let Some(code) = draft_translate_lang {
+            ui.separator();
+            if ui.button(format!("Translate draft to {code}")).clicked() {
+                action = Some(ComposerMenuAction::RequestDraftTranslation);
+                ui.close();
+            }
         }
     });
-    toggled
+    *aa_rect = Some(menu.response.rect);
+    action
 }
 /// A deferred shared-media panel action, collected during a frame and applied afterwards so the
 /// egui closure never mutates session state mid-borrow.
@@ -46698,6 +47109,7 @@ mod tests {
     fn set_translate_en(session: &mut TelegramSession) {
         session.set_language_prefs(std::sync::Arc::new(LanguagePrefs {
             translate_to: "en".to_string(),
+            draft_translate_to: "en".to_string(),
         }));
     }
     /// Deliver a successful `translateMessageText` reply for the exact in-flight request
@@ -47605,6 +48017,559 @@ mod tests {
             .map(|v| v["@extra"].as_str().unwrap().to_string())
             .collect();
         assert_eq!(extras, vec!["fztx:1", "fztx:2"]);
+    }
+    // ----------------------------------------------------- composer-draft translation
+    /// Set up a private non-secret chat (`777000123`) with the draft translation target
+    /// locked to "en", and open it so a draft-composer request/reply can be exercised.
+    fn setup_draft_private(session: &mut TelegramSession, handle: &FakeClient) {
+        establish_identity(session, handle);
+        session.apply(private_chat(777000123, 777000123));
+        session.apply(TgEvent::User {
+            user_id: 777000123,
+            info: UserInfo {
+                kind: UserKind::Regular,
+                name: "Draft peer".to_string(),
+                avatar: None,
+                username: None,
+                ..Default::default()
+            },
+        });
+        session.open_chat(777000123);
+        set_translate_en(session);
+    }
+    /// Drives a real press+release click on the control whose rect was recorded by the last
+    /// composer render (e.g. Undo, Retry, Dismiss), reusing the same `ctx` so the pointer
+    /// state persists across frames as egui requires for a genuine click.
+    fn click_composer_button(ctx: &egui::Context, session: &mut TelegramSession, rect: egui::Rect) {
+        let pos = rect.center();
+        let _ = run_composer_ui(ctx, session, vec![egui::Event::PointerMoved(pos)]);
+        let _ = run_composer_ui(
+            ctx,
+            session,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let _ = run_composer_ui(
+            ctx,
+            session,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+    }
+    /// The "Aa" menu hides the draft-translate item for an empty (whitespace-only) draft.
+    #[test]
+    fn draft_translate_hidden_for_empty_draft() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_draft_private(&mut session, &handle);
+        session.composer = "   ".into();
+        let ctx = egui::Context::default();
+        let menu = open_aa_menu(&ctx, &mut session);
+        assert!(
+            !menu.contains("Translate draft to"),
+            "an empty draft must hide the item: {menu}"
+        );
+    }
+    /// The "Aa" menu hides the draft-translate item in a secret chat even with a draft.
+    #[test]
+    fn draft_translate_hidden_in_secret_chat() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        establish_identity(&mut session, &handle);
+        let sid = 7;
+        let chat_id = crate::telegram::secret_chats::ZERO_SECRET_CHAT_ID + i64::from(sid);
+        session.apply(secret_chat(chat_id, sid, 100));
+        session.apply(TgEvent::User {
+            user_id: 100,
+            info: UserInfo {
+                kind: UserKind::Regular,
+                name: "S".to_string(),
+                avatar: None,
+                username: None,
+                ..Default::default()
+            },
+        });
+        session.open_chat(chat_id);
+        set_translate_en(&mut session);
+        session.composer = "hello world".into();
+        let ctx = egui::Context::default();
+        let menu = open_aa_menu(&ctx, &mut session);
+        assert!(
+            !menu.contains("Translate draft to"),
+            "a secret chat must hide the item: {menu}"
+        );
+    }
+    /// The draft-translate menu item is offered via the real "Aa" menu render for a plain
+    /// non-empty non-secret draft.
+    #[test]
+    fn draft_translate_menu_shown_for_plain_draft() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_draft_private(&mut session, &handle);
+        session.composer = "hello world".into();
+        let ctx = egui::Context::default();
+        let menu = open_aa_menu(&ctx, &mut session);
+        assert!(
+            menu.contains("Translate draft to en"),
+            "menu must offer the draft translation item: {menu}"
+        );
+    }
+    /// A Pending in-flight draft translation hides the menu item for the same chat/topic.
+    #[test]
+    fn draft_translate_menu_hidden_while_pending() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_draft_private(&mut session, &handle);
+        session.composer = "hello world".into();
+        session.request_draft_translation(777000123, None, DraftComposer::Composer);
+        let ctx = egui::Context::default();
+        let menu = open_aa_menu(&ctx, &mut session);
+        assert!(
+            !menu.contains("Translate draft to"),
+            "a pending request must hide the item: {menu}"
+        );
+    }
+    /// A draft `translateText` request ships the exact composer text as a `formattedText`,
+    /// the configured target code, an empty tone, and an `@extra` carrying only the `fztd`
+    /// sequence (never the text). The in-flight state freezes the request-time language code.
+    #[test]
+    fn draft_translate_sends_draft_with_target_lang() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_draft_private(&mut session, &handle);
+        session.composer = "hello world".into();
+        session.request_draft_translation(777000123, None, DraftComposer::Composer);
+        let bodies = handle.sent_bodies_of_type("translateText");
+        assert_eq!(bodies.len(), 1, "one translateText request must be sent");
+        let body = &bodies[0];
+        assert_eq!(body["text"]["text"], "hello world");
+        assert_eq!(body["text"]["entities"].as_array().map(Vec::len), Some(0));
+        assert_eq!(body["to_language_code"], "en");
+        assert_eq!(body["tone"], "");
+        let extra = body["@extra"].as_str().expect("an @extra must be present");
+        assert_eq!(
+            crate::telegram::translate::decode_draft_translate_extra(extra),
+            Some(1)
+        );
+        let dt = session.draft_translate.as_ref().expect("state is armed");
+        assert_eq!(dt.chat_id, 777000123);
+        assert_eq!(dt.topic, None);
+        assert_eq!(dt.composer, DraftComposer::Composer);
+        assert_eq!(dt.sent, "hello world");
+        assert_eq!(dt.lang, "en", "the request-time language must be frozen");
+        assert_eq!(dt.status, DraftTranslateStatus::Pending);
+    }
+    /// A matching success reply replaces the composer with the translation, clears any
+    /// `replacement_undo`, arms a one-click undo carrying the exact original/translated,
+    /// and a real click on the rendered "Undo" button restores the original text.
+    #[test]
+    fn draft_translate_replaces_composer_and_undo_restores() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_draft_private(&mut session, &handle);
+        session.composer = "hello world".into();
+        session.replacement_undo = Some(ReplacementUndo {
+            range: 0..5,
+            original: "hello".into(),
+        });
+        session.request_draft_translation(777000123, None, DraftComposer::Composer);
+        session.apply(TgEvent::DraftTranslated {
+            seq: 1,
+            result: Ok("bonjour le monde".into()),
+        });
+        assert_eq!(session.composer, "bonjour le monde");
+        assert!(session.replacement_undo.is_none());
+        assert!(session.draft_translate.is_none());
+        let undo = session.draft_undo.clone().expect("undo must be armed");
+        assert_eq!(undo.chat_id, 777000123);
+        assert_eq!(undo.topic, None);
+        assert_eq!(undo.composer, DraftComposer::Composer);
+        assert_eq!(undo.lang, "en");
+        assert_eq!(undo.original, "hello world");
+        assert_eq!(undo.translated, "bonjour le monde");
+        // Render once so the Undo button rect is recorded, then click it for real.
+        let ctx = egui::Context::default();
+        let _ = run_composer_ui(&ctx, &mut session, vec![]);
+        let rect = session
+            .undo_button_rect
+            .expect("the undo line must render an Undo button");
+        click_composer_button(&ctx, &mut session, rect);
+        assert_eq!(
+            session.composer, "hello world",
+            "Undo must restore the original"
+        );
+        assert!(
+            session.draft_undo.is_none(),
+            "Undo must consume the armed undo"
+        );
+    }
+    /// A reply is dropped when the composer text no longer equals the `sent` snapshot (the
+    /// user edited it); the in-flight state is cleared and the user's text is untouched.
+    #[test]
+    fn draft_translate_reply_dropped_if_draft_edited() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_draft_private(&mut session, &handle);
+        session.composer = "hello world".into();
+        session.request_draft_translation(777000123, None, DraftComposer::Composer);
+        // The user edits the draft while the request is in flight.
+        session.composer = "hello edited".into();
+        session.apply(TgEvent::DraftTranslated {
+            seq: 1,
+            result: Ok("bonjour".into()),
+        });
+        assert_eq!(session.composer, "hello edited");
+        assert!(session.draft_undo.is_none());
+        assert!(session.draft_translate.is_none());
+    }
+    /// A reply for a request that no longer belongs to the open chat is dropped: after
+    /// switching to another chat the in-flight state is cleared, so the matching reply must
+    /// change neither composer and must not arm an undo.
+    #[test]
+    fn draft_translate_reply_dropped_after_chat_switch() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_draft_private(&mut session, &handle);
+        session.composer = "hello".into();
+        session.request_draft_translation(777000123, None, DraftComposer::Composer);
+        // Switch away from the source chat before the reply arrives.
+        session.apply(private_chat(5, 5));
+        session.open_chat(5);
+        assert!(
+            session.draft_translate.is_none(),
+            "switch clears in-flight state"
+        );
+        // Snapshot the composers after the switch: the late reply must not touch them.
+        let composer_after_switch = session.composer.clone();
+        let forum_composer_after_switch = session.forum_composer.clone();
+        session.apply(TgEvent::DraftTranslated {
+            seq: 1,
+            result: Ok("bonjour".into()),
+        });
+        assert_eq!(
+            session.composer, composer_after_switch,
+            "neither composer may be changed by the late reply"
+        );
+        assert_eq!(
+            session.forum_composer, forum_composer_after_switch,
+            "neither composer may be changed by the late reply"
+        );
+        assert!(session.draft_undo.is_none());
+        assert!(session.draft_translate.is_none());
+    }
+    /// A reply whose `seq` no longer matches the in-flight request is dropped without
+    /// mutating the composer or clearing a newer request.
+    #[test]
+    fn draft_translate_stale_seq_dropped() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_draft_private(&mut session, &handle);
+        session.composer = "hello".into();
+        session.request_draft_translation(777000123, None, DraftComposer::Composer);
+        session.apply(TgEvent::DraftTranslated {
+            seq: 99,
+            result: Ok("stale".into()),
+        });
+        assert_eq!(session.composer, "hello");
+        assert!(session.draft_undo.is_none());
+        assert!(
+            session.draft_translate.is_some(),
+            "a stale seq must not clear state"
+        );
+        // The matching seq applies.
+        session.apply(TgEvent::DraftTranslated {
+            seq: 1,
+            result: Ok("bonjour".into()),
+        });
+        assert_eq!(session.composer, "bonjour");
+    }
+    /// Editing the translated text clears the armed undo when the composer is next rendered,
+    /// so a stale undo never lingers.
+    #[test]
+    fn draft_undo_cleared_on_edit() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_draft_private(&mut session, &handle);
+        session.composer = "hello".into();
+        session.request_draft_translation(777000123, None, DraftComposer::Composer);
+        session.apply(TgEvent::DraftTranslated {
+            seq: 1,
+            result: Ok("bonjour".into()),
+        });
+        assert!(session.draft_undo.is_some());
+        // Editing the translated text clears the undo when the composer is next rendered.
+        session.composer = "bonjour edited".into();
+        let _ = run_composer_ui(&egui::Context::default(), &mut session, vec![]);
+        assert!(session.draft_undo.is_none());
+    }
+    /// The composer-draft translation weak line surfaces while a request is pending.
+    #[test]
+    fn draft_translate_pending_line_renders() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_draft_private(&mut session, &handle);
+        session.composer = "hello world".into();
+        session.request_draft_translation(777000123, None, DraftComposer::Composer);
+        let text = run_composer_ui(&egui::Context::default(), &mut session, vec![]);
+        assert!(
+            text.contains("Translating draft..."),
+            "the pending line must render: {text}"
+        );
+    }
+    /// A failed request surfaces "Draft translation unavailable" with Retry/Dismiss: a real
+    /// click on Retry sends a fresh `translateText` with a new seq, and a real click on
+    /// Dismiss clears the failure state.
+    #[test]
+    fn draft_translate_failed_shows_retry() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_draft_private(&mut session, &handle);
+        session.composer = "hello world".into();
+        session.request_draft_translation(777000123, None, DraftComposer::Composer);
+        session.apply(TgEvent::DraftTranslated {
+            seq: 1,
+            result: Err("TRANSLATE_TEXT_FAILED_PREMIUM_REQUIRED".into()),
+        });
+        assert_eq!(session.composer, "hello world");
+        assert!(session.draft_undo.is_none());
+        let dt = session
+            .draft_translate
+            .as_ref()
+            .expect("failed state retained");
+        assert_eq!(dt.status, DraftTranslateStatus::Failed);
+        let ctx = egui::Context::default();
+        let text = run_composer_ui(&ctx, &mut session, vec![]);
+        assert!(
+            text.contains("Draft translation unavailable"),
+            "the failure line must render: {text}"
+        );
+        let retry_rect = session
+            .retry_button_rect
+            .expect("the failure line must render a Retry button");
+        // A real click on Retry re-issues the request with a fresh seq.
+        click_composer_button(&ctx, &mut session, retry_rect);
+        let all = handle.sent_bodies_of_type("translateText");
+        assert_eq!(
+            all.len(),
+            2,
+            "Retry must send a second translateText request"
+        );
+        let retry_extra = all[1]["@extra"]
+            .as_str()
+            .expect("an @extra must be present");
+        assert_eq!(
+            crate::telegram::translate::decode_draft_translate_extra(retry_extra),
+            Some(2),
+            "the retry must carry the next sequence"
+        );
+        let dt = session
+            .draft_translate
+            .as_ref()
+            .expect("retry re-arms state");
+        assert_eq!(dt.status, DraftTranslateStatus::Pending);
+        // A real click on Dismiss clears the failure state.
+        session.apply(TgEvent::DraftTranslated {
+            seq: 2,
+            result: Err("again".into()),
+        });
+        let _ = run_composer_ui(&ctx, &mut session, vec![]);
+        let dismiss_rect = session
+            .dismiss_button_rect
+            .expect("the failure line must render a Dismiss button");
+        click_composer_button(&ctx, &mut session, dismiss_rect);
+        assert!(
+            session.draft_translate.is_none(),
+            "Dismiss must clear the failure state"
+        );
+    }
+    /// The composer-draft translation undo line renders "Translated to <code>" with Undo.
+    #[test]
+    fn draft_translate_undo_line_renders() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_draft_private(&mut session, &handle);
+        session.composer = "hello".into();
+        session.request_draft_translation(777000123, None, DraftComposer::Composer);
+        session.apply(TgEvent::DraftTranslated {
+            seq: 1,
+            result: Ok("bonjour".into()),
+        });
+        let text = run_composer_ui(&egui::Context::default(), &mut session, vec![]);
+        assert!(
+            text.contains("Translated to en"),
+            "the undo line must render: {text}"
+        );
+        assert!(
+            text.contains("Undo"),
+            "an undo affordance must render: {text}"
+        );
+    }
+    /// The undo label uses the language captured at request time, not the current setting:
+    /// changing the target between request and reply must not change the shown code.
+    #[test]
+    fn draft_undo_label_uses_request_lang() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_draft_private(&mut session, &handle);
+        session.composer = "hello".into();
+        session.request_draft_translation(777000123, None, DraftComposer::Composer);
+        // Change the setting while the request is in flight.
+        session.set_language_prefs(std::sync::Arc::new(LanguagePrefs {
+            translate_to: "en".to_string(),
+            draft_translate_to: "fr".to_string(),
+        }));
+        session.apply(TgEvent::DraftTranslated {
+            seq: 1,
+            result: Ok("bonjour".into()),
+        });
+        let undo = session.draft_undo.as_ref().expect("undo armed");
+        assert_eq!(
+            undo.lang, "en",
+            "the armed undo must carry the request-time language"
+        );
+        let text = run_composer_ui(&egui::Context::default(), &mut session, vec![]);
+        assert!(
+            text.contains("Translated to en"),
+            "the undo line must show the request-time code: {text}"
+        );
+        assert!(
+            !text.contains("Translated to fr"),
+            "the undo line must not show the changed setting: {text}"
+        );
+    }
+    /// Draft translation applies to a forum topic's composer, and the armed undo is scoped to
+    /// that topic. The reply is accepted only while the forum chat/topic is still the open one.
+    #[test]
+    fn draft_translate_applies_to_forum_composer() {
+        let (handle, mut session) = forum_session(-1001234567890, 8, true);
+        session.open_chat(-1001234567890);
+        set_translate_en(&mut session);
+        session.forum_selected_topic = Some(7);
+        session.forum_composer = "forum draft".into();
+        session.request_draft_translation(-1001234567890, Some(7), DraftComposer::ForumComposer);
+        let bodies = handle.sent_bodies_of_type("translateText");
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["text"]["text"], "forum draft");
+        session.apply(TgEvent::DraftTranslated {
+            seq: 1,
+            result: Ok("brouillon".into()),
+        });
+        assert_eq!(session.forum_composer, "brouillon");
+        let undo = session.draft_undo.as_ref().expect("undo armed");
+        assert_eq!(undo.composer, DraftComposer::ForumComposer);
+        assert_eq!(undo.topic, Some(7));
+        assert_eq!(undo.original, "forum draft");
+        assert_eq!(undo.translated, "brouillon");
+    }
+    /// Switching to another chat clears the composer-draft translation state (in-flight and
+    /// undo) alongside `select_text`.
+    #[test]
+    fn draft_translate_cleared_on_chat_switch() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_draft_private(&mut session, &handle);
+        session.composer = "hello".into();
+        session.request_draft_translation(777000123, None, DraftComposer::Composer);
+        session.draft_undo = Some(DraftUndo {
+            chat_id: 777000123,
+            topic: None,
+            composer: DraftComposer::Composer,
+            lang: "en".into(),
+            original: "hello".into(),
+            translated: "bonjour".into(),
+        });
+        assert!(session.draft_translate.is_some());
+        assert!(session.draft_undo.is_some());
+        session.apply(private_chat(5, 5));
+        session.open_chat(5);
+        assert!(
+            session.draft_translate.is_none(),
+            "switching chats must clear the in-flight request"
+        );
+        assert!(
+            session.draft_undo.is_none(),
+            "switching chats must clear the armed undo"
+        );
+        assert!(session.select_text.is_none());
+    }
+    /// Switching the account identity out of Ready clears the composer-draft translation state.
+    #[test]
+    fn draft_translate_cleared_on_auth_reset() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_draft_private(&mut session, &handle);
+        session.composer = "hello".into();
+        session.request_draft_translation(777000123, None, DraftComposer::Composer);
+        session.draft_undo = Some(DraftUndo {
+            chat_id: 777000123,
+            topic: None,
+            composer: DraftComposer::Composer,
+            lang: "en".into(),
+            original: "hello".into(),
+            translated: "bonjour".into(),
+        });
+        assert!(session.draft_translate.is_some());
+        // Leaving Ready clears account-scoped transient state.
+        session.apply(TgEvent::auth(AuthState::LoggingOut));
+        assert!(session.draft_translate.is_none());
+        assert!(session.draft_undo.is_none());
+    }
+    /// The draft-translate menu item is offered for the forum topic composer via the real
+    /// "Aa" menu render when the draft is non-empty and the chat is an open forum.
+    #[test]
+    fn draft_translate_forum_menu_shown() {
+        let (_handle, mut session) = forum_session(-1001234567890, 8, true);
+        session.open_chat(-1001234567890);
+        set_translate_en(&mut session);
+        session.forum_selected_topic = Some(7);
+        session.forum_composer = "hello topic".into();
+        let ctx = egui::Context::default();
+        let _ = run_composer_ui(&ctx, &mut session, vec![]);
+        // The forum composer's own menu is exercised via its dedicated surface below; this
+        // asserts the request wiring is topic-scoped through `request_draft_translation`.
+        let menu = open_forum_aa_menu(&ctx, &mut session);
+        assert!(
+            menu.contains("Translate draft to en"),
+            "forum menu must offer the item: {menu}"
+        );
+    }
+    /// Switching away from the forum topic (or closing the chat) clears the draft state.
+    #[test]
+    fn draft_translate_forum_cleared_on_chat_switch() {
+        let (_handle, mut session) = forum_session(-1001234567890, 8, true);
+        session.open_chat(-1001234567890);
+        set_translate_en(&mut session);
+        session.forum_selected_topic = Some(7);
+        session.forum_composer = "hello".into();
+        session.request_draft_translation(-1001234567890, Some(7), DraftComposer::ForumComposer);
+        assert!(session.draft_translate.is_some());
+        session.apply(private_chat(5, 5));
+        session.open_chat(5);
+        assert!(session.draft_translate.is_none());
     }
     /// Switching to another chat clears the select-text popup alongside `message_details`.
     #[test]
@@ -54447,6 +55412,162 @@ mod tests {
             collect(&clipped.shape, &mut out);
         }
         out
+    }
+    /// Run one headless egui frame drawing `composer_ui` with the given events and return
+    /// every text string the frame emitted (mirrors `run_chat_view`). The composer is drawn
+    /// directly so the format menu can be tested without the full chat-view gates (e.g. a
+    /// not-yet-Ready secret chat still renders its composer).
+    fn run_composer_ui(
+        ctx: &egui::Context,
+        session: &mut TelegramSession,
+        events: Vec<egui::Event>,
+    ) -> String {
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 800.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| session.composer_ui(ui));
+            },
+        );
+        fn collect(shape: &egui::epaint::Shape, out: &mut String) {
+            match shape {
+                egui::epaint::Shape::Text(ts) if !ts.galley.job.text.is_empty() => {
+                    out.push_str(&ts.galley.job.text);
+                    out.push('\n');
+                }
+                egui::epaint::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        collect(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = String::new();
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut out);
+        }
+        out
+    }
+    /// Headlessly open the "Aa" composer format menu (press + release on its button across
+    /// frames, reusing the same `ctx` so the open state persists) and return the rendered
+    /// menu text.
+    fn open_aa_menu(ctx: &egui::Context, session: &mut TelegramSession) -> String {
+        // First pass records the "Aa" button rect.
+        let _ = run_composer_ui(ctx, session, vec![]);
+        let pos = session
+            .composer_aa_rect
+            .expect("the composer must render an Aa menu button")
+            .center();
+        let _ = run_composer_ui(
+            ctx,
+            session,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run_composer_ui(
+            ctx,
+            session,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        // Render the opened menu and return its text.
+        run_composer_ui(ctx, session, vec![])
+    }
+    /// Run one headless egui frame drawing the forum topic composer (`forum_composer_ui`) for
+    /// the currently selected chat/topic and return every text string the frame emitted.
+    fn run_forum_composer_ui(
+        ctx: &egui::Context,
+        session: &mut TelegramSession,
+        events: Vec<egui::Event>,
+    ) -> String {
+        let chat_id = session.selected_chat.expect("a selected chat");
+        let topic = session.forum_selected_topic;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 800.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    session.forum_composer_ui(ui, chat_id, topic);
+                });
+            },
+        );
+        fn collect(shape: &egui::epaint::Shape, out: &mut String) {
+            match shape {
+                egui::epaint::Shape::Text(ts) if !ts.galley.job.text.is_empty() => {
+                    out.push_str(&ts.galley.job.text);
+                    out.push('\n');
+                }
+                egui::epaint::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        collect(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = String::new();
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut out);
+        }
+        out
+    }
+    /// Headlessly open the "Aa" menu of the forum topic composer and return the rendered menu
+    /// text (mirrors [`open_aa_menu`], but for the forum composer surface).
+    fn open_forum_aa_menu(ctx: &egui::Context, session: &mut TelegramSession) -> String {
+        // First pass records the "Aa" button rect on the forum composer.
+        let _ = run_forum_composer_ui(ctx, session, vec![]);
+        let pos = session
+            .composer_aa_rect
+            .expect("the forum composer must render an Aa menu button")
+            .center();
+        let _ = run_forum_composer_ui(
+            ctx,
+            session,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run_forum_composer_ui(
+            ctx,
+            session,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        run_forum_composer_ui(ctx, session, vec![])
     }
     fn open_chat_settings(session: &mut TelegramSession, tab: ChatSettingsTab) {
         let chat_id = session.selected_chat.expect("a selected chat");

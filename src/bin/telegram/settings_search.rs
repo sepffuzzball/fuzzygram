@@ -125,6 +125,14 @@ const KW_NOTIFICATION_EXCEPTIONS: &[&str] =
     &["exception", "override", "per-chat", "chat exceptions"];
 const KW_NOTIFICATION_RESET_ALL: &[&str] = &["reset", "restore defaults", "reset all"];
 const KW_TRANSLATE_LANG: &[&str] = &["translate", "translation", "language", "target language"];
+const KW_DRAFT_TRANSLATE_LANG: &[&str] = &[
+    "translate",
+    "translation",
+    "language",
+    "draft",
+    "composer",
+    "draft translation",
+];
 const KW_LOG_OUT: &[&str] = &["sign out", "logout", "session", "exit"];
 const KW_ACTIVE_SESSIONS: &[&str] = &["devices", "session", "terminate", "other devices"];
 const KW_PROXY_LIST: &[&str] = &["proxy", "server", "socks", "http", "mtproto", "add"];
@@ -277,7 +285,7 @@ const KW_MESSAGE_MENU: &[&str] = &[
 ///
 /// The host renders each row by `id`; nothing here depends on how the row is
 /// actually implemented.
-pub static ENTRIES: [SettingEntry; 59] = [
+pub static ENTRIES: [SettingEntry; 60] = [
     // ------------------------------------------------------------- Appearance
     SettingEntry {
         id: "theme",
@@ -486,6 +494,12 @@ pub static ENTRIES: [SettingEntry; 59] = [
         section: SettingsSection::Language,
         title: "Translate to",
         keywords: KW_TRANSLATE_LANG,
+    },
+    SettingEntry {
+        id: "draft_translate_to",
+        section: SettingsSection::Language,
+        title: "Translate my drafts to",
+        keywords: KW_DRAFT_TRANSLATE_LANG,
     },
     // --------------------------------------------------- Privacy & security
     SettingEntry {
@@ -986,7 +1000,7 @@ mod tests {
         // The Media section is part of the canonical set and the catalog grew by 5.
         assert!(SettingsSection::ALL.contains(&SettingsSection::Media));
         assert_eq!(SettingsSection::ALL.len(), 10);
-        assert_eq!(ENTRIES.len(), 59);
+        assert_eq!(ENTRIES.len(), 60);
     }
 
     #[test]

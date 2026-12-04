@@ -89,19 +89,22 @@ pub fn default_translate_language(env_lang: Option<&str>) -> String {
 }
 
 /// Persisted per-account language preferences (the "Translate to" target).
-/// Field is `#[serde(default)]` so a document written before the field existed,
+/// Fields are `#[serde(default)]` so a document written before a field existed,
 /// or missing it, falls back to the historical default.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LanguagePrefs {
     /// The target language code for translation of message text.
     pub translate_to: String,
+    /// The target language code for translating a composer draft in place.
+    pub draft_translate_to: String,
 }
 
 impl Default for LanguagePrefs {
     fn default() -> Self {
         Self {
             translate_to: default_translate_language(current_env_lang().as_deref()),
+            draft_translate_to: default_translate_language(current_env_lang().as_deref()),
         }
     }
 }
@@ -112,6 +115,9 @@ impl LanguagePrefs {
     pub fn sanitize(&mut self) {
         if !is_translate_lang(&self.translate_to) {
             self.translate_to = DEFAULT_TRANSLATE_LANGUAGE.to_string();
+        }
+        if !is_translate_lang(&self.draft_translate_to) {
+            self.draft_translate_to = DEFAULT_TRANSLATE_LANGUAGE.to_string();
         }
     }
 
@@ -353,6 +359,40 @@ pub fn decode_text_translate_extra(extra: &str) -> Option<u64> {
     suffix.parse::<u64>().ok()
 }
 
+// ------------------------------------------------------------- fztd lane
+
+/// Build the `fztd` correlation `@extra` for a composer draft `translateText`
+/// request: `fztd:<seq>`. Only the sequence travels in the lane; the draft text is
+/// part of the request payload, never the `@extra`, so a reply correlates by seq
+/// alone.
+#[must_use]
+pub fn build_draft_translate_extra(seq: u64) -> String {
+    format!("fztd:{seq}")
+}
+
+/// Whether this lane owns an `@extra` token, and it has the exact draft-translate
+/// shape: `fztd:` followed by a decimal sequence and nothing else. Any `fztd`-
+/// prefixed token that does not match exactly is not this lane's.
+#[must_use]
+pub fn is_draft_translate_extra(extra: &str) -> bool {
+    const PREFIX: &str = "fztd:";
+    extra
+        .strip_prefix(PREFIX)
+        .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Decode the sequence from an `fztd` `@extra`. Returns `None` when the token is not
+/// this lane's exact shape.
+#[must_use]
+pub fn decode_draft_translate_extra(extra: &str) -> Option<u64> {
+    const PREFIX: &str = "fztd:";
+    let suffix = extra.strip_prefix(PREFIX)?;
+    if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    suffix.parse::<u64>().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -516,5 +556,48 @@ mod tests {
         assert!(!is_text_translate_extra("fz:7"));
         assert!(decode_text_translate_extra("fz:7").is_none());
         assert!(decode_text_translate_extra("fztr:1:2:en:7").is_none());
+    }
+
+    #[test]
+    fn draft_translate_extra_exact_shape() {
+        let extra = build_draft_translate_extra(7);
+        assert_eq!(extra, "fztd:7");
+        assert!(is_draft_translate_extra(&extra));
+        assert_eq!(decode_draft_translate_extra(&extra), Some(7));
+        // Shape must be exact: `fztd` + a decimal sequence and nothing else.
+        assert!(!is_draft_translate_extra("fztd"));
+        assert!(!is_draft_translate_extra("fztd:"));
+        assert!(!is_draft_translate_extra("fztd:1:2"));
+        assert!(!is_draft_translate_extra("fztd:abc"));
+        assert!(!is_draft_translate_extra("fztd:7x"));
+        assert!(decode_draft_translate_extra("fztd:7").is_some());
+        assert!(decode_draft_translate_extra("fztd:7x").is_none());
+        // Disjoint from the `fztr` message lane, `fztx` select-text lane and `fz:` prefix.
+        assert!(!is_draft_translate_extra("fztr:1:2:en:7"));
+        assert!(!is_draft_translate_extra("fztx:7"));
+        assert!(!is_draft_translate_extra("fz:7"));
+        assert!(decode_draft_translate_extra("fztr:1:2:en:7").is_none());
+        assert!(decode_draft_translate_extra("fztx:7").is_none());
+        assert!(decode_draft_translate_extra("fz:7").is_none());
+    }
+
+    #[test]
+    fn language_prefs_missing_draft_field_defaults_en() {
+        // A document written before draft_translate_to existed must still load,
+        // falling back to the historical default for the new field.
+        let (prefs, err) = LanguagePrefs::from_json(r#"{"translate_to":"fr"}"#);
+        assert!(err.is_none());
+        assert_eq!(prefs.translate_to, "fr");
+        assert_eq!(prefs.draft_translate_to, DEFAULT_TRANSLATE_LANGUAGE);
+    }
+
+    #[test]
+    fn language_prefs_invalid_draft_code_falls_back() {
+        // An unknown code for the draft target is clamped to the default on load.
+        let (prefs, err) =
+            LanguagePrefs::from_json(r#"{"translate_to":"fr","draft_translate_to":"bogus"}"#);
+        assert!(err.is_none());
+        assert_eq!(prefs.translate_to, "fr");
+        assert_eq!(prefs.draft_translate_to, DEFAULT_TRANSLATE_LANGUAGE);
     }
 }
