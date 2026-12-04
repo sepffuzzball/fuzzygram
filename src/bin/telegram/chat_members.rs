@@ -135,13 +135,7 @@ pub fn is_chat_members_extra(extra: &str) -> bool {
 static NEXT_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn alloc_token() -> Option<u64> {
-    NEXT_TOKEN
-        .fetch_update(
-            std::sync::atomic::Ordering::Relaxed,
-            std::sync::atomic::Ordering::Relaxed,
-            |n| n.checked_add(1),
-        )
-        .ok()
+    crate::telegram::atomic_token::alloc_next(&NEXT_TOKEN)
 }
 
 /// A fresh, unique `@extra` token in this module's prefix. `None` only in the

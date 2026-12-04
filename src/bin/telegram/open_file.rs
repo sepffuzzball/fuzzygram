@@ -67,17 +67,13 @@ pub fn open_allowed(files_root: &Path, source: &Path) -> bool {
         .iter()
         .any(|sub| src.starts_with(root.join(sub)));
     let in_documents = src.starts_with(root.join("documents"));
-    if !(in_media || in_documents) {
-        return false;
-    }
+    let openable = in_media || in_documents;
     #[cfg(unix)]
-    {
+    let openable = openable && {
         use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o111 != 0 {
-            return false;
-        }
-    }
-    true
+        meta.permissions().mode() & 0o111 == 0
+    };
+    openable
 }
 
 /// Whether `source`'s lowercased extension is allowlisted.
@@ -96,7 +92,12 @@ fn extension_allowed(source: &Path) -> bool {
 /// session runs on a worker thread at click time (fail closed). This only asks whether
 /// `source` carries an allowlisted extension and sits somewhere under one of the allowed
 /// cache subtrees (or `documents`).
+///
+/// Only the Linux desktop build surfaces the "Open file" button via
+/// [`super::session`]'s `download_row_openable`; on other targets this is an
+/// unreachable pure helper (kept compiled for its unit tests), so dead-code is allowed.
 #[must_use]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn path_looks_openable(source: &Path) -> bool {
     if !extension_allowed(source) {
         return false;

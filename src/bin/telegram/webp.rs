@@ -263,7 +263,7 @@ fn decoder_output_channels(color_type: ColorType) -> Result<usize> {
 /// output pixel is fully opaque by construction.
 fn expand_rgb_to_rgba(rgb: &[u8]) -> Vec<u8> {
     let mut rgba = Vec::with_capacity(rgb.len() / 3 * 4);
-    for px in rgb.chunks_exact(3) {
+    for px in rgb.as_chunks::<3>().0.iter() {
         rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
     }
     rgba
@@ -380,7 +380,7 @@ mod tests {
         assert_eq!(sticker.height, 4);
         assert_eq!(sticker.rgba.len(), 4 * 4 * 4);
         // Every pixel must be fully opaque: the RGB input is expanded with 255 alpha.
-        for px in sticker.rgba.chunks_exact(4) {
+        for px in sticker.rgba.as_chunks::<4>().0.iter() {
             assert_eq!(px[3], 255, "opaque expansion must force alpha 255");
         }
         // It is a solid red image; channels are lossy but stay red-dominant.
@@ -516,7 +516,7 @@ mod tests {
         // opaque frame compresses losslessly to a tiny file, so this stays cheap.
         let (w, h) = (512u32, 512u32);
         let mut pixels = vec![0u8; (w * h * 4) as usize];
-        for px in pixels.chunks_exact_mut(4) {
+        for px in pixels.as_chunks_mut::<4>().0.iter_mut() {
             px.copy_from_slice(&[255, 255, 255, 255]);
         }
         let mut big_enc = Vec::new();

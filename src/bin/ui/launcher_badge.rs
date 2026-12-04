@@ -26,6 +26,11 @@ use std::time::{Duration, Instant};
 const APP_ID: &str = "fuzzygram-telegram";
 
 /// The D-Bus object-path prefix for a Unity LauncherEntry object.
+///
+/// Only the Linux `emit` worker registers a launcher entry; on other targets this
+/// helper set stays compiled for its unit tests but is never called by production,
+/// so dead-code is allowed for each member.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const LAUNCHER_PATH_PREFIX: &str = "/com/canonical/unity/launcherentry/";
 
 /// The Unity LauncherEntry D-Bus interface and the signal it expects.
@@ -54,6 +59,7 @@ pub fn with_app_id() -> &'static str {
 /// The Unity LauncherEntry `application://` URI for this app. Derived from the
 /// desktop file `<app_id>.desktop`.
 #[must_use]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn app_uri() -> &'static str {
     "application://fuzzygram-telegram.desktop"
 }
@@ -61,6 +67,7 @@ pub fn app_uri() -> &'static str {
 /// A stable, non-cryptographic FNV-1a 64-bit hash, written inline so no new
 /// dependency is needed. It is only used to derive a deterministic, ASCII-decimal
 /// object-path segment for the app's URI.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn path_hash(s: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in s.as_bytes() {
@@ -74,6 +81,7 @@ fn path_hash(s: &str) -> u64 {
 /// Unity prefix, with the hash as the sole decimal segment. Deterministic for a
 /// given URI so a dock can identify the same launcher entry across runs.
 #[must_use]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn launcher_path(app_uri: &str) -> String {
     format!("{LAUNCHER_PATH_PREFIX}{}", path_hash(app_uri))
 }
@@ -82,6 +90,7 @@ pub fn launcher_path(app_uri: &str) -> String {
 /// `count` is an int64 and `count-visible` is true only when the count is
 /// positive (a zero count clears the badge on most docks).
 #[must_use]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn launcher_props(count: u32) -> Vec<(&'static str, zbus::zvariant::Value<'static>)> {
     vec![
         ("count", zbus::zvariant::Value::I64(i64::from(count))),

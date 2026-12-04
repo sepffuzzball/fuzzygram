@@ -95,13 +95,17 @@ pub fn egui_icon_data(size: u32) -> egui::IconData {
 ///
 /// The badge is a red circle/pill at the top-right showing the count, "99+" for
 /// counts above 99, or a plain dot when the text is impractical at this `size`.
+///
+/// Only the Linux tray (SNI) consumes ARGB32; on other targets this stays compiled
+/// for its unit tests but is never called by production, so dead-code is allowed.
 #[must_use]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn badged_icon_argb32(size: u32, unread: u32) -> Vec<u8> {
     let size = size.max(1);
     let pixmap = render_icon(size, Some(unread));
     let rgba = pixmap.take_demultiplied();
     let mut argb = Vec::with_capacity(rgba.len());
-    for pixel in rgba.chunks_exact(4) {
+    for pixel in rgba.as_chunks::<4>().0.iter() {
         let [r, g, b, a] = [pixel[0], pixel[1], pixel[2], pixel[3]];
         argb.extend_from_slice(&[a, r, g, b]);
     }

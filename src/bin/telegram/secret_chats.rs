@@ -1036,9 +1036,9 @@ pub fn show_key_image(ui: &mut egui::Ui, key_hash: &[u8]) {
     let visual = key_visual(key_hash);
     let (rect, _resp) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
     let painter = ui.painter_at(rect);
-    for row in 0..12usize {
-        for col in 0..12usize {
-            let color_idx = visual.grid[row][col] as usize;
+    for (row, grid_row) in visual.grid.iter().enumerate() {
+        for (col, color) in grid_row.iter().enumerate() {
+            let color_idx = *color as usize;
             let [r, g, b] = KEY_PALETTE[color_idx];
             let x = rect.left() + col as f32 * cell;
             let y = rect.top() + row as f32 * cell;

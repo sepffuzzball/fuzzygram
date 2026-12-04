@@ -60,7 +60,7 @@ jobs:
             build-essential pkg-config \
             libx11-dev libxcb1-dev libxext-dev libxrandr-dev libxi-dev \
             libxinerama-dev libxcursor-dev libxkbcommon-dev libwayland-dev \
-            libgl1-mesa-dev libegl1-mesa-dev
+            libgl1-mesa-dev libegl1-mesa-dev libasound2-dev ffmpeg
       - name: Install native build dependencies and Rust (Arch Linux)
         if: matrix.platform == 'Arch Linux'
         run: |
@@ -69,13 +69,50 @@ jobs:
           pacman -Syu --noconfirm --needed \
             base-devel git curl \
             libx11 libxcb libxext libxrandr libxi libxinerama \
-            libxcursor libxkbcommon wayland libglvnd
+            libxcursor libxkbcommon wayland libglvnd alsa-lib ffmpeg
           # Hosted runners come with Rust; the Arch base image does not.
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
           . "$HOME/.cargo/env"
           rustup component add clippy rustfmt
           # Make the rustup bin directory available to later steps.
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Install ffmpeg (macOS)
+        if: matrix.platform == 'macOS'
+        run: |
+          brew install ffmpeg
+          FFMPEG="$(brew --prefix)/bin/ffmpeg"
+          FFPROBE="$(brew --prefix)/bin/ffprobe"
+          test -x "$FFMPEG" || { echo "ffmpeg not found at $FFMPEG"; exit 1; }
+          test -x "$FFPROBE" || { echo "ffprobe not found at $FFPROBE"; exit 1; }
+          echo "FUZZYGRAM_FFMPEG=$FFMPEG" >> "$GITHUB_ENV"
+          echo "FUZZYGRAM_FFPROBE=$FFPROBE" >> "$GITHUB_ENV"
+      - name: Install ffmpeg (Windows)
+        if: matrix.platform == 'Windows'
+        shell: pwsh
+        run: |
+          choco install ffmpeg --yes --no-progress
+          # Resolve the real ffmpeg/ffprobe binaries shipped by the choco package
+          # (under lib\ffmpeg\tools), not the chocolatey shim in bin\, which would
+          # forward args only via a shim. Fall back to PATH lookup if not there.
+          $ffmpeg = $null
+          $ffprobe = $null
+          $exes = Get-ChildItem -Path "C:\ProgramData\chocolatey\lib\ffmpeg\tools" -Filter "*.exe" -Recurse -ErrorAction SilentlyContinue
+          foreach ($exe in $exes) {
+            if ($exe.Name -eq "ffmpeg.exe" -and -not $ffmpeg) { $ffmpeg = $exe.FullName }
+            if ($exe.Name -eq "ffprobe.exe" -and -not $ffprobe) { $ffprobe = $exe.FullName }
+          }
+          if (-not $ffmpeg) {
+            $cmd = Get-Command ffmpeg -ErrorAction SilentlyContinue
+            if ($cmd) { $ffmpeg = $cmd.Source }
+          }
+          if (-not $ffprobe) {
+            $cmd = Get-Command ffprobe -ErrorAction SilentlyContinue
+            if ($cmd) { $ffprobe = $cmd.Source }
+          }
+          if (-not $ffmpeg) { throw "ffmpeg.exe not found after chocolatey install" }
+          if (-not $ffprobe) { throw "ffprobe.exe not found after chocolatey install" }
+          "FUZZYGRAM_FFMPEG=$ffmpeg" | Add-Content -Path $env:GITHUB_ENV
+          "FUZZYGRAM_FFPROBE=$ffprobe" | Add-Content -Path $env:GITHUB_ENV
 
       - uses: actions/checkout@v4
         with:

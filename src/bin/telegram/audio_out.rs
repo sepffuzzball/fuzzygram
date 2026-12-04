@@ -688,7 +688,7 @@ fn read_stereo_frames(r: &mut dyn Read, out: &mut [[f32; 2]]) -> std::io::Result
     }
     let frames = filled / 8;
     let bytes = &tmp[..frames * 8];
-    for (i, chunk) in bytes.chunks_exact(8).enumerate() {
+    for (i, chunk) in bytes.as_chunks::<8>().0.iter().enumerate() {
         out[i] = [
             f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
             f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),

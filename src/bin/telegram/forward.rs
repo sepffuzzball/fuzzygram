@@ -25,7 +25,7 @@
 
 #![allow(dead_code)]
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -45,10 +45,7 @@ static NEXT_TOKEN: AtomicU64 = AtomicU64::new(0);
 /// Allocate a fresh correlated `@extra` token in the forward namespace. `None` only on counter
 /// exhaustion (fail closed; the caller should not send).
 pub fn fresh_extra() -> Option<String> {
-    NEXT_TOKEN
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-        .ok()
-        .map(|n| format!("{EXTRA_PREFIX}{n}"))
+    crate::telegram::atomic_token::alloc_next(&NEXT_TOKEN).map(|n| format!("{EXTRA_PREFIX}{n}"))
 }
 
 /// Largest magnitude accepted for a TDLib `int53` id.

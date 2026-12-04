@@ -63,7 +63,7 @@
 //! * **No permission/identity assumption here.** Nothing here checks who the
 //!   current user is or whether the chat can be changed; the lead owns that gate.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -104,9 +104,7 @@ pub fn is_chat_mute_extra(extra: &str) -> bool {
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(0);
 
 fn alloc_token() -> Option<u64> {
-    NEXT_TOKEN
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-        .ok()
+    crate::telegram::atomic_token::alloc_next(&NEXT_TOKEN)
 }
 
 /// A fresh, unique `@extra` token in this module's prefix. `None` only in the

@@ -12,7 +12,13 @@ use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 
 /// The outcome of a background Save/Choose-folder dialog.
+///
+/// `Picked` / `Cancelled` are only produced by the native desktop backend (the Linux
+/// desktop `imp`); on targets without it the dialog always reports
+/// [`DialogResult::Unavailable`], so those two variants are allowed dead-code there
+/// (they are still matched by the session, which keeps compiling everywhere).
 #[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(all(feature = "desktop", target_os = "linux")), allow(dead_code))]
 pub enum DialogResult {
     /// The user picked a destination path.
     Picked(PathBuf),

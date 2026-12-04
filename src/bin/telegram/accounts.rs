@@ -30,7 +30,12 @@ pub const MAX_DISPLAY_NAME_CHARS: usize = 64;
 
 const REGISTRY_FILE: &str = "accounts.json";
 const ACCOUNTS_DIR: &str = "accounts";
+// The permission bits are only meaningful on Unix, where `DirBuilder::mode` /
+// `OpenOptions::mode` are exposed; on other targets the constants are never used so
+// they are intentionally compiled out (no behavioural change on Linux).
+#[cfg(unix)]
 const ROOT_DIR_MODE: u32 = 0o700;
+#[cfg(unix)]
 const REGISTRY_MODE: u32 = 0o600;
 
 /// One registered account slot. `dir` is root-relative and empty for slot 0.

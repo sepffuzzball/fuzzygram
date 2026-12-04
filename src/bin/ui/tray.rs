@@ -75,7 +75,12 @@ impl TrayPrefs {
 }
 
 /// An event produced by the tray and delivered to the host via [`Tray::try_recv`].
+///
+/// The Linux (ksni) backend is what constructs these; on other targets the tray never
+/// starts, so no event is ever produced (the host still matches all variants), hence
+/// dead-code is allowed on non-Linux builds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub enum TrayEvent {
     /// Show the application window.
     Show,
@@ -151,7 +156,11 @@ pub fn minimize_action(prefs: &TrayPrefs, tray_running: bool) -> CloseAction {
 }
 
 /// The tray tooltip string. Never carries message text or sender names.
+///
+/// Only the Linux (ksni) backend consumes this; on other targets it stays compiled
+/// for its unit test but is never called by production, so dead-code is allowed.
 #[must_use]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn tooltip_text(unread: u32) -> String {
     if unread == 0 {
         "Fuzzygram".to_string()

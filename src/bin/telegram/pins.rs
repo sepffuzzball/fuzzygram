@@ -12,7 +12,7 @@
 //! supergroups, channels and bots alike. Only the currently selected chat is tracked, so the
 //! state stays bounded to one.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -28,9 +28,7 @@ const DEFAULT_TTL: Duration = Duration::from_secs(20);
 /// Process-global counter so a token is never recycled across coordinator instances.
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(0);
 fn alloc_token() -> Option<u64> {
-    NEXT_TOKEN
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-        .ok()
+    crate::telegram::atomic_token::alloc_next(&NEXT_TOKEN)
 }
 
 /// Whether an `@extra` was allocated by this pinned-message coordinator.

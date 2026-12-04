@@ -41,7 +41,7 @@
 
 #![allow(dead_code)]
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -92,10 +92,7 @@ pub fn is_archive_extra(extra: &str) -> bool {
 /// Allocate a fresh correlated `@extra` token. `None` only on counter
 /// exhaustion (fail closed; the caller should not send).
 fn fresh_extra() -> Option<String> {
-    NEXT_TOKEN
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-        .ok()
-        .map(|n| format!("{EXTRA_PREFIX}{n}"))
+    crate::telegram::atomic_token::alloc_next(&NEXT_TOKEN).map(|n| format!("{EXTRA_PREFIX}{n}"))
 }
 
 fn clamp_limit(limit: i32) -> i32 {

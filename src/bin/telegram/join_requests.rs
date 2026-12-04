@@ -38,7 +38,7 @@
 //! * **Bounded.** The request list is capped at [`MAX_REQUESTS`]; only one request
 //!   is in flight at a time.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -80,10 +80,7 @@ pub fn is_join_requests_extra(extra: &str) -> bool {
 /// A fresh, unique `@extra` token in this module's prefix. `None` only on
 /// (theoretical) `u64` exhaustion.
 fn fresh_token() -> Option<String> {
-    NEXT_TOKEN
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-        .ok()
-        .map(|n| format!("{TOKEN_PREFIX}{n}"))
+    crate::telegram::atomic_token::alloc_next(&NEXT_TOKEN).map(|n| format!("{TOKEN_PREFIX}{n}"))
 }
 
 // ---------------------------------------------------------------- typed model

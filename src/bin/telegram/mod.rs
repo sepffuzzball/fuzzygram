@@ -14,6 +14,10 @@ pub mod actions;
 pub mod active_sessions;
 pub mod app_paths;
 mod archive;
+/// Shared atomic monotonic token allocator (see [`atomic_token`]) used by the
+/// per-coordinator `@extra` counters; compiles on toolchains that deprecated
+/// `AtomicU64::fetch_update`.
+pub mod atomic_token;
 pub mod attachment_send;
 /// Bounded audio input (cpal) for voice-note recording.
 pub mod audio_in;
@@ -167,6 +171,13 @@ pub mod message_prefs;
 /// receiveEvent replies, render snapshots, and correlated TDLib requests. Self-contained;
 /// the lead routes raw replies via `on_reply`, advances auth, and drops it on close.
 pub mod mini_app_bridge;
+// The native Mini App viewer (WebKitGTK) is Unix-only. On Unix use the real
+// runtime; elsewhere provide a stub that degrades every accessor to "unavailable"
+// so the session code keeps a uniform API surface.
+#[cfg(unix)]
+pub mod mini_app_runtime;
+#[cfg(not(unix))]
+#[path = "mini_app_runtime_stub.rs"]
 pub mod mini_app_runtime;
 /// Typed, bounded protocol for an approved inline Web App button in a positively
 /// confirmed bot private chat: consent-gated `openWebApp`, strict HTTPS parsed

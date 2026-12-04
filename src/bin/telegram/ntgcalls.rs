@@ -1867,7 +1867,7 @@ mod tests {
         assert_eq!(rgba.len(), 2 * 2 * 4);
         assert!(rgba.iter().all(|&b| b == 0 || b == 255));
         // Each pixel is opaque black (RGBA) => all RGB bytes 0, alpha 255.
-        for px in rgba.chunks_exact(4) {
+        for px in rgba.as_chunks::<4>().0.iter() {
             assert_eq!(&px[0..3], &[0, 0, 0]);
             assert_eq!(px[3], 255);
         }

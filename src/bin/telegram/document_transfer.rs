@@ -32,7 +32,7 @@
 #![allow(dead_code)]
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -57,9 +57,7 @@ const DOWNLOAD_PRIORITY: i32 = 32;
 /// Process-global counter so an export token is never recycled across instances.
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(0);
 fn alloc_token() -> Option<u64> {
-    NEXT_TOKEN
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-        .ok()
+    crate::telegram::atomic_token::alloc_next(&NEXT_TOKEN)
 }
 
 /// Whether an `@extra` was allocated by this document-transfer coordinator.
@@ -125,7 +123,7 @@ pub enum TransferOutcome {
     /// Send this TDLib request JSON next.
     Send(String),
     /// Enough data is present: hand these inputs to the copy worker.
-    Complete(CopyDispatch),
+    Complete(Box<CopyDispatch>),
     /// The document is currently not exportable.
     Ineligible(IneligibleReason),
     /// A hard failure; no write should happen.
@@ -512,7 +510,7 @@ impl DocumentTransfer {
                 source_path: PathBuf::from(file.local_path.clone().expect("path checked")),
                 size: file.size,
             };
-            return TransferOutcome::Complete(dispatch);
+            return TransferOutcome::Complete(Box::new(dispatch));
         }
         self.active = Some(a);
         TransferOutcome::Ignored

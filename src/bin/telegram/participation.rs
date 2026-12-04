@@ -1,7 +1,7 @@
 //! Server-derived participation and admin rights, separate from chat visibility.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -289,9 +289,7 @@ impl MembershipRequest {
         if chat >= 0 || !chat.checked_neg().is_some_and(valid_id) {
             return None;
         }
-        let n = MEMBERSHIP_SEQUENCE
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .ok()?;
+        let n = crate::telegram::atomic_token::alloc_next(&MEMBERSHIP_SEQUENCE)?;
         let extra = format!("{MEMBERSHIP_PREFIX}{n}");
         let method = match action {
             MembershipAction::Join => "joinChat",

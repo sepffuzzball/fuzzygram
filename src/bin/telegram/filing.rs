@@ -23,7 +23,7 @@
 //! [`FilingCoordinator::next_deadline`]).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 use fuzzygram::{AnimationRef, Catalog, FolderId, StickerRef, TelegramMessageSource};
@@ -60,9 +60,7 @@ static NEXT_TOKEN: AtomicU64 = AtomicU64::new(0);
 
 /// Allocates the next globally unique monotonic token, or `None` on exhaustion.
 fn alloc_token(counter: &AtomicU64) -> Option<u64> {
-    counter
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-        .ok()
+    crate::telegram::atomic_token::alloc_next(counter)
 }
 
 /// Outcome of a capture step. This is the single action/result enum for wiring.

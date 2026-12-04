@@ -473,7 +473,7 @@ fn repeater_copies(repeater: &Value) -> f64 {
 /// Convert a real frame from the sink into a straight-alpha [`playback::Frame`].
 fn unpremultiply(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
-    for px in data.chunks_exact(4) {
+    for px in data.as_chunks::<4>().0.iter() {
         let a = px[3];
         if a == 0 {
             out.extend_from_slice(&[0, 0, 0, 0]);
@@ -1162,7 +1162,13 @@ mod tests {
     }
 
     fn count_non_transparent(frame: &playback::Frame) -> usize {
-        frame.rgba.chunks_exact(4).filter(|px| px[3] != 0).count()
+        frame
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[3] != 0)
+            .count()
     }
 
     #[test]
@@ -1190,8 +1196,10 @@ mod tests {
         let first = &anim.frames[0].rgba;
         let last = &anim.frames[anim.frames.len() - 1].rgba;
         let diffs = first
-            .chunks_exact(4)
-            .zip(last.chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(last.as_chunks::<4>().0.iter())
             .filter(|(a, b)| a != b)
             .count();
         assert!(

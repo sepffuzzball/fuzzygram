@@ -586,22 +586,31 @@ fn libc_like_kill(pid: u32, sig: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+    #[cfg(not(unix))]
+    use std::path::Path;
+    #[cfg(unix)]
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
+    #[cfg(unix)]
     use std::sync::atomic::{AtomicU64, Ordering};
 
     /// Serialize tests that mutate the process environment (the helper path env).
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
+    #[cfg(unix)]
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
     /// A scratch dir that removes itself on drop.
+    #[cfg(unix)]
     struct Scratch {
         path: PathBuf,
     }
 
+    #[cfg(unix)]
     impl Scratch {
         fn new() -> Scratch {
             let n = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -625,6 +634,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for Scratch {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.path);
@@ -671,6 +681,7 @@ mod tests {
             .expect("sample id must parse")
     }
 
+    #[cfg(unix)]
     fn pump_until_running(player: &mut YoutubePlayer) -> Vec<Event> {
         let mut all = Vec::new();
         for _ in 0..600 {
@@ -684,6 +695,7 @@ mod tests {
     }
 
     /// A helper that stays alive so callers can observe close/kill and replacement.
+    #[cfg(unix)]
     const STAY_ALIVE_HELPER: &str = r#"#!/bin/sh
 IFS= read -r line || exit 3
 [ -n "$line" ] || { printf '{"type":"error","data":{"code":0}}\n'; exit 3; }
@@ -891,6 +903,38 @@ while :; do sleep 0.05; done
         }
         assert!(!player.is_open());
         assert_eq!(player.next_repaint_after(), None);
+    }
+
+    /// On non-Unix the shell-script scratch helper is unavailable, so build a player
+    /// directly and exercise every controller accessor so no dead-code lint fires for
+    /// the test build (the Unix counterpart at [`controller_public_surface_is_callable`]
+    /// runs the real child helper instead).
+    #[test]
+    #[cfg(not(unix))]
+    fn controller_public_surface_is_callable_non_unix() {
+        let mut player = YoutubePlayer {
+            video_id: sample_id(),
+            helper: Path::new("viewer").to_path_buf(),
+            child: spawn_trivial_child(),
+            rx: sync_channel(1).1,
+            reader: None,
+            state: State::Ready,
+            closed_emitted: false,
+        };
+
+        assert_eq!(player.video_id().as_id(), "abcDEF012-_");
+        assert_eq!(player.helper_path(), Path::new("viewer"));
+        assert!(player.pid() > 0, "pid must be a real child");
+        assert_eq!(player.state(), &State::Ready);
+        assert!(player.is_ready());
+        assert!(player.is_open());
+        assert!(player.embed_url().contains("/embed/abcDEF012-_?autoplay=0"));
+        assert!(player.embed_url().contains("origin=https://fuzzygram.app"));
+        player.kill();
+        player.close();
+        let _ = player.is_running();
+        let _ = player.next_repaint_after();
+        let _ = player.poll();
     }
 
     #[test]

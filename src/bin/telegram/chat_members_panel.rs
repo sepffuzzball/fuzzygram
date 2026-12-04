@@ -39,7 +39,7 @@
 //!   everything; a pending confirmation that is no longer feasible under the
 //!   current rights is cancelled rather than silently fired.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -409,9 +409,7 @@ pub fn is_bulk_member_extra(extra: &str) -> bool {
 static BULK_NEXT_TOKEN: AtomicU64 = AtomicU64::new(0);
 
 fn bulk_token() -> Option<String> {
-    BULK_NEXT_TOKEN
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-        .ok()
+    crate::telegram::atomic_token::alloc_next(&BULK_NEXT_TOKEN)
         .map(|n| format!("{BULK_TOKEN_PREFIX}{n}"))
 }
 

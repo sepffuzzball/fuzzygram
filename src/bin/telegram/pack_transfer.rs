@@ -31,7 +31,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -63,10 +63,7 @@ const ARCHIVED_LIMIT: i64 = 100;
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(0);
 
 fn alloc_extra() -> Option<String> {
-    NEXT_TOKEN
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-        .ok()
-        .map(|n| format!("{EXTRA_PREFIX}{n}"))
+    crate::telegram::atomic_token::alloc_next(&NEXT_TOKEN).map(|n| format!("{EXTRA_PREFIX}{n}"))
 }
 
 /// Whether an `@extra` was allocated by this pack-transfer lane.

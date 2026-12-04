@@ -1096,7 +1096,9 @@ mod tests {
     fn encode_jpeg(px: &[u8], w: u32, h: u32) -> Vec<u8> {
         // JPEG has no alpha; strip to RGB before encoding.
         let rgb: Vec<u8> = px
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .flat_map(|p| [p[0], p[1], p[2]])
             .collect();
         let mut bytes = Vec::new();

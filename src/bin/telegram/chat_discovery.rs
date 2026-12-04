@@ -71,7 +71,7 @@
 #![allow(dead_code)]
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -112,9 +112,7 @@ static NEXT_TOKEN: AtomicU64 = AtomicU64::new(0);
 /// when the counter is exhausted (`checked_add` never wraps, so a recycled `@extra`
 /// is impossible).
 fn alloc_token() -> Option<u64> {
-    NEXT_TOKEN
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-        .ok()
+    crate::telegram::atomic_token::alloc_next(&NEXT_TOKEN)
 }
 
 /// Whether an `@extra` was allocated by this chat-discovery coordinator. Requires

@@ -7578,7 +7578,7 @@ impl TelegramSession {
     fn apply_transfer_outcome(&mut self, outcome: TransferOutcome) {
         match outcome {
             TransferOutcome::Send(json) => self.client.send(json),
-            TransferOutcome::Complete(dispatch) => self.start_export_copy(dispatch),
+            TransferOutcome::Complete(dispatch) => self.start_export_copy(*dispatch),
             TransferOutcome::Ineligible(reason) => {
                 self.export.status = format!("Not eligible: {reason:?}");
                 self.export.error = None;

@@ -49,7 +49,7 @@
 
 #![allow(dead_code)]
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -89,10 +89,7 @@ pub fn is_link_admin_extra(extra: &str) -> bool {
 }
 
 fn fresh_extra() -> Option<String> {
-    NEXT_TOKEN
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-        .ok()
-        .map(|n| format!("{EXTRA_PREFIX}{n}"))
+    crate::telegram::atomic_token::alloc_next(&NEXT_TOKEN).map(|n| format!("{EXTRA_PREFIX}{n}"))
 }
 
 // ------------------------------------------------------------------ model types

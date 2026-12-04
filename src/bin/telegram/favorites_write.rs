@@ -60,7 +60,7 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -82,9 +82,7 @@ const DEFAULT_TTL: Duration = Duration::from_secs(30);
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(0);
 
 fn alloc_token() -> Option<u64> {
-    NEXT_TOKEN
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-        .ok()
+    crate::telegram::atomic_token::alloc_next(&NEXT_TOKEN)
 }
 
 /// Whether an `@extra` was allocated by this favorites-write coordinator.
