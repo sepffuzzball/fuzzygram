@@ -47,6 +47,17 @@ use crate::telegram::search::{is_search_extra, parse_search_reply};
 use crate::telegram::stories;
 use crate::telegram::transfers::is_transfer_extra;
 use serde_json::Value;
+
+/// Whether `extra` is one of this lane's own `fzu`-prefixed unread-mention/reaction
+/// jump correlation tags. The exact shape `unread_jump_extra` produces is `fzu`
+/// followed by one or more ASCII digits and nothing else, so it can never be claimed
+/// by the `fzup` transfer lane (whose tags carry a non-digit suffix after `fzu`).
+pub(crate) fn is_unread_jump_extra(extra: &str) -> bool {
+    extra
+        .strip_prefix("fzu")
+        .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Parse one raw JSON string (update or reply) into an event. Returns `None` for
 /// messages the app does not consume.
 pub fn parse_update(raw: &str) -> Option<TgEvent> {
@@ -100,6 +111,30 @@ pub fn parse_update(raw: &str) -> Option<TgEvent> {
             .is_some_and(is_search_extra)
     {
         return parse_search_reply(&v).map(TgEvent::Search);
+    }
+    // `fzu`-prefixed replies belong to the unread-mention/reaction jump lane
+    // (`searchChatMessages` with an unread filter). A `foundChatMessages` reply is
+    // parsed into typed messages so the session can jump to the oldest unread one;
+    // an `error` (or an unrecognized type) is dropped by the session. No raw JSON is
+    // retained because only the message ids matter.
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(is_unread_jump_extra)
+    {
+        let extra = v.get("@extra")?.as_str()?.to_string();
+        let result = match kind {
+            "foundChatMessages" => v
+                .get("messages")
+                .and_then(extract_messages)
+                .map_or(ReplyResult::Empty, ReplyResult::History),
+            "error" => ReplyResult::Error {
+                code: i64_at(&v, "code").unwrap_or(-1),
+                message: str_at(&v, "message").unwrap_or("").to_string(),
+            },
+            _ => ReplyResult::Empty,
+        };
+        return Some(TgEvent::Reply { extra, result });
     }
     // `fza`-prefixed replies belong to the message-action coordinator (reply/edit/delete).
     // They carry a `messageProperties` permission reply, or the `message`/`ok`/`error`
@@ -817,6 +852,42 @@ pub fn parse_update(raw: &str) -> Option<TgEvent> {
             last_read_inbox_message_id: i64_at(&v, "last_read_inbox_message_id")?,
             unread_count: i64_at(&v, "unread_count").unwrap_or(0),
         }),
+        // Unread mention/reaction counts for a chat. A missing count drops the update
+        // (fail closed); a parsed count is clamped at 0. The message-level bit of
+        // `updateMessageMentionRead` / `updateMessageUnreadReactions` is deliberately
+        // not tracked - only the chat-level count that TDLib also reports.
+        "updateChatUnreadMentionCount" | "updateMessageMentionRead" => {
+            let chat_id = i64_at(&v, "chat_id")?;
+            let count = i64_at(&v, "unread_mention_count")?.max(0);
+            Some(TgEvent::Chat(ChatUpdate::UnreadMentionCount {
+                chat_id,
+                count,
+            }))
+        }
+        "updateChatUnreadReactionCount" | "updateMessageUnreadReactions" => {
+            let chat_id = i64_at(&v, "chat_id")?;
+            let count = i64_at(&v, "unread_reaction_count")?.max(0);
+            Some(TgEvent::Chat(ChatUpdate::UnreadReactionCount {
+                chat_id,
+                count,
+            }))
+        }
+        "updateForumTopic" => {
+            // Only the authoritative unread counts are tracked; all other fields are
+            // ignored. A missing chat/topic id drops the update (fail closed).
+            let chat_id = i64_at(&v, "chat_id")?;
+            let forum_topic_id = i32_at(&v, "forum_topic_id")?;
+            let unread_count = i32_at(&v, "unread_count").unwrap_or(0).max(0);
+            let unread_mention_count = i32_at(&v, "unread_mention_count").unwrap_or(0).max(0);
+            let unread_reaction_count = i32_at(&v, "unread_reaction_count").unwrap_or(0).max(0);
+            Some(TgEvent::ForumTopicUpdate {
+                chat_id,
+                forum_topic_id,
+                unread_count,
+                unread_mention_count,
+                unread_reaction_count,
+            })
+        }
         "updateNewChat" => Some(TgEvent::Chat(ChatUpdate::Full(chat_from(v.get("chat")?)?))),
         "updateChatFolders" => Some(TgEvent::ChatFolders(parse_update_chat_folders(&v)?)),
         "updateChatReplyMarkup" => {
@@ -1250,6 +1321,8 @@ pub(crate) fn chat_from(v: &Value) -> Option<ChatInfo> {
     let id = i64_at(v, "id")?;
     let title = str_at(v, "title").unwrap_or("").to_string();
     let unread_count = i64_at(v, "unread_count").unwrap_or(0);
+    let unread_mention_count = i64_at(v, "unread_mention_count").unwrap_or(0).max(0);
+    let unread_reaction_count = i64_at(v, "unread_reaction_count").unwrap_or(0).max(0);
     let last_message = v
         .get("last_message")
         .and_then(|m| {
@@ -1291,6 +1364,8 @@ pub(crate) fn chat_from(v: &Value) -> Option<ChatInfo> {
         id,
         title,
         unread_count,
+        unread_mention_count,
+        unread_reaction_count,
         last_message,
         order,
         positions,
@@ -4075,6 +4150,187 @@ mod tests {
                 assert_eq!(seconds, 300);
             }
             other => panic!("expected MessageAutoDeleteTime update, got {other:?}"),
+        }
+    }
+    #[test]
+    fn parse_chat_reads_unread_mention_and_reaction_counts() {
+        // A full chat object carries the authoritative unread mention/reaction counts; a
+        // negative value is clamped to 0 (never a negative badge).
+        let raw = r#"{
+            "@type":"chat",
+            "id":777000123,
+            "title":"Chat",
+            "unread_count":0,
+            "unread_mention_count":3,
+            "unread_reaction_count":-7,
+            "type":{"@type":"chatTypePrivate","user_id":5}
+        }"#;
+        match parse_update(raw).unwrap() {
+            TgEvent::Chat(ChatUpdate::Full(c)) => {
+                assert_eq!(c.id, 777000123);
+                assert_eq!(c.unread_mention_count, 3);
+                assert_eq!(c.unread_reaction_count, 0, "a negative count clamps to 0");
+            }
+            other => panic!("expected full Chat, got {other:?}"),
+        }
+    }
+    #[test]
+    fn parse_update_chat_unread_mention_count() {
+        let direct = r#"{"@type":"updateChatUnreadMentionCount","chat_id":777000123,"unread_mention_count":4}"#;
+        match parse_update(direct).unwrap() {
+            TgEvent::Chat(ChatUpdate::UnreadMentionCount { chat_id, count }) => {
+                assert_eq!(chat_id, 777000123);
+                assert_eq!(count, 4);
+            }
+            other => panic!("expected UnreadMentionCount, got {other:?}"),
+        }
+        // A negative count is clamped to 0.
+        let neg = r#"{"@type":"updateChatUnreadMentionCount","chat_id":777000123,"unread_mention_count":-2}"#;
+        match parse_update(neg).unwrap() {
+            TgEvent::Chat(ChatUpdate::UnreadMentionCount { count, .. }) => {
+                assert_eq!(count, 0);
+            }
+            other => panic!("expected UnreadMentionCount with clamped count, got {other:?}"),
+        }
+    }
+    #[test]
+    fn parse_update_chat_unread_reaction_count() {
+        let direct = r#"{"@type":"updateChatUnreadReactionCount","chat_id":777000123,"unread_reaction_count":2}"#;
+        match parse_update(direct).unwrap() {
+            TgEvent::Chat(ChatUpdate::UnreadReactionCount { chat_id, count }) => {
+                assert_eq!(chat_id, 777000123);
+                assert_eq!(count, 2);
+            }
+            other => panic!("expected UnreadReactionCount, got {other:?}"),
+        }
+        let neg = r#"{"@type":"updateChatUnreadReactionCount","chat_id":777000123,"unread_reaction_count":-7}"#;
+        match parse_update(neg).unwrap() {
+            TgEvent::Chat(ChatUpdate::UnreadReactionCount { count, .. }) => {
+                assert_eq!(count, 0);
+            }
+            other => panic!("expected UnreadReactionCount with clamped count, got {other:?}"),
+        }
+    }
+    #[test]
+    fn parse_update_message_mention_read_sets_chat_count() {
+        // updateMessageMentionRead carries the same chat-level count value.
+        let read = r#"{"@type":"updateMessageMentionRead","chat_id":777000123,"message_id":1048576,"unread_mention_count":3}"#;
+        match parse_update(read).unwrap() {
+            TgEvent::Chat(ChatUpdate::UnreadMentionCount { chat_id, count }) => {
+                assert_eq!(chat_id, 777000123);
+                assert_eq!(count, 3);
+            }
+            other => {
+                panic!("expected UnreadMentionCount from updateMessageMentionRead, got {other:?}")
+            }
+        }
+    }
+    #[test]
+    fn parse_update_message_unread_reactions_sets_chat_count() {
+        let read = r#"{"@type":"updateMessageUnreadReactions","chat_id":777000123,"message_id":2097152,"unread_reactions":[],"unread_reaction_count":1}"#;
+        match parse_update(read).unwrap() {
+            TgEvent::Chat(ChatUpdate::UnreadReactionCount { chat_id, count }) => {
+                assert_eq!(chat_id, 777000123);
+                assert_eq!(count, 1);
+            }
+            other => panic!(
+                "expected UnreadReactionCount from updateMessageUnreadReactions, got {other:?}"
+            ),
+        }
+    }
+    #[test]
+    fn parse_unread_count_update_missing_count_dropped() {
+        // A missing count drops the update (fail closed); the chat is never invented.
+        assert!(
+            parse_update(r#"{"@type":"updateChatUnreadMentionCount","chat_id":777000123}"#)
+                .is_none()
+        );
+        assert!(
+            parse_update(r#"{"@type":"updateChatUnreadReactionCount","chat_id":777000123}"#)
+                .is_none()
+        );
+    }
+    #[test]
+    fn forum_topic_update_parses_unread_counts() {
+        let raw = r#"{
+            "@type":"updateForumTopic",
+            "chat_id":-1001234567890,
+            "forum_topic_id":9,
+            "is_pinned":false,
+            "last_read_inbox_message_id":3145728,
+            "unread_count":2,
+            "unread_mention_count":5,
+            "unread_reaction_count":3
+        }"#;
+        match parse_update(raw).unwrap() {
+            TgEvent::ForumTopicUpdate {
+                chat_id,
+                forum_topic_id,
+                unread_count,
+                unread_mention_count,
+                unread_reaction_count,
+            } => {
+                assert_eq!(chat_id, -1001234567890);
+                assert_eq!(forum_topic_id, 9);
+                assert_eq!(unread_count, 2);
+                assert_eq!(unread_mention_count, 5);
+                assert_eq!(unread_reaction_count, 3);
+            }
+            other => panic!("expected ForumTopicUpdate, got {other:?}"),
+        }
+        // Missing counts default to 0; missing topic id drops the update.
+        let bare = r#"{"@type":"updateForumTopic","chat_id":-1001234567890,"forum_topic_id":9}"#;
+        match parse_update(bare).unwrap() {
+            TgEvent::ForumTopicUpdate {
+                unread_count,
+                unread_mention_count,
+                unread_reaction_count,
+                ..
+            } => {
+                assert_eq!(unread_count, 0);
+                assert_eq!(unread_mention_count, 0);
+                assert_eq!(unread_reaction_count, 0);
+            }
+            other => panic!("expected ForumTopicUpdate with zero counts, got {other:?}"),
+        }
+        assert!(parse_update(r#"{"@type":"updateForumTopic","chat_id":-1001234567890}"#).is_none());
+    }
+    #[test]
+    fn unread_jump_search_reply_routes_to_typed_reply() {
+        // A `fzu`-correlated `searchChatMessages` reply carries the oldest-first page in a
+        // typed Reply. The oldest result is the minimum message id.
+        let found = r#"{
+            "@type":"foundChatMessages",
+            "@extra":"fzu17",
+            "total_count":2,
+            "messages":[
+                {"@type":"message","id":3145728,"chat_id":777000123},
+                {"@type":"message","id":1048576,"chat_id":777000123}
+            ],
+            "next_from_message_id":0
+        }"#;
+        match parse_update(found).unwrap() {
+            TgEvent::Reply { extra, result } => {
+                assert_eq!(extra, "fzu17");
+                match result {
+                    ReplyResult::History(messages) => {
+                        assert_eq!(messages.len(), 2);
+                        assert!(messages.iter().any(|m| m.id == 1048576));
+                        assert!(messages.iter().any(|m| m.id == 3145728));
+                    }
+                    other => panic!("expected History reply, got {other:?}"),
+                }
+            }
+            other => panic!("expected Reply, got {other:?}"),
+        }
+        // An error reply is carried as a typed error (the session drops the request).
+        let err = r#"{"@type":"error","@extra":"fzu18","code":401,"message":"bad"}"#;
+        match parse_update(err).unwrap() {
+            TgEvent::Reply { extra, result } => {
+                assert_eq!(extra, "fzu18");
+                assert!(matches!(result, ReplyResult::Error { code: 401, .. }));
+            }
+            other => panic!("expected Reply error, got {other:?}"),
         }
     }
     #[test]

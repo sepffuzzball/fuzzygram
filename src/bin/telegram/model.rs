@@ -131,6 +131,12 @@ pub struct ChatInfo {
     pub id: i64,
     pub title: String,
     pub unread_count: i64,
+    /// Unread-mention count (`updateChatUnreadMentionCount` /
+    /// `updateMessageMentionRead`). Never logged; used only for the chat-list badge.
+    pub unread_mention_count: i64,
+    /// Unread-reaction count (`updateChatUnreadReactionCount` /
+    /// `updateMessageUnreadReactions`). Never logged; used only for the chat-list badge.
+    pub unread_reaction_count: i64,
     pub last_message: Option<String>,
     /// Main-list position order (from `chat.position.order`), if known.
     pub order: Option<i64>,
@@ -236,6 +242,20 @@ pub enum ChatUpdate {
     VideoChat {
         chat_id: i64,
         video_chat: Option<ChatVideoChat>,
+    },
+    /// The chat's unread mention count changed (`updateChatUnreadMentionCount` or
+    /// `updateMessageMentionRead`; the message-level bit is not tracked). Merged
+    /// into the existing chat; never wipes unrelated metadata. Count is clamped at 0.
+    UnreadMentionCount {
+        chat_id: i64,
+        count: i64,
+    },
+    /// The chat's unread reaction count changed (`updateChatUnreadReactionCount` or
+    /// `updateMessageUnreadReactions`). Merged into the existing chat; never wipes
+    /// unrelated metadata. Count is clamped at 0.
+    UnreadReactionCount {
+        chat_id: i64,
+        count: i64,
     },
 }
 /// How a message's content is represented for display.
@@ -1203,6 +1223,16 @@ pub enum TgEvent {
     /// `sendMessage` result) tagged with a `fzft` `@extra`, carried raw so the
     /// [`crate::telegram::forum_topics`] coordinator can exact-correlate and decode it.
     ForumTopics(String),
+    /// An `updateForumTopic` carrying authoritative unread counts for one topic.
+    /// The app only tracks the mention/reaction counts (and never wipes the topic's
+    /// metadata); an unknown topic is ignored (fail closed).
+    ForumTopicUpdate {
+        chat_id: i64,
+        forum_topic_id: i32,
+        unread_count: i32,
+        unread_mention_count: i32,
+        unread_reaction_count: i32,
+    },
     ForumAdmin(String),
     /// A correlated inline-bot reply (`searchPublicChat` / `getUser` /
     /// `getInlineQueryResults`) tagged with an `fzib` `@extra`, carried raw so the
@@ -1653,6 +1683,20 @@ impl fmt::Debug for TgEvent {
             TgEvent::ChatMute(s) => f.debug_tuple("ChatMute").field(s).finish(),
             TgEvent::Sponsored(s) => f.debug_tuple("Sponsored").field(s).finish(),
             TgEvent::ForumTopics(s) => f.debug_tuple("ForumTopics").field(s).finish(),
+            TgEvent::ForumTopicUpdate {
+                chat_id,
+                forum_topic_id,
+                unread_count,
+                unread_mention_count,
+                unread_reaction_count,
+            } => f
+                .debug_struct("ForumTopicUpdate")
+                .field("chat_id", chat_id)
+                .field("forum_topic_id", forum_topic_id)
+                .field("unread_count", unread_count)
+                .field("unread_mention_count", unread_mention_count)
+                .field("unread_reaction_count", unread_reaction_count)
+                .finish(),
             TgEvent::ForumAdmin(s) => f.debug_tuple("ForumAdmin").field(s).finish(),
             TgEvent::InlineBots(s) => f.debug_tuple("InlineBots").field(s).finish(),
             TgEvent::Invites(s) => f.debug_tuple("Invites").field(s).finish(),

@@ -221,6 +221,12 @@ pub struct TopicInfo {
     pub order: i64,
     pub is_pinned: bool,
     pub unread_count: i32,
+    /// Unread-mention count for the topic (`forumTopic.unread_mention_count` /
+    /// `updateForumTopic`). Never logged; used only for the topic badge.
+    pub unread_mention_count: i32,
+    /// Unread-reaction count for the topic (`forumTopic.unread_reaction_count` /
+    /// `updateForumTopic`). Never logged; used only for the topic badge.
+    pub unread_reaction_count: i32,
 }
 
 /// How to display a history message's content.
@@ -664,7 +670,17 @@ fn parse_topic(v: &Value, max_text_len: usize) -> Option<TopicInfo> {
         unread_count: v
             .get("unread_count")
             .and_then(Value::as_i64)
-            .map(clamp_i32)
+            .map(|n| n.max(0) as i32)
+            .unwrap_or(0),
+        unread_mention_count: v
+            .get("unread_mention_count")
+            .and_then(Value::as_i64)
+            .map(|n| n.max(0) as i32)
+            .unwrap_or(0),
+        unread_reaction_count: v
+            .get("unread_reaction_count")
+            .and_then(Value::as_i64)
+            .map(|n| n.max(0) as i32)
             .unwrap_or(0),
     })
 }
@@ -863,6 +879,27 @@ impl ForumTopics {
     /// Approximate server-side total topic count for this chat (`topics_total`).
     pub fn topics_total(&self, chat_id: i64) -> i32 {
         self.chats.get(&chat_id).map_or(0, |c| c.topics_total)
+    }
+
+    /// Apply an authoritative `updateForumTopic` unread-count change to one stored
+    /// topic. The unread, mention and reaction counts are written; all other topic
+    /// metadata is left untouched. An unknown topic (or an unloaded chat) is ignored
+    /// (fail closed: never invent a topic, never wipe a topic's other fields).
+    pub fn on_topic_unread_update(
+        &mut self,
+        chat_id: i64,
+        topic_id: i32,
+        unread_count: i32,
+        unread_mention_count: i32,
+        unread_reaction_count: i32,
+    ) {
+        if let Some(chat) = self.chats.get_mut(&chat_id)
+            && let Some(topic) = chat.topics.iter_mut().find(|t| t.topic_id == topic_id)
+        {
+            topic.unread_count = unread_count.max(0);
+            topic.unread_mention_count = unread_mention_count.max(0);
+            topic.unread_reaction_count = unread_reaction_count.max(0);
+        }
     }
 
     /// Whether another `load_more_topics` may return more topics.
@@ -1707,6 +1744,87 @@ mod tests {
         assert_eq!(q.topics_status(5), ListStatus::Exhausted);
         assert!(!q.has_more_topics(5));
         assert_eq!(q.topics(5).len(), 2);
+    }
+
+    #[test]
+    fn update_forum_topic_applies_counts_to_known_topic() {
+        let mut q = ForumTopics::new(cfg());
+        q.register_chat(5);
+        q.ready = true;
+        let first = q.request_topics(5);
+        assert_eq!(first.len(), 1);
+        let extra = send_extra(&first[0]).unwrap();
+        let reply = topics_reply(&extra, vec![topic_json(9, "t", false)], None);
+        q.on_reply(&reply);
+        assert_eq!(q.topics(5).len(), 1);
+        assert_eq!(q.topics(5)[0].topic_id, 9);
+        assert_eq!(q.topics(5)[0].unread_count, 0);
+        // The authoritative unread/mention/reaction counts are written; negative
+        // values are clamped to 0.
+        q.on_topic_unread_update(5, 9, -2, 5, 3);
+        assert_eq!(q.topics(5)[0].unread_count, 0);
+        assert_eq!(q.topics(5)[0].unread_mention_count, 5);
+        assert_eq!(q.topics(5)[0].unread_reaction_count, 3);
+        q.on_topic_unread_update(5, 9, 7, -4, -9);
+        assert_eq!(q.topics(5)[0].unread_count, 7);
+        assert_eq!(q.topics(5)[0].unread_mention_count, 0);
+        assert_eq!(q.topics(5)[0].unread_reaction_count, 0);
+    }
+
+    #[test]
+    fn update_forum_topic_unknown_topic_ignored() {
+        let mut q = ForumTopics::new(cfg());
+        q.register_chat(5);
+        q.ready = true;
+        let first = q.request_topics(5);
+        let extra = send_extra(&first[0]).unwrap();
+        let reply = topics_reply(&extra, vec![topic_json(9, "t", false)], None);
+        q.on_reply(&reply);
+        let before = q.topics(5)[0].clone();
+        // An unknown topic id is ignored (fail closed: never invent a topic).
+        q.on_topic_unread_update(5, 99, 8, 9, 3);
+        assert_eq!(q.topics(5).len(), 1);
+        assert_eq!(q.topics(5)[0], before);
+        // An unloaded chat is ignored too.
+        q.on_topic_unread_update(777, 9, 4, 4, 4);
+        assert_eq!(q.topics(5)[0], before);
+    }
+
+    #[test]
+    fn parse_topic_reads_mention_and_reaction_counts() {
+        let v = json!({
+            "@type": "forumTopic",
+            "info": {
+                "@type": "forumTopicInfo",
+                "chat_id": 5,
+                "forum_topic_id": 9,
+                "name": "t",
+                "creation_date": 1_752_000_000,
+            },
+            "order": 9,
+            "is_pinned": false,
+            "unread_count": 2,
+            "unread_mention_count": 5,
+            "unread_reaction_count": 3,
+        });
+        let topic = super::parse_topic(&v, 100).expect("a minimal forumTopic must parse");
+        assert_eq!(topic.topic_id, 9);
+        assert_eq!(topic.unread_count, 2);
+        assert_eq!(topic.unread_mention_count, 5);
+        assert_eq!(topic.unread_reaction_count, 3);
+        // Negative counts are clamped to 0.
+        let neg = json!({
+            "@type": "forumTopic",
+            "info": {"@type": "forumTopicInfo", "chat_id": 5, "forum_topic_id": 9, "name": "t"},
+            "order": 9,
+            "unread_count": -1,
+            "unread_mention_count": -5,
+            "unread_reaction_count": -3,
+        });
+        let topic = super::parse_topic(&neg, 100).expect("a minimal forumTopic must parse");
+        assert_eq!(topic.unread_count, 0);
+        assert_eq!(topic.unread_mention_count, 0);
+        assert_eq!(topic.unread_reaction_count, 0);
     }
 
     #[test]

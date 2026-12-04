@@ -2075,6 +2075,8 @@ mod tests {
             id: 10,
             title: "Project Alpha".to_string(),
             unread_count: 0,
+            unread_mention_count: 0,
+            unread_reaction_count: 0,
             last_message: None,
             order: Some(100),
             positions: Vec::new(),

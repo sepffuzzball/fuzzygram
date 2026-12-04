@@ -281,6 +281,21 @@ pub struct HistoryReq {
     pub chat_id: i64,
     pub kind: HistoryKind,
 }
+
+/// The kind of unread jump requested for a chat/forum topic (mention or reaction).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnreadJumpKind {
+    Mention,
+    Reaction,
+}
+
+/// A pending unread-mention/reaction jump request, correlated by its `fzu` `@extra`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UnreadJumpReq {
+    chat_id: i64,
+    topic_id: Option<i32>,
+    kind: UnreadJumpKind,
+}
 /// Per-chat pagination and loading state, kept bounded and independent per chat.
 #[derive(Debug, Clone, Default)]
 pub struct ChatPaging {
@@ -3351,6 +3366,10 @@ pub struct TelegramSession {
     pending_scroll_offset: Option<f32>,
     /// A requested jump to a message `(chat_id, message_id)`; consumed once applied.
     scroll_to_message: Option<(i64, i64, bool)>,
+    /// Pending unread-mention/reaction jump requests, keyed by their `fzu` `@extra`.
+    /// Dropped on chat switch/epoch reset; in-flight suppression is done by scanning
+    /// this map before a new request is dispatched.
+    unread_jumps: HashMap<String, UnreadJumpReq>,
     /// An open pin/unpin confirmation for `(chat_id, message_id)`, with the target action.
     pin_confirm: Option<PinConfirm>,
     /// The `(chat_id, message_id)` whose "Message details" modal is open; `None` when closed.
@@ -3978,6 +3997,7 @@ impl TelegramSession {
             edit: None,
             delete: None,
             scroll_to_message: None,
+            unread_jumps: HashMap::new(),
             pin_confirm: None,
             message_details: None,
             screenshot_bubble_rects: HashMap::new(),
@@ -6624,6 +6644,7 @@ impl TelegramSession {
         self.pins = PinsCoordinator::new();
         self.pin_confirm = None;
         self.scroll_to_message = None;
+        self.unread_jumps.clear();
         self.outbox.clear();
         self.reset_voice();
         self.reset_video();
@@ -7448,6 +7469,7 @@ impl TelegramSession {
     fn begin_pins(&mut self, chat_id: i64) {
         self.pin_confirm = None;
         self.scroll_to_message = None;
+        self.unread_jumps.clear();
         if !self.state.auth.is_ready() {
             return;
         }
@@ -10437,6 +10459,19 @@ impl TelegramSession {
             }
             TgEvent::Sponsored(raw) => self.apply_sponsored(raw),
             TgEvent::ForumTopics(raw) => self.apply_forum_topics(raw),
+            TgEvent::ForumTopicUpdate {
+                chat_id,
+                forum_topic_id,
+                unread_count,
+                unread_mention_count,
+                unread_reaction_count,
+            } => self.forum_topics.on_topic_unread_update(
+                chat_id,
+                forum_topic_id,
+                unread_count,
+                unread_mention_count,
+                unread_reaction_count,
+            ),
             TgEvent::ForumAdmin(raw) => {
                 self.sync_forum_admin();
                 let now = Instant::now();
@@ -19479,6 +19514,22 @@ impl TelegramSession {
                     .or_insert_with(|| empty_chat(chat_id))
                     .video_chat = video_chat;
             }
+            // Field-scoped unread-count updates never wipe unrelated metadata; each
+            // arm sets only its own field. Counts are clamped at 0 during parse.
+            ChatUpdate::UnreadMentionCount { chat_id, count } => {
+                self.state
+                    .chats
+                    .entry(chat_id)
+                    .or_insert_with(|| empty_chat(chat_id))
+                    .unread_mention_count = count;
+            }
+            ChatUpdate::UnreadReactionCount { chat_id, count } => {
+                self.state
+                    .chats
+                    .entry(chat_id)
+                    .or_insert_with(|| empty_chat(chat_id))
+                    .unread_reaction_count = count;
+            }
         }
     }
     fn on_send_succeeded(&mut self, message: Message, old_message_id: i64) {
@@ -20274,6 +20325,13 @@ impl TelegramSession {
         });
     }
     fn apply_reply(&mut self, extra: &str, result: ReplyResult) {
+        // A correlated `fzu` unread-mention/reaction jump reply (searchChatMessages result).
+        // Only the exact `fzu<digits>` tag this lane emits is claimed; the media
+        // `fzup...` transfer tags are never misrouted here.
+        if super::parse::is_unread_jump_extra(extra) {
+            self.handle_unread_jump_reply(extra, result);
+            return;
+        }
         // A correlated `fzvg` group-video-chat request reply (createVideoChat/joinVideoChat/
         // toggleGroupCallParticipantIsMuted/leaveGroupCall/endGroupCall/loadGroupCallParticipants).
         // The prefix is disjoint from every sibling lane, so a group reply can never be
@@ -20891,6 +20949,109 @@ impl TelegramSession {
         pag.error = None;
         pag.started_at = Some(Instant::now());
         self.scroll_to_message = Some((chat_id, message_id, false));
+    }
+    /// Request a jump to the oldest unread mention/reaction in a chat (or a forum topic).
+    ///
+    /// Dispatches a `fzu`-correlated `searchChatMessages` with the exact unread filter;
+    /// the reply is correlated and routed in [`Self::handle_unread_jump_reply`]. Bounded:
+    /// a request already pending for the same (chat, topic, kind) is suppressed so there is
+    /// never a search storm. Counts that are already zero never reach here (the button is
+    /// hidden). `topic_id` is `Some` only for an open forum topic, which filters the search
+    /// to that topic via `messageTopicForum`.
+    fn request_unread_jump(&mut self, chat_id: i64, topic_id: Option<i32>, kind: UnreadJumpKind) {
+        if !self.state.auth.is_ready() || self.selected_chat != Some(chat_id) {
+            return;
+        }
+        let already = self
+            .unread_jumps
+            .values()
+            .any(|r| r.chat_id == chat_id && r.topic_id == topic_id && r.kind == kind);
+        if already {
+            return;
+        }
+        let extra = self.unread_jump_extra();
+        let filter = match kind {
+            UnreadJumpKind::Mention => {
+                serde_json::json!({"@type": "searchMessagesFilterUnreadMention"})
+            }
+            UnreadJumpKind::Reaction => {
+                serde_json::json!({"@type": "searchMessagesFilterUnreadReaction"})
+            }
+        };
+        let topic = match topic_id {
+            Some(tid) => serde_json::json!({"@type": "messageTopicForum", "forum_topic_id": tid}),
+            None => serde_json::Value::Null,
+        };
+        let request = serde_json::json!({
+            "@type": "searchChatMessages",
+            "@extra": extra,
+            "chat_id": chat_id,
+            "topic_id": topic,
+            "query": "",
+            "sender_id": null,
+            "from_message_id": 0,
+            "offset": 0,
+            "limit": 100,
+            "filter": filter,
+        })
+        .to_string();
+        self.unread_jumps.insert(
+            extra,
+            UnreadJumpReq {
+                chat_id,
+                topic_id,
+                kind,
+            },
+        );
+        self.client.send(request);
+    }
+    /// A `fzu`-correlated `searchChatMessages` reply: jump to the oldest unread result.
+    ///
+    /// The request is removed whether or not it yields a message (a stale reply never
+    /// survives into the next jump). A reply is only honored while the user is still
+    /// viewing the same chat AND the same forum topic scope (`Some(topic)` when a
+    /// topic is open, `None` for the ordinary timeline); if the user switched chat or
+    /// topic while the search was in flight, the reply is dropped (the request is
+    /// already removed, so a fresh click can re-arm the search). An `Error` or empty
+    /// result does nothing (the count is authoritative and the button simply stays
+    /// hidden). Results arrive newest-first, so the oldest unread message is the
+    /// minimum message id.
+    fn handle_unread_jump_reply(&mut self, extra: &str, result: ReplyResult) {
+        let Some(req) = self.unread_jumps.remove(extra) else {
+            return;
+        };
+        // A stale reply must never yank the user into a chat/topic they are no longer
+        // viewing. `forum_selected_topic` is the open-topic state: it is reset to
+        // `None` on a chat switch (leave_forum_topic), so both halves of the check are
+        // authoritative and fail closed.
+        if self.selected_chat != Some(req.chat_id) || self.forum_selected_topic != req.topic_id {
+            return;
+        }
+        match result {
+            ReplyResult::History(messages) => {
+                if let Some(oldest) = messages.iter().min_by_key(|m| m.id) {
+                    self.jump_to_message(req.chat_id, oldest.id);
+                }
+            }
+            ReplyResult::Error { .. }
+            | ReplyResult::Empty
+            | ReplyResult::Message(..)
+            | ReplyResult::CallId { .. }
+            | ReplyResult::GroupCallId { .. }
+            | ReplyResult::GroupCallText { .. } => {}
+        }
+    }
+    /// A unique `@extra` token for the unread jump lane, `fzu`-prefixed so it is disjoint
+    /// from every sibling lane and can never be misclaimed. The suffix is always the
+    /// counter rendered in decimal, so it is exactly `fzu` + one or more ASCII digits -
+    /// the shape [`super::parse::is_unread_jump_extra`] requires.
+    fn unread_jump_extra(&self) -> String {
+        let fresh = self.client.fresh_extra();
+        let value = fresh
+            .strip_prefix("fz:")
+            .and_then(|s| u64::from_str_radix(s, 16).ok())
+            .unwrap_or(0);
+        format!("fzu{}", value)
     }
     /// Fetch the next newer page toward the latest messages (used after a pin jump). Bounded per
     /// chat; only meaningful for a jumped chat. Guarded by `following_in_flight` and
@@ -25863,11 +26024,12 @@ impl TelegramSession {
         // hover-only and non-selectable, so the row remains fully clickable. Same
         // left-aligned (Alignment::Min) child UI to match the title.
         let preview = self.chat_preview(chat);
-        let badge_indent = if chat.unread_count > 0 || flags.is_marked_as_unread {
-            42.0
-        } else {
-            8.0
-        };
+        let badge_indent = chat_row_badge_indent(
+            chat.unread_count > 0,
+            flags.is_marked_as_unread,
+            chat.unread_mention_count > 0,
+            chat.unread_reaction_count > 0,
+        );
         let pre_rect = egui::Rect::from_min_max(
             egui::pos2(text_left, rect.center().y + 1.0),
             egui::pos2(rect.right() - badge_indent, rect.bottom() - pad),
@@ -25907,6 +26069,51 @@ impl TelegramSession {
                 5.0,
                 palette.accent,
             );
+        }
+        // Mention and reaction unread badges. Drawn to the LEFT of the unread badge (or of the
+        // position the unread badge would occupy) so the rightmost badge stays put. Each is a
+        // single-icon marker - "@" for a mention, the heart glyph for a reaction - with no
+        // count, and both use palette tokens (accent for a mention, warning for a reaction)
+        // rather than a hardcoded color. Each is hidden at 0.
+        let (mention, reaction) = (
+            chat.unread_mention_count.max(0),
+            chat.unread_reaction_count.max(0),
+        );
+        if mention > 0 || reaction > 0 {
+            let r = (metrics.chat_row_height * 0.25).clamp(9.0, 13.0);
+            let gap = 6.0;
+            let anchor = rect.right() - r - 12.0;
+            // Shift the stack left when the unread badge (or the marked-as-unread dot,
+            // which occupies the same anchor slot) is present, so these markers never draw
+            // on top of it.
+            let mut cx = if chat.unread_count > 0 || flags.is_marked_as_unread {
+                anchor - (2.0 * r + gap)
+            } else {
+                anchor
+            };
+            if reaction > 0 {
+                ui.painter()
+                    .circle_filled(egui::pos2(cx, rect.center().y), r, palette.warning);
+                ui.painter().text(
+                    egui::pos2(cx, rect.center().y),
+                    egui::Align2::CENTER_CENTER,
+                    "\u{2665}",
+                    egui::FontId::proportional(title_size),
+                    palette.on_accent,
+                );
+                cx -= 2.0 * r + gap;
+            }
+            if mention > 0 {
+                ui.painter()
+                    .circle_filled(egui::pos2(cx, rect.center().y), r, palette.accent);
+                ui.painter().text(
+                    egui::pos2(cx, rect.center().y),
+                    egui::Align2::CENTER_CENTER,
+                    "@",
+                    egui::FontId::proportional(title_size),
+                    palette.on_accent,
+                );
+            }
         }
         // Server pin marker, or a distinct accent-colored local pin marker when the
         // chat is only pinned locally (never confused with a real server pin).
@@ -26050,9 +26257,51 @@ impl TelegramSession {
                     }
                     ui.close();
                 }
+                // Mark-all-read for unread mentions/reactions. Hidden when the count is
+                // already 0; never optimistic (the server reply drives the count down, so
+                // no local count change is made here). Gated on the same pending state as
+                // the pin/archive actions so a folder reorder cannot race these.
+                let mention_count = chat.unread_mention_count.max(0);
+                let reaction_count = chat.unread_reaction_count.max(0);
+                if mention_count > 0
+                    && ui
+                        .add_enabled(flags_enabled, egui::Button::new("Mark mentions as read"))
+                        .clicked()
+                {
+                    self.read_all_chat_mentions(chat.id);
+                    ui.close();
+                }
+                if reaction_count > 0
+                    && ui
+                        .add_enabled(flags_enabled, egui::Button::new("Mark reactions as read"))
+                        .clicked()
+                {
+                    self.read_all_chat_reactions(chat.id);
+                    ui.close();
+                }
             }
         });
         resp.clicked()
+    }
+    /// Dispatch `readAllChatMentions` for a chat (used by the chat-row context menu).
+    fn read_all_chat_mentions(&self, chat_id: i64) {
+        self.client.send(
+            serde_json::json!({
+                "@type": "readAllChatMentions",
+                "chat_id": chat_id,
+            })
+            .to_string(),
+        );
+    }
+    /// Dispatch `readAllChatReactions` for a chat (used by the chat-row context menu).
+    fn read_all_chat_reactions(&self, chat_id: i64) {
+        self.client.send(
+            serde_json::json!({
+                "@type": "readAllChatReactions",
+                "chat_id": chat_id,
+            })
+            .to_string(),
+        );
     }
     /// The single-line preview for a chat row. The Telegram service chat (user 777000) is
     /// redacted to a generic label; media/content tags are shown as friendly labels.
@@ -26261,7 +26510,49 @@ impl TelegramSession {
         ui.horizontal_wrapped(|ui| {
             for topic in &topics {
                 let is_selected = selected == Some(topic.topic_id);
-                if ui.selectable_label(is_selected, &topic.name).clicked() {
+                // Show unread mention/reaction counts as a compact suffix on the topic
+                // row. Hidden at 0; never shown for a topic with no unread activity.
+                let mention = topic.unread_mention_count.max(0);
+                let reaction = topic.unread_reaction_count.max(0);
+                let mut row_label = topic.name.clone();
+                if mention > 0 || reaction > 0 {
+                    row_label.push(' ');
+                    if mention > 0 {
+                        row_label.push_str(&format!("@{}", badge_text(i64::from(mention))));
+                    }
+                    if reaction > 0 {
+                        row_label.push_str(&format!("\u{2665}{}", badge_text(i64::from(reaction))));
+                    }
+                }
+                let resp = ui.selectable_label(is_selected, &row_label);
+                // Mark-all-read context menu for this topic's unread mentions/reactions.
+                // Hidden when the relevant count is 0; never optimistic (the updateForumTopic
+                // reply drives the count down, so no local count change is made here).
+                resp.context_menu(|ui| {
+                    if mention > 0 && ui.button("Mark mentions as read").clicked() {
+                        self.client.send(
+                            serde_json::json!({
+                                "@type": "readAllForumTopicMentions",
+                                "chat_id": chat_id,
+                                "forum_topic_id": topic.topic_id,
+                            })
+                            .to_string(),
+                        );
+                        ui.close();
+                    }
+                    if reaction > 0 && ui.button("Mark reactions as read").clicked() {
+                        self.client.send(
+                            serde_json::json!({
+                                "@type": "readAllForumTopicReactions",
+                                "chat_id": chat_id,
+                                "forum_topic_id": topic.topic_id,
+                            })
+                            .to_string(),
+                        );
+                        ui.close();
+                    }
+                });
+                if resp.clicked() {
                     open_topic = Some(topic.topic_id);
                 }
             }
@@ -26740,6 +27031,62 @@ impl TelegramSession {
         // merely opening the chat.
         if ui.input(|input| input.focused) {
             self.mark_visible_read(chat_id, &visible);
+        }
+        // Overlay jump-to-next-unread buttons (mentions / reactions), bottom-right of
+        // the visible timeline. Hidden (not disabled) when the scope's count is 0; each
+        // button shows the current unread count. Clicking dispatches a bounded `fzu`
+        // search and jumps to the oldest unread result (see `request_unread_jump`).
+        let (mention_count, reaction_count) = match topic_id {
+            Some(topic) => {
+                let info = self
+                    .forum_topics
+                    .topics(chat_id)
+                    .into_iter()
+                    .find(|t| t.topic_id == topic);
+                match info {
+                    Some(t) => (
+                        i64::from(t.unread_mention_count.max(0)),
+                        i64::from(t.unread_reaction_count.max(0)),
+                    ),
+                    None => (0_i64, 0_i64),
+                }
+            }
+            None => match self.state.chats.get(&chat_id) {
+                Some(c) => (
+                    c.unread_mention_count.max(0),
+                    c.unread_reaction_count.max(0),
+                ),
+                None => (0_i64, 0_i64),
+            },
+        };
+        if mention_count > 0 || reaction_count > 0 {
+            egui::Area::new(egui::Id::new((
+                "fz-unread-jump",
+                self.epoch,
+                chat_id,
+                topic_id,
+            )))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(
+                out.inner_rect.right() - 172.0,
+                out.inner_rect.bottom() - 40.0,
+            ))
+            .show(ui.ctx(), |ui| {
+                ui.vertical(|ui| {
+                    if mention_count > 0 {
+                        let label = format!("@ {}", badge_text(mention_count));
+                        if ui.button(label).clicked() {
+                            self.request_unread_jump(chat_id, topic_id, UnreadJumpKind::Mention);
+                        }
+                    }
+                    if reaction_count > 0 {
+                        let label = format!("\u{2665} {}", badge_text(reaction_count));
+                        if ui.button(label).clicked() {
+                            self.request_unread_jump(chat_id, topic_id, UnreadJumpKind::Reaction);
+                        }
+                    }
+                });
+            });
         }
     }
 
@@ -32765,6 +33112,8 @@ fn empty_chat(id: i64) -> ChatInfo {
         id,
         title: String::new(),
         unread_count: 0,
+        unread_mention_count: 0,
+        unread_reaction_count: 0,
         last_message: None,
         order: None,
         kind: ChatKind::Unknown,
@@ -33293,6 +33642,29 @@ fn badge_text(count: i64) -> String {
         String::new()
     }
 }
+/// The right-edge inset reserved for unread/mention/reaction badges in a chat row, so the
+/// preview text never overlaps the badge stack. Each visible badge widens the inset; the
+/// unread badge and the marked-as-unread dot are mutually exclusive in drawing (else-if),
+/// so they occupy ONE slot. A marked-as-unread chat with no unread count therefore leaves
+/// the same room as a chat with one unread badge (and never overlaps the mention/reaction
+/// markers).
+fn chat_row_badge_indent(
+    has_unread: bool,
+    is_marked_as_unread: bool,
+    has_mention: bool,
+    has_reaction: bool,
+) -> f32 {
+    const BASE: f32 = 8.0;
+    const PER_BADGE: f32 = 34.0;
+    let badges = usize::from(has_unread || is_marked_as_unread)
+        + usize::from(has_mention)
+        + usize::from(has_reaction);
+    if badges == 0 {
+        BASE
+    } else {
+        BASE + badges as f32 * PER_BADGE
+    }
+}
 /// The display label for a reaction. Ordinary emoji render as-is; custom emoji render as a badge
 /// (we cannot load the sprite here); paid reactions are never offered/drawn, so `None`.
 fn reaction_label(reaction: &reactions::Reaction) -> Option<String> {
@@ -33716,6 +34088,8 @@ mod tests {
             id,
             title: "Alex".to_string(),
             unread_count: 0,
+            unread_mention_count: 0,
+            unread_reaction_count: 0,
             last_message: None,
             order: Some(100),
             kind: ChatKind::Private,
@@ -33734,6 +34108,8 @@ mod tests {
             id,
             title: "Secret chat".to_string(),
             unread_count: 0,
+            unread_mention_count: 0,
+            unread_reaction_count: 0,
             last_message: None,
             order: Some(100),
             kind: ChatKind::Secret {
@@ -33816,6 +34192,8 @@ mod tests {
             id,
             title: format!("Chat {id}"),
             unread_count: 0,
+            unread_mention_count: 0,
+            unread_reaction_count: 0,
             last_message: None,
             order: Some(order),
             kind: ChatKind::Private,
@@ -34094,6 +34472,8 @@ mod tests {
             id,
             title: format!("Chat {id}"),
             unread_count: 0,
+            unread_mention_count: 0,
+            unread_reaction_count: 0,
             last_message: None,
             order: main_order,
             kind: ChatKind::Private,
@@ -37676,6 +38056,8 @@ mod tests {
             id: -30,
             title: "Secret".to_string(),
             unread_count: 0,
+            unread_mention_count: 0,
+            unread_reaction_count: 0,
             last_message: None,
             order: Some(1),
             kind: ChatKind::Secret {
@@ -38851,6 +39233,8 @@ mod tests {
             id: 7,
             title: "Saved Messages".to_string(),
             unread_count: 0,
+            unread_mention_count: 0,
+            unread_reaction_count: 0,
             last_message: None,
             order: Some(100),
             kind: ChatKind::Private,
@@ -44472,6 +44856,8 @@ mod tests {
             id: 20,
             title: "Group".to_string(),
             unread_count: 0,
+            unread_mention_count: 0,
+            unread_reaction_count: 0,
             last_message: None,
             order: Some(200),
             kind: ChatKind::BasicGroup,
@@ -47424,6 +47810,8 @@ mod tests {
             id: 1,
             title: "Alex".to_string(),
             unread_count: 0,
+            unread_mention_count: 0,
+            unread_reaction_count: 0,
             last_message: None,
             order: Some(100),
             kind: ChatKind::Private,
@@ -47541,6 +47929,378 @@ mod tests {
         assert_eq!(badge_text(0), "");
     }
     #[test]
+    fn chat_row_badge_indent_counts_mention_and_reaction_badges() {
+        // No badges -> the tight 8.0 inset.
+        assert_eq!(chat_row_badge_indent(false, false, false, false), 8.0);
+        // The unread badge and the marked-as-unread dot are mutually exclusive, so
+        // they occupy ONE slot; each of these single indicators widens once.
+        assert_eq!(chat_row_badge_indent(true, false, false, false), 8.0 + 34.0);
+        assert_eq!(chat_row_badge_indent(false, true, false, false), 8.0 + 34.0);
+        assert_eq!(chat_row_badge_indent(false, false, true, false), 8.0 + 34.0);
+        assert_eq!(chat_row_badge_indent(false, false, false, true), 8.0 + 34.0);
+        // Unread and marked-as-unread together still count as one slot.
+        assert_eq!(chat_row_badge_indent(true, true, false, false), 8.0 + 34.0);
+        // Each additional independent badge widens the inset by exactly one slot.
+        assert_eq!(
+            chat_row_badge_indent(true, true, true, true),
+            8.0 + 3.0 * 34.0
+        );
+        assert_eq!(
+            chat_row_badge_indent(false, false, true, true),
+            8.0 + 2.0 * 34.0
+        );
+        assert_eq!(
+            chat_row_badge_indent(true, false, true, false),
+            8.0 + 2.0 * 34.0
+        );
+        assert_eq!(
+            chat_row_badge_indent(false, true, true, false),
+            8.0 + 2.0 * 34.0
+        );
+    }
+    #[test]
+    fn unread_mention_update_keeps_other_chat_fields() {
+        let fake = FakeClient::new();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        let chat = ChatInfo {
+            id: 777000123,
+            title: "Alex".to_string(),
+            unread_count: 7,
+            unread_mention_count: 0,
+            unread_reaction_count: 0,
+            last_message: Some("hi".to_string()),
+            order: Some(100),
+            kind: ChatKind::Private,
+            supergroup_id: None,
+            user_id: Some(5),
+            avatar: None,
+            permissions: ChatPermissions::default(),
+            message_auto_delete_time: None,
+            notification_settings: None,
+            video_chat: None,
+            positions: Vec::new(),
+        };
+        session.apply(TgEvent::Chat(ChatUpdate::Full(chat)));
+        session.apply(TgEvent::Chat(ChatUpdate::UnreadMentionCount {
+            chat_id: 777000123,
+            count: 3,
+        }));
+        let after = session
+            .state
+            .chats
+            .get(&777000123)
+            .cloned()
+            .expect("the chat must be registered");
+        assert_eq!(
+            after.title, "Alex",
+            "the title must survive a mention-count update"
+        );
+        assert_eq!(
+            after.unread_count, 7,
+            "the existing unread count must survive"
+        );
+        assert_eq!(
+            after.last_message.as_deref(),
+            Some("hi"),
+            "the last message preview must survive"
+        );
+        assert_eq!(after.unread_mention_count, 3);
+    }
+    #[test]
+    fn jump_to_mention_requests_unread_mention_search() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        establish_identity(&mut session, &handle);
+        session.apply(private_chat(777000123, 5));
+        session.open_chat(777000123);
+        session.request_unread_jump(777000123, None, UnreadJumpKind::Mention);
+        let searches = handle.sent_bodies_of_type("searchChatMessages");
+        assert_eq!(
+            searches.len(),
+            1,
+            "a jump must dispatch exactly one bounded search"
+        );
+        let search = &searches[0];
+        assert_eq!(search["chat_id"].as_i64(), Some(777000123));
+        assert_eq!(
+            search["filter"]["@type"].as_str(),
+            Some("searchMessagesFilterUnreadMention"),
+            "the mention jump must use the UnreadMention filter"
+        );
+        assert!(
+            search["topic_id"].is_null(),
+            "a non-forum jump must not scope a topic"
+        );
+        let extra = search["@extra"]
+            .as_str()
+            .expect("the search must carry a correlated @extra")
+            .to_string();
+        assert!(
+            super::super::parse::is_unread_jump_extra(&extra),
+            "the jump lane must use the exact `fzu<digits>` @extra shape"
+        );
+    }
+    #[test]
+    fn jump_to_mention_in_topic_sets_topic_id() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        establish_identity(&mut session, &handle);
+        session.apply(private_chat(777000123, 5));
+        session.open_chat(777000123);
+        session.request_unread_jump(777000123, Some(9), UnreadJumpKind::Mention);
+        let searches = handle.sent_bodies_of_type("searchChatMessages");
+        assert_eq!(searches.len(), 1);
+        let search = &searches[0];
+        assert_eq!(
+            search["topic_id"]["@type"].as_str(),
+            Some("messageTopicForum"),
+            "a topic-scoped jump must use the forum topic id"
+        );
+        assert_eq!(search["topic_id"]["forum_topic_id"].as_i64(), Some(9));
+        assert_eq!(
+            search["filter"]["@type"].as_str(),
+            Some("searchMessagesFilterUnreadMention")
+        );
+    }
+    #[test]
+    fn jump_to_mention_reply_jumps_to_oldest_result() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        establish_identity(&mut session, &handle);
+        session.apply(private_chat(777000123, 5));
+        session.open_chat(777000123);
+        session.request_unread_jump(777000123, None, UnreadJumpKind::Mention);
+        let searches = handle.sent_bodies_of_type("searchChatMessages");
+        let extra = searches[0]["@extra"]
+            .as_str()
+            .expect("correlated @extra")
+            .to_string();
+        // The reply arrives newest-first; the jump targets the oldest (minimum id).
+        session.apply_reply(
+            &extra,
+            ReplyResult::History(vec![
+                text_message(3145728, 777000123, false, "newer"),
+                text_message(1048576, 777000123, false, "older"),
+            ]),
+        );
+        assert_eq!(
+            session.scroll_to_message,
+            Some((777000123, 1048576, false)),
+            "the oldest unread result must be the jump target"
+        );
+    }
+    #[test]
+    fn jump_to_reaction_requests_unread_reaction_search() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        establish_identity(&mut session, &handle);
+        session.apply(private_chat(777000123, 5));
+        session.open_chat(777000123);
+        session.request_unread_jump(777000123, None, UnreadJumpKind::Reaction);
+        let searches = handle.sent_bodies_of_type("searchChatMessages");
+        assert_eq!(searches.len(), 1);
+        assert_eq!(
+            searches[0]["filter"]["@type"].as_str(),
+            Some("searchMessagesFilterUnreadReaction"),
+            "the reaction jump must use the UnreadReaction filter"
+        );
+    }
+    #[test]
+    fn jump_second_click_while_pending_sends_nothing() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        establish_identity(&mut session, &handle);
+        session.apply(private_chat(777000123, 5));
+        session.open_chat(777000123);
+        session.request_unread_jump(777000123, None, UnreadJumpKind::Mention);
+        // An identical in-flight request is suppressed (no search storm).
+        session.request_unread_jump(777000123, None, UnreadJumpKind::Mention);
+        assert_eq!(
+            handle.sent_bodies_of_type("searchChatMessages").len(),
+            1,
+            "an in-flight jump must suppress a duplicate request"
+        );
+    }
+    #[test]
+    fn unread_jump_extra_never_claims_transfer_extras() {
+        let fake = FakeClient::new();
+        let session = TelegramSession::new(Box::new(fake), &dummy_config());
+        // The exact `@extra` produced by the lane must always look like `fzu<digits>`.
+        let exact = session.unread_jump_extra();
+        assert!(
+            super::super::parse::is_unread_jump_extra(&exact),
+            "the produced `@extra` must be an exact `fzu<digits>` tag"
+        );
+        // The helper must never claim a transfer tag or a malformed one.
+        for extra in ["fzup1", "fzup_x", "fzu", "fzu1a"] {
+            assert!(
+                !super::super::parse::is_unread_jump_extra(extra),
+                "{extra} must not be claimed by the unread-jump lane"
+            );
+        }
+        assert!(super::super::parse::is_unread_jump_extra("fzu17"));
+        // A genuine transfer tag that happens to start with `fzu` stays with transfers.
+        assert!(crate::telegram::transfers::is_transfer_extra("fzup1"));
+    }
+    #[test]
+    fn jump_reply_after_chat_switch_is_ignored() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        establish_identity(&mut session, &handle);
+        session.apply(private_chat(777000123, 5));
+        session.open_chat(777000123);
+        session.request_unread_jump(777000123, None, UnreadJumpKind::Mention);
+        let searches = handle.sent_bodies_of_type("searchChatMessages");
+        let extra = searches[0]["@extra"]
+            .as_str()
+            .expect("correlated @extra")
+            .to_string();
+        // The user switches to another chat before the reply arrives.
+        session.apply(private_chat(777000124, 6));
+        session.open_chat(777000124);
+        session.apply_reply(
+            &extra,
+            ReplyResult::History(vec![text_message(1048576, 777000123, false, "older")]),
+        );
+        assert!(
+            session.scroll_to_message.is_none(),
+            "a reply for a chat the user left must not yank them there"
+        );
+    }
+    #[test]
+    fn jump_reply_after_topic_switch_is_ignored() {
+        let (handle, mut session) = forum_session(-42, 42, true);
+        session.open_chat(-42);
+        session.forum_topic_open(-42, 9);
+        session.request_unread_jump(-42, Some(9), UnreadJumpKind::Mention);
+        let searches = handle.sent_bodies_of_type("searchChatMessages");
+        let extra = searches[0]["@extra"]
+            .as_str()
+            .expect("correlated @extra")
+            .to_string();
+        // The user switches to another topic before the reply arrives.
+        session.forum_topic_open(-42, 8);
+        session.apply_reply(
+            &extra,
+            ReplyResult::History(vec![{
+                let mut m = text_message(1048576, -42, false, "older");
+                m.topic_id = Some(9);
+                m
+            }]),
+        );
+        assert!(
+            session.scroll_to_message.is_none(),
+            "a reply for a topic the user left must not yank them there"
+        );
+    }
+    #[test]
+    fn jump_reply_empty_or_error_is_ignored() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        establish_identity(&mut session, &handle);
+        session.apply(private_chat(777000123, 5));
+        session.open_chat(777000123);
+        session.request_unread_jump(777000123, None, UnreadJumpKind::Mention);
+        let searches = handle.sent_bodies_of_type("searchChatMessages");
+        let extra = searches[0]["@extra"]
+            .as_str()
+            .expect("correlated @extra")
+            .to_string();
+        // An empty result must not jump, and the request is removed so a fresh click
+        // re-arms a new search.
+        session.apply_reply(&extra, ReplyResult::Empty);
+        assert!(
+            session.scroll_to_message.is_none(),
+            "an empty result must not jump"
+        );
+        session.request_unread_jump(777000123, None, UnreadJumpKind::Mention);
+        assert_eq!(
+            handle.sent_bodies_of_type("searchChatMessages").len(),
+            2,
+            "a new click after an empty reply must dispatch again"
+        );
+        // An error reply is dropped the same way (request removed, no jump).
+        let searches = handle.sent_bodies_of_type("searchChatMessages");
+        let extra = searches[1]["@extra"]
+            .as_str()
+            .expect("correlated @extra")
+            .to_string();
+        session.apply_reply(
+            &extra,
+            ReplyResult::Error {
+                code: 401,
+                message: "bad".to_string(),
+            },
+        );
+        assert!(
+            session.scroll_to_message.is_none(),
+            "an error must not jump"
+        );
+        session.request_unread_jump(777000123, None, UnreadJumpKind::Mention);
+        assert_eq!(
+            handle.sent_bodies_of_type("searchChatMessages").len(),
+            3,
+            "a new click after an error must dispatch again"
+        );
+    }
+    #[test]
+    fn mark_mentions_read_sends_read_all_chat_mentions() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let session = TelegramSession::new(Box::new(fake), &dummy_config());
+        session.read_all_chat_mentions(777000123);
+        assert!(
+            handle.sent_any("\"@type\":\"readAllChatMentions\""),
+            "marking mentions read must dispatch readAllChatMentions"
+        );
+        assert!(
+            handle.sent_any("\"chat_id\":777000123"),
+            "the readAllChatMentions request must carry the chat id"
+        );
+    }
+    #[test]
+    fn mark_reactions_read_sends_read_all_chat_reactions() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let session = TelegramSession::new(Box::new(fake), &dummy_config());
+        session.read_all_chat_reactions(777000123);
+        assert!(
+            handle.sent_any("\"@type\":\"readAllChatReactions\""),
+            "marking reactions read must dispatch readAllChatReactions"
+        );
+        assert!(
+            handle.sent_any("\"chat_id\":777000123"),
+            "the readAllChatReactions request must carry the chat id"
+        );
+    }
+    #[test]
+    fn heart_glyph_available_in_app_fonts() {
+        // Build a context with the SAME font stack the app installs at startup. The
+        // startup path (`crate::ui::fonts::install`, fuzzygram.rs:1960) delegates to
+        // `crate::ui::fonts::load_font_definitions`; the default (no user font) stack
+        // is identical to `load_font_definitions(None, &[])`. The reaction badge and
+        // the unread-jump button both render U+2665, so it must be drawable.
+        let fonts = crate::ui::fonts::load_font_definitions(None, &[]).unwrap();
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fonts);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            ctx.fonts_mut(|fonts| {
+                let id = egui::FontId::proportional(14.0);
+                assert!(
+                    fonts.has_glyphs(&id, "\u{2665}"),
+                    "U+2665 heart must render with the app's configured fonts"
+                );
+            });
+        });
+    }
+    #[test]
     fn service_chat_preview_is_redacted_and_media_is_friendly() {
         let fake = FakeClient::new();
         let session = TelegramSession::new(Box::new(fake), &dummy_config());
@@ -47549,6 +48309,8 @@ mod tests {
             id: 1,
             title: "Telegram".to_string(),
             unread_count: 0,
+            unread_mention_count: 0,
+            unread_reaction_count: 0,
             last_message: Some("messageText".to_string()),
             order: Some(1),
             kind: ChatKind::Private,
@@ -47566,6 +48328,8 @@ mod tests {
             id: 2,
             title: "G".to_string(),
             unread_count: 0,
+            unread_mention_count: 0,
+            unread_reaction_count: 0,
             last_message: Some("messagePhoto".to_string()),
             order: Some(2),
             kind: ChatKind::BasicGroup,
@@ -47591,6 +48355,8 @@ mod tests {
             id: 20,
             title: "Group".to_string(),
             unread_count: 0,
+            unread_mention_count: 0,
+            unread_reaction_count: 0,
             last_message: None,
             order: Some(200),
             kind: ChatKind::BasicGroup,
@@ -48129,6 +48895,8 @@ mod tests {
             id,
             title: "Channel".to_string(),
             unread_count: 0,
+            unread_mention_count: 0,
+            unread_reaction_count: 0,
             last_message: None,
             order: Some(100),
             kind: ChatKind::Supergroup { is_channel: true },
@@ -49526,6 +50294,8 @@ mod tests {
             id: chat_id,
             title: "Forum".to_string(),
             unread_count: 0,
+            unread_mention_count: 0,
+            unread_reaction_count: 0,
             last_message: None,
             order: Some(100),
             kind: ChatKind::Supergroup { is_channel: false },
@@ -50705,6 +51475,8 @@ mod tests {
                 id,
                 title: "Chat".to_string(),
                 unread_count: unread,
+                unread_mention_count: 0,
+                unread_reaction_count: 0,
                 last_message: None,
                 order: Some(id),
                 kind: ChatKind::Private,
@@ -51185,6 +51957,8 @@ mod tests {
             id: 30,
             title: "Group".to_string(),
             unread_count: 0,
+            unread_mention_count: 0,
+            unread_reaction_count: 0,
             last_message: None,
             order: Some(200),
             kind: ChatKind::BasicGroup,
@@ -51617,6 +52391,8 @@ mod tests {
             id: 30,
             title: "Group".to_string(),
             unread_count: 0,
+            unread_mention_count: 0,
+            unread_reaction_count: 0,
             last_message: None,
             order: Some(200),
             kind: ChatKind::BasicGroup,
@@ -52198,6 +52974,8 @@ mod tests {
             id,
             title: "Alex".to_string(),
             unread_count: 0,
+            unread_mention_count: 0,
+            unread_reaction_count: 0,
             last_message: None,
             order: Some(100),
             kind: ChatKind::Private,
@@ -52666,6 +53444,8 @@ mod tests {
             id,
             title: "Alex".to_string(),
             unread_count: 0,
+            unread_mention_count: 0,
+            unread_reaction_count: 0,
             last_message: None,
             order: Some(100),
             kind: ChatKind::Private,
@@ -55713,6 +56493,8 @@ mod tests {
             id: chat_id,
             title: "Group".to_string(),
             unread_count: 0,
+            unread_mention_count: 0,
+            unread_reaction_count: 0,
             last_message: None,
             order: Some(200),
             kind: ChatKind::BasicGroup,
