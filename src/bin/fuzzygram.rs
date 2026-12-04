@@ -6942,6 +6942,7 @@ mod tests {
             message_auto_delete_time: None,
             notification_settings: Some(muted_chat_settings()),
             video_chat: None,
+            is_translatable: false,
             positions: Vec::new(),
         }));
         handles[&slot].push(event.clone());
@@ -8273,6 +8274,7 @@ mod tests {
             message_auto_delete_time: None,
             notification_settings: settings,
             video_chat: None,
+            is_translatable: false,
         })));
         session.poll();
     }

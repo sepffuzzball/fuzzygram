@@ -172,6 +172,12 @@ pub struct ChatInfo {
     /// is, or has been, active in the chat; `group_call_id` is 0 when the call is
     /// gone. `None` while the host has not yet learned it.
     pub video_chat: Option<ChatVideoChat>,
+    /// Whether TDLib reported the chat as translatable (`chat.is_translatable`, or
+    /// the authoritative `updateChatIsTranslatable`). This is the host's hint that
+    /// the chat-level "Translate chat" toggle may be offered; the default is `false`
+    /// (fail closed) so a chat is never assumed translatable without TDLib's word.
+    /// Never logged.
+    pub is_translatable: bool,
 }
 
 /// A TDLib `videoChat` object: the group-call binding on a chat. Parsed from a
@@ -1456,6 +1462,14 @@ pub enum TgEvent {
     /// `chats`, or an `ok`/`error`). Raw JSON is retained so the session can
     /// exact-correlate by `@extra` and only store a genuine `chats` list.
     ExceptionsReply(String),
+    /// A chat's translatability flag changed (`updateChatIsTranslatable`).
+    /// `is_translatable` is TDLib's authoritative hint that the chat can be
+    /// translated; the session stores it on the `ChatInfo` and never guesses
+    /// it. Never logged.
+    ChatIsTranslatable {
+        chat_id: i64,
+        is_translatable: bool,
+    },
     /// A correlated `fztr`-prefixed `translateMessageText` reply. The request
     /// payload (chat id, message id, target language, sequence) is decoded from
     /// the `@extra` itself, so no session state is needed to route it; `result`
@@ -1841,6 +1855,14 @@ impl fmt::Debug for TgEvent {
                 .finish(),
             TgEvent::ScopeReply(_) => f.write_str("ScopeReply(<redacted>)"),
             TgEvent::ExceptionsReply(_) => f.write_str("ExceptionsReply(<redacted>)"),
+            TgEvent::ChatIsTranslatable {
+                chat_id,
+                is_translatable,
+            } => f
+                .debug_struct("ChatIsTranslatable")
+                .field("chat_id", chat_id)
+                .field("is_translatable", is_translatable)
+                .finish(),
             TgEvent::MessageTranslated {
                 chat_id,
                 message_id,

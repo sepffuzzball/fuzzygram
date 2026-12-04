@@ -2209,6 +2209,7 @@ mod tests {
         // A full chat object is reported as a chat addition (title / peer user id /
         // group flag / notification settings), never as a title-only change.
         let info = crate::telegram::model::ChatInfo {
+            is_translatable: false,
             id: 10,
             title: "Project Alpha".to_string(),
             unread_count: 0,

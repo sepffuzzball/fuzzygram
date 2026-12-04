@@ -969,6 +969,16 @@ pub fn parse_update(raw: &str) -> Option<TgEvent> {
             })
         }
         "updateNewChat" => Some(TgEvent::Chat(ChatUpdate::Full(chat_from(v.get("chat")?)?))),
+        "updateChatIsTranslatable" => {
+            let chat_id = i64_at(&v, "chat_id")?;
+            // Fail closed to `false` on a missing/malformed flag, so a chat is never
+            // assumed translatable without an authoritative value.
+            let is_translatable = bool_at(&v, "is_translatable").unwrap_or(false);
+            Some(TgEvent::ChatIsTranslatable {
+                chat_id,
+                is_translatable,
+            })
+        }
         "updateChatFolders" => Some(TgEvent::ChatFolders(parse_update_chat_folders(&v)?)),
         "updateChatReplyMarkup" => {
             let chat_id = i64_at(&v, "chat_id")?;
@@ -1450,6 +1460,9 @@ pub(crate) fn chat_from(v: &Value) -> Option<ChatInfo> {
     // The authoritative video-chat binding comes only from TDLib; `None` while
     // unknown or when no group call is bound (fail closed: never assume a call).
     let video_chat = parse_video_chat(v.get("video_chat"));
+    // TDLib's authoritative translatability hint (`chat.is_translatable`). Fail
+    // closed to `false` so a chat is never assumed translatable without TDLib's word.
+    let is_translatable = bool_at(v, "is_translatable").unwrap_or(false);
     Some(ChatInfo {
         id,
         title,
@@ -1467,6 +1480,7 @@ pub(crate) fn chat_from(v: &Value) -> Option<ChatInfo> {
         message_auto_delete_time,
         notification_settings,
         video_chat,
+        is_translatable,
     })
 }
 
@@ -4299,6 +4313,69 @@ mod tests {
                 assert_eq!(count, 0);
             }
             other => panic!("expected UnreadReactionCount with clamped count, got {other:?}"),
+        }
+    }
+    #[test]
+    fn chat_is_translatable_parsed_from_chat() {
+        let raw = r#"{
+            "@type":"chat",
+            "id":777000123,
+            "title":"Chat",
+            "is_translatable":true,
+            "type":{"@type":"chatTypePrivate","user_id":5}
+        }"#;
+        match parse_update(raw).unwrap() {
+            TgEvent::Chat(ChatUpdate::Full(c)) => {
+                assert_eq!(c.id, 777000123);
+                assert!(
+                    c.is_translatable,
+                    "a chat marked is_translatable parses as true"
+                );
+            }
+            other => panic!("expected full Chat, got {other:?}"),
+        }
+        // A missing flag defaults to false (fail closed).
+        let absent = r#"{
+            "@type":"chat",
+            "id":777000124,
+            "title":"Chat",
+            "type":{"@type":"chatTypePrivate","user_id":6}
+        }"#;
+        match parse_update(absent).unwrap() {
+            TgEvent::Chat(ChatUpdate::Full(c)) => {
+                assert!(
+                    !c.is_translatable,
+                    "a chat without is_translatable defaults to false"
+                );
+            }
+            other => panic!("expected full Chat, got {other:?}"),
+        }
+    }
+    #[test]
+    fn update_chat_is_translatable_routes() {
+        let raw =
+            r#"{"@type":"updateChatIsTranslatable","chat_id":777000123,"is_translatable":true}"#;
+        match parse_update(raw).unwrap() {
+            TgEvent::ChatIsTranslatable {
+                chat_id,
+                is_translatable,
+            } => {
+                assert_eq!(chat_id, 777000123);
+                assert!(is_translatable);
+            }
+            other => panic!("expected ChatIsTranslatable, got {other:?}"),
+        }
+        // A missing flag fails closed to false.
+        let absent = r#"{"@type":"updateChatIsTranslatable","chat_id":777000124}"#;
+        match parse_update(absent).unwrap() {
+            TgEvent::ChatIsTranslatable {
+                chat_id,
+                is_translatable,
+            } => {
+                assert_eq!(chat_id, 777000124);
+                assert!(!is_translatable);
+            }
+            other => panic!("expected ChatIsTranslatable with default false, got {other:?}"),
         }
     }
     #[test]

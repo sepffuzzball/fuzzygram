@@ -66,9 +66,11 @@ pub mod glyph {
     pub const MEDIA: &str = "🖼";
     pub const MORE: &str = "…";
     pub const SETTINGS: &str = "⚙";
+    /// The chat-level "Translate chat" header toggle.
+    pub const TRANSLATE: &str = "\u{1F524}";
     #[cfg(test)]
-    pub const ALL: [&str; 8] = [
-        SAVED, ARCHIVE, DISCOVER, SEARCH, MEMBERS, MEDIA, MORE, SETTINGS,
+    pub const ALL: [&str; 9] = [
+        SAVED, ARCHIVE, DISCOVER, SEARCH, MEMBERS, MEDIA, MORE, SETTINGS, TRANSLATE,
     ];
 }
 

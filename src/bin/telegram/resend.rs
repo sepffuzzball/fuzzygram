@@ -942,6 +942,7 @@ mod tests {
         );
 
         let private = ChatInfo {
+            is_translatable: false,
             id: 10,
             title: "Alex".into(),
             unread_count: 0,
@@ -963,6 +964,7 @@ mod tests {
         assert!(send_capable(&private, &users));
 
         let bot = ChatInfo {
+            is_translatable: false,
             id: 11,
             title: "Bot".into(),
             unread_count: 0,
@@ -984,6 +986,7 @@ mod tests {
         assert!(!send_capable(&bot, &users));
 
         let unknown_peer = ChatInfo {
+            is_translatable: false,
             id: 12,
             title: "?".into(),
             unread_count: 0,
@@ -1007,6 +1010,7 @@ mod tests {
         );
 
         let group = ChatInfo {
+            is_translatable: false,
             id: 20,
             title: "G".into(),
             unread_count: 0,
@@ -1027,6 +1031,7 @@ mod tests {
         assert_eq!(send_class(&group, &users), SendClass::GroupOrChannel);
 
         let channel = ChatInfo {
+            is_translatable: false,
             id: 21,
             title: "C".into(),
             unread_count: 0,
@@ -1047,6 +1052,7 @@ mod tests {
         assert_eq!(send_class(&channel, &users), SendClass::GroupOrChannel);
 
         let secret = ChatInfo {
+            is_translatable: false,
             id: 30,
             title: "S".into(),
             unread_count: 0,

@@ -391,6 +391,17 @@ const PREVIEW_TEXTURE_CAP: usize = 64;
 /// Cap on cached inline-raster/avatar textures. Same rationale as the sticker cap:
 /// clear the whole cache when exceeded so large photos never fill the texture budget.
 const RASTER_TEXTURE_CAP: usize = 48;
+/// Maximum number of new auto translation requests issued per rendered timeline frame.
+/// Auto requests are throttled so a long incoming history never floods the `fztr` lane
+/// in a single frame; the counter is reset at the start of every `render_chat_timeline`.
+const AUTO_TRANSLATE_PER_FRAME: usize = 4;
+/// A session-only bound on the per-chat "Translate this chat?" dismissal set. When it is
+/// exceeded the whole set is dropped so it can never grow without bound.
+const AUTO_TRANSLATE_DISMISSED_CAP: usize = 512;
+/// Bound on the session-only "auto already attempted" set. When exceeded the *oldest*
+/// entry is evicted (insertion order, kept in `auto_translated_order`), never the whole
+/// set, so a recently-auto-attempted message with an evicted cache entry is not re-requested.
+const AUTO_TRANSLATED_CAP: usize = 4096;
 /// LRU bound on custom-emoji GPU textures, their media statuses, and in-flight media
 /// bindings. These are keyed by a stable `ce:{id}:{file_id}` and are never explicitly
 /// pruned while a message is open, so a long scroll would otherwise grow the set without
@@ -3045,6 +3056,37 @@ pub struct TelegramSession {
     pending_translate_order: std::collections::VecDeque<(i64, i64, String)>,
     /// Monotonic counter for the `fztr` `@extra` sequence (never logged).
     translate_seq: u64,
+    /// Chats where the user enabled the per-chat "Translate chat" toggle. Session-only
+    /// (never persisted); cleared on auth/epoch reset like `message_details`, never on a
+    /// chat switch. Incoming text messages in these chats are auto-translated as drawn.
+    translated_chats: HashSet<i64>,
+    /// Chats where the "Translate this chat to <lang>?" opt-in notice was dismissed.
+    /// Session-only, bounded: when it exceeds its cap the whole set is dropped so it can
+    /// never grow without bound (the notice may re-appear for an old chat).
+    auto_translate_dismissed: HashSet<i64>,
+    /// Consecutive failed *auto* translation replies per chat (`chat_id -> count`). Reset on
+    /// a successful auto reply or when the toggle is re-enabled/Retried.
+    auto_translate_failures: HashMap<i64, u32>,
+    /// Chats where auto-translation is paused (after 3 consecutive failed auto replies). The
+    /// toggle stays on; only new auto requests stop until the user Retries (or re-toggles).
+    auto_translate_paused: HashSet<i64>,
+    /// Messages whose translation (success or attempt) was produced by the chat-level auto
+    /// feature, keyed by `(chat_id, message_id)`. Used to hide a chat's auto translations
+    /// (render the original, hide the under-bubble line) while its toggle is off, so a
+    /// single-message manual translation in that chat keeps working. Bounded by
+    /// [`AUTO_TRANSLATED_CAP`] (`auto_translated` alone means "the auto lane already tried
+    /// this message", which also stops a re-request even after the cache entry is evicted).
+    auto_translated: HashSet<(i64, i64)>,
+    /// Insertion-order companion to [`Self::auto_translated`], so the bounded set can evict
+    /// the *oldest* entry (never clearing the whole set) when it exceeds its cap.
+    auto_translated_order: std::collections::VecDeque<(i64, i64)>,
+    /// Currently in-flight auto translation requests, keyed by `(chat_id, message_id, lang)`.
+    /// Distinguishes an auto reply from a manual one so failure counting/pausing applies only
+    /// to auto requests.
+    auto_translate_inflight: HashSet<(i64, i64, String)>,
+    /// Per-frame budget of new auto translation requests; reset to
+    /// [`AUTO_TRANSLATE_PER_FRAME`] at the start of every [`Self::render_chat_timeline`].
+    auto_translate_budget: usize,
     /// Local alias edits staged by the contact-profile window during rendering
     /// (`(user_id, Some(alias))` to set, `(user_id, None)` to clear). The host drains
     /// this after each frame and applies it to the shared [`PrivacyPrefs`] so the alias
@@ -3981,6 +4023,14 @@ impl TelegramSession {
             pending_translate: std::collections::HashMap::new(),
             pending_translate_order: std::collections::VecDeque::new(),
             translate_seq: 0,
+            translated_chats: HashSet::new(),
+            auto_translate_dismissed: HashSet::new(),
+            auto_translate_failures: HashMap::new(),
+            auto_translate_paused: HashSet::new(),
+            auto_translated: HashSet::new(),
+            auto_translated_order: std::collections::VecDeque::new(),
+            auto_translate_inflight: HashSet::new(),
+            auto_translate_budget: AUTO_TRANSLATE_PER_FRAME,
             pending_alias_edits: Vec::new(),
             compiled_filters: CompiledFilters::from_prefs(&PrivacyPrefs::default()),
             last_filters: Vec::new(),
@@ -5889,6 +5939,7 @@ impl TelegramSession {
             self.message_details = None;
             self.select_text = None;
             self.reminder = None;
+            self.clear_auto_translate_state();
             self.clear_screenshot_state();
             self.reset_voice();
             self.reset_video();
@@ -10316,6 +10367,7 @@ impl TelegramSession {
                     self.message_details = None;
                     self.select_text = None;
                     self.reminder = None;
+                    self.clear_auto_translate_state();
                     self.clear_screenshot_state();
                     self.reset_voice();
                     self.reset_video();
@@ -10920,6 +10972,16 @@ impl TelegramSession {
                 // other side has already read.
                 let watermark = self.state.read_upto.entry(chat_id).or_insert(0);
                 *watermark = (*watermark).max(last_read_inbox_message_id);
+            }
+            TgEvent::ChatIsTranslatable {
+                chat_id,
+                is_translatable,
+            } => {
+                // Merge the authoritative flag into the stored chat (never guess it). A
+                // chat missing from the store is ignored (nothing local to update).
+                if let Some(chat) = self.state.chats.get_mut(&chat_id) {
+                    chat.is_translatable = is_translatable;
+                }
             }
             TgEvent::SupergroupFullInfo {
                 supergroup_id,
@@ -19947,6 +20009,94 @@ impl TelegramSession {
         }
         self.early_events.insert((chat_id, temp_id), result);
     }
+    /// Drop all chat-level auto-translation session state. Called at the same auth/epoch
+    /// reset sites that clear `message_details` (never on a chat switch), because the
+    /// toggled set and every derived marker reference chats/messages from the previous
+    /// account/epoch.
+    fn clear_auto_translate_state(&mut self) {
+        self.translated_chats.clear();
+        self.auto_translate_dismissed.clear();
+        self.auto_translate_failures.clear();
+        self.auto_translate_paused.clear();
+        self.auto_translated.clear();
+        self.auto_translated_order.clear();
+        self.auto_translate_inflight.clear();
+        self.auto_translate_budget = AUTO_TRANSLATE_PER_FRAME;
+    }
+    /// Whether TDLib reported the chat as translatable (`chat.is_translatable`).
+    /// Fail closed to `false` for an unknown chat so the opt-in notice is never
+    /// offered without TDLib's word.
+    fn chat_is_translatable(&self, chat_id: i64) -> bool {
+        self.state
+            .chats
+            .get(&chat_id)
+            .is_some_and(|c| c.is_translatable)
+    }
+    /// Turn the chat-level "Translate chat" toggle on: arm auto-translation, unpause any
+    /// paused state, reset the failure counter and dismiss the opt-in notice for this chat.
+    fn enable_chat_translation(&mut self, chat_id: i64) {
+        self.translated_chats.insert(chat_id);
+        self.auto_translate_paused.remove(&chat_id);
+        self.auto_translate_failures.remove(&chat_id);
+        self.auto_translate_dismissed.insert(chat_id);
+        self.cap_auto_translate_dismissed();
+    }
+    /// Turn the chat-level "Translate chat" toggle off: hide the chat's auto translations
+    /// (the cache is kept, so re-enabling shows cached results without new requests).
+    fn disable_chat_translation(&mut self, chat_id: i64) {
+        self.translated_chats.remove(&chat_id);
+    }
+    /// Toggle the per-chat "Translate chat" state.
+    fn toggle_chat_translation(&mut self, chat_id: i64) {
+        if self.translated_chats.contains(&chat_id) {
+            self.disable_chat_translation(chat_id);
+        } else {
+            self.enable_chat_translation(chat_id);
+        }
+    }
+    /// Dismiss (session-only) the opt-in notice for a chat.
+    fn dismiss_chat_translation_notice(&mut self, chat_id: i64) {
+        self.auto_translate_dismissed.insert(chat_id);
+        self.cap_auto_translate_dismissed();
+    }
+    /// Re-arm a paused auto-translating chat (and reset its failure counter). The cached
+    /// Failed entries stay Failed; only the auto lane is re-enabled.
+    fn retry_paused_chat_translation(&mut self, chat_id: i64) {
+        self.auto_translate_paused.remove(&chat_id);
+        self.auto_translate_failures.remove(&chat_id);
+    }
+    /// Bound the session-only dismissal set so it can never grow without limit. When it
+    /// exceeds the cap the whole set is dropped (an old chat's notice may re-appear).
+    fn cap_auto_translate_dismissed(&mut self) {
+        if self.auto_translate_dismissed.len() > AUTO_TRANSLATE_DISMISSED_CAP {
+            self.auto_translate_dismissed.clear();
+        }
+    }
+    /// Mark `(chat_id, message_id)` as auto-attempted, tracking insertion order so the
+    /// bounded set can evict only the *oldest* entry (never the whole set) once it exceeds
+    /// [`AUTO_TRANSLATED_CAP`]. An evicted key can be re-requested later if it is still
+    /// visible and its cache entry is gone, but the cap is large enough that the evicted
+    /// entries are old history.
+    fn note_auto_translated(&mut self, chat_id: i64, message_id: i64) {
+        let key = (chat_id, message_id);
+        if self.auto_translated.insert(key) {
+            self.auto_translated_order.push_back(key);
+        }
+        while self.auto_translated_order.len() > AUTO_TRANSLATED_CAP {
+            if let Some(oldest) = self.auto_translated_order.pop_front() {
+                self.auto_translated.remove(&oldest);
+            }
+        }
+    }
+    /// Forget an auto-translated message (on message eviction/deletion, or a manual
+    /// single-message translation claim), so its key stops blocking auto requests and its
+    /// auto ownership stops hiding the bubble.
+    fn forget_auto_translated(&mut self, chat_id: i64, message_id: i64) {
+        let key = (chat_id, message_id);
+        if self.auto_translated.remove(&key) {
+            self.auto_translated_order.retain(|k| *k != key);
+        }
+    }
     /// Request a client-side translation of `message_id` into `lang` via TDLib
     /// `translateMessageText`. Never re-requests while a request is already in flight for
     /// the same message+language (the cache records a [`TranslationState::Pending`]); the
@@ -19979,7 +20129,10 @@ impl TelegramSession {
                 self.pending_translate.remove(&oldest);
                 // The evicted request is dropped, so its cache entry must not stay Pending
                 // forever (a later Retry would be impossible). Mark it Failed so the
-                // under-bubble affordance offers a Retry instead.
+                // under-bubble affordance offers a Retry instead. An auto request that was
+                // evicted (only possible via a manual request, since auto never evicts) is
+                // no longer in flight, so its reply can never be miscounted as auto.
+                self.auto_translate_inflight.remove(&oldest);
                 let evicted = TranslationKey::new(oldest.0, oldest.1, oldest.2);
                 if let Some(e) = self.translation_cache.get_mut(&evicted) {
                     e.state = TranslationState::Failed;
@@ -20002,6 +20155,60 @@ impl TelegramSession {
         .to_string();
         self.client.send(req);
     }
+    /// Auto-translate an incoming message as it is drawn, for a chat with the per-chat
+    /// "Translate chat" toggle enabled. Fails closed: a message is auto-requested only when
+    /// the chat is toggled on, the chat is not secret, the message is a real incoming text
+    /// (not outgoing, id > 0, non-empty text, not body-masked), the auto lane is not paused
+    /// for the chat, there is no cache entry for exactly this message+language, the per-frame
+    /// budget is not exhausted, and the in-flight lane is not at its cap (auto never evicts
+    /// a pending request). The auto request is marked in-flight so a later reply can be told
+    /// apart from a manual one.
+    fn maybe_auto_translate(&mut self, m: &Message) {
+        if !self.translated_chats.contains(&m.chat_id) {
+            return;
+        }
+        if self.chat_is_secret(m.chat_id) {
+            return;
+        }
+        if m.is_outgoing {
+            return;
+        }
+        if m.id <= 0 {
+            return;
+        }
+        if m.text.is_empty() {
+            return;
+        }
+        if self.body_masked(m) {
+            return;
+        }
+        // The set means "the auto lane already tried this message", so a message is never
+        // auto-requested twice - including after its cache entry was evicted (FIFO cap),
+        // which is exactly why a Failed/Done entry for a still-visible message must not be
+        // auto-retried. Only a manual Retry or the toggle-off/Re-enable path re-arms it.
+        if self.auto_translated.contains(&(m.chat_id, m.id)) {
+            return;
+        }
+        if self.auto_translate_paused.contains(&m.chat_id) {
+            return;
+        }
+        if self.auto_translate_budget == 0 {
+            return;
+        }
+        if self.pending_translate.len() >= TRANSLATE_PENDING_CAP {
+            return;
+        }
+        let lang = self.language_prefs.translate_to.clone();
+        let key = TranslationKey::new(m.chat_id, m.id, lang.clone());
+        if self.translation_cache.get(&key).is_some() {
+            return;
+        }
+        self.auto_translate_budget -= 1;
+        self.note_auto_translated(m.chat_id, m.id);
+        self.auto_translate_inflight
+            .insert((m.chat_id, m.id, lang.clone()));
+        self.request_translation(m.chat_id, m.id, lang);
+    }
     /// Apply a `translateMessageText` reply. A reply is accepted only when it correlates to
     /// the exact in-flight request (matching seq); a stale reply from a message that was
     /// edited or deleted while the request was in flight no longer has that seq in the
@@ -20023,6 +20230,8 @@ impl TelegramSession {
             // pending correlation for this exact key.
             return;
         }
+        let was_auto = self.auto_translate_inflight.remove(&pk);
+        let is_ok = result.is_ok();
         let state = match result {
             Ok(ft) => TranslationState::Done {
                 text: ft.text,
@@ -20037,6 +20246,20 @@ impl TelegramSession {
         }
         self.pending_translate.remove(&pk);
         self.pending_translate_order.retain(|k| k != &pk);
+        // Auto replies drive the per-chat failure counter: a success resets it, while a
+        // third consecutive failure pauses the auto lane for that chat (the toggle stays
+        // on; only new auto requests stop until the user Retries or re-toggles).
+        if was_auto {
+            if is_ok {
+                self.auto_translate_failures.remove(&chat_id);
+            } else {
+                let n = self.auto_translate_failures.entry(chat_id).or_insert(0);
+                *n += 1;
+                if *n >= 3 {
+                    self.auto_translate_paused.insert(chat_id);
+                }
+            }
+        }
         // The reply wakes the client and repaints; no per-frame repaint is added here.
     }
     /// Drop every translation trace for a message: its cache entries (all languages) and any
@@ -20048,6 +20271,9 @@ impl TelegramSession {
             .retain(|k| k.0 != chat_id || k.1 != message_id);
         self.pending_translate
             .retain(|k, _| k.0 != chat_id || k.1 != message_id);
+        self.forget_auto_translated(chat_id, message_id);
+        self.auto_translate_inflight
+            .retain(|k| k.0 != chat_id || k.1 != message_id);
         self.close_select_text_for(chat_id, message_id);
     }
     /// Open the "Select text" popup for `(chat_id, message_id)`, snapshotting the plain
@@ -27406,6 +27632,10 @@ impl TelegramSession {
         // `render_message_row` below and used by the selection-bar "Screenshot"
         // action (and the availability gate) this frame.
         self.screenshot_bubble_rects.clear();
+        // Reset the per-frame auto-translation budget so this timeline render may issue at
+        // most `AUTO_TRANSLATE_PER_FRAME` new auto requests (never a flood on a long
+        // incoming history).
+        self.auto_translate_budget = AUTO_TRANSLATE_PER_FRAME;
         let messages = self.timeline_messages(chat_id, topic_id);
         // Interleave sponsored slots according to the placement policy. Built
         // here (not inside the scroll closure) so it only borrows `&self`.
@@ -28172,6 +28402,21 @@ impl TelegramSession {
                 {
                     self.chat_search_open = !self.chat_search_open;
                 }
+                // Chat-level "Translate chat" toggle, next to Search. Hidden in a secret
+                // chat (end-to-end encrypted content is never auto-translated). Enabling it
+                // auto-translates incoming text as drawn; disabling hides the chat's auto
+                // translations while single-message manual translations keep working.
+                if !self.chat_is_secret(chat_id) {
+                    let translating = self.translated_chats.contains(&chat_id);
+                    let label = if translating {
+                        "Stop translating chat"
+                    } else {
+                        "Translate chat"
+                    };
+                    if glyph_button(ui, glyph::TRANSLATE, label, true, translating).clicked() {
+                        self.toggle_chat_translation(chat_id);
+                    }
+                }
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ui.add(
@@ -28192,6 +28437,49 @@ impl TelegramSession {
                 });
             });
         });
+        // One-line opt-in: a translatable chat with the toggle off and the notice not
+        // dismissed offers to translate the whole chat into the configured language.
+        if !self.chat_is_secret(chat_id)
+            && self.chat_is_translatable(chat_id)
+            && !self.translated_chats.contains(&chat_id)
+            && !self.auto_translate_dismissed.contains(&chat_id)
+        {
+            let lang = self.language_prefs.translate_to.clone();
+            let mut enable = false;
+            let mut dismiss = false;
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("Translate this chat to {lang}?"))
+                        .weak()
+                        .size(12.0),
+                );
+                enable = ui.small_button("Translate").clicked();
+                dismiss = ui.small_button("Dismiss").clicked();
+            });
+            if enable {
+                self.enable_chat_translation(chat_id);
+            } else if dismiss {
+                self.dismiss_chat_translation_notice(chat_id);
+            }
+        }
+        // A paused auto-translating chat shows a weak banner with a Retry that re-arms it.
+        // Cached Failed entries stay Failed; only the auto lane is re-enabled.
+        if self.translated_chats.contains(&chat_id) && self.auto_translate_paused.contains(&chat_id)
+        {
+            let retry = ui
+                .horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Chat translation unavailable")
+                            .weak()
+                            .size(12.0),
+                    );
+                    ui.small_button("Retry").clicked()
+                })
+                .inner;
+            if retry {
+                self.retry_paused_chat_translation(chat_id);
+            }
+        }
         // A pending secret-chat close/delete confirmation (and any secret-chat error)
         // stays visible under the header rather than hiding inside the menu.
         if let Some(sid) = self.secret_chat_id_of(chat_id) {
@@ -30722,6 +31010,17 @@ impl TelegramSession {
         // the translation would expose the masked number, so the body is withheld from
         // substitution and the Translate menu item is hidden for it.
         let body_masked = self.body_masked(m);
+        // Chat-level auto-translation state for this bubble. `chat_auto_on` is the per-chat
+        // "Translate chat" toggle being enabled; `auto_owned` marks a message whose
+        // translation (success or attempt) came from that auto feature. While the toggle is
+        // off, auto-owned messages render the original text and hide the under-bubble line; a
+        // manual single-message translation (which drops auto ownership) keeps showing.
+        let chat_auto_on = self.translated_chats.contains(&m.chat_id);
+        let auto_owned = self.auto_translated.contains(&(m.chat_id, m.id));
+        let translate_visible = chat_auto_on || !auto_owned;
+        // Auto-request a translation for a toggled-on chat's incoming text message (budget
+        // and lane conditions are checked inside; this never evicts a pending request).
+        self.maybe_auto_translate(m);
         let inner = frame.show(ui, |ui| {
             ui.vertical(|ui| {
                 ui.set_max_width(max_w);
@@ -30781,6 +31080,7 @@ impl TelegramSession {
                 // is not substituted. The pending/failed states keep the source text in the
                 // bubble and surface a line under it instead.
                 let show_translated = !body_masked
+                    && translate_visible
                     && translate_entry.as_ref().is_some_and(|e| {
                         matches!(e.state, TranslationState::Done { .. }) && !e.show_original
                     });
@@ -31014,7 +31314,11 @@ impl TelegramSession {
         // Under the bubble, render the translation affordance line for a message that has
         // an in-flight / resolved / failed translation. While a completed translation is on
         // display the menu item is hidden, so this line is the only surface to toggle it.
-        self.render_translation_line(ui, m, &translate_key, &translate_lang);
+        // A chat with its toggle off hides the line for auto-owned messages (rendering the
+        // original); a manual single-message translation keeps its line.
+        if translate_visible {
+            self.render_translation_line(ui, m, &translate_key, &translate_lang);
+        }
         resp
     }
     /// Render the per-message context-menu contents for one bubble.
@@ -31268,19 +31572,29 @@ impl TelegramSession {
                 // text/caption; hidden once a completed translation is already on display
                 // (the bubble line then owns the Show-original toggle). A privacy-masked
                 // body (streamer phone masking) is never translated, so the item is hidden
-                // for it. Secret chats are allowed (the translation is in-app only, never a
-                // copy path).
+                // for it. Secret chats hide it entirely (the translation is in-app only and
+                // secret chats are never auto-translated, so the menu item is not needed).
+                // When the chat-level toggle is off and this message was auto-translated
+                // (hidden from display), the item is re-offered so a single-message manual
+                // translation can reveal it.
                 let lang = self.language_prefs.translate_to.clone();
                 let key = TranslationKey::new(m.chat_id, m.id, lang.clone());
+                let chat_auto_on = self.translated_chats.contains(&m.chat_id);
+                let auto_owned = self.auto_translated.contains(&(m.chat_id, m.id));
+                let hidden_by_toggle = !chat_auto_on && auto_owned;
                 let translating_now = self.translation_cache.get(&key).is_some_and(|e| {
                     matches!(e.state, TranslationState::Done { .. }) && !e.show_original
-                });
-                if m.id > 0
+                }) && !hidden_by_toggle;
+                if !self.chat_is_secret(m.chat_id)
+                    && m.id > 0
                     && !m.text.is_empty()
                     && !self.body_masked(m)
                     && !translating_now
                     && ui.button("Translate").clicked()
                 {
+                    // A manual single-message translation "claims" the message: drop any
+                    // auto ownership so showing it is not blocked by a toggle-off hiding.
+                    self.forget_auto_translated(m.chat_id, m.id);
                     match self.translation_cache.get(&key) {
                         Some(e) if matches!(e.state, TranslationState::Done { .. }) => {
                             // Already translated; just show the stored result (no re-request).
@@ -33978,6 +34292,7 @@ fn paint_chat_pin(painter: &egui::Painter, center: egui::Pos2, color: egui::Colo
 }
 fn empty_chat(id: i64) -> ChatInfo {
     ChatInfo {
+        is_translatable: false,
         id,
         title: String::new(),
         unread_count: 0,
@@ -34954,6 +35269,7 @@ mod tests {
     }
     fn private_chat(id: i64, user_id: i64) -> TgEvent {
         TgEvent::Chat(ChatUpdate::Full(ChatInfo {
+            is_translatable: false,
             id,
             title: "Alex".to_string(),
             unread_count: 0,
@@ -34974,6 +35290,7 @@ mod tests {
     }
     fn secret_chat(id: i64, secret_chat_id: i32, user_id: i64) -> TgEvent {
         TgEvent::Chat(ChatUpdate::Full(ChatInfo {
+            is_translatable: false,
             id,
             title: "Secret chat".to_string(),
             unread_count: 0,
@@ -35058,6 +35375,7 @@ mod tests {
     /// A private chat with a Main-list position, so the folder index can place it.
     fn private_chat_position(id: i64, user_id: i64, order: i64) -> TgEvent {
         TgEvent::Chat(ChatUpdate::Full(ChatInfo {
+            is_translatable: false,
             id,
             title: format!("Chat {id}"),
             unread_count: 0,
@@ -35341,6 +35659,7 @@ mod tests {
         title: &str,
     ) -> TgEvent {
         TgEvent::Chat(ChatUpdate::Full(ChatInfo {
+            is_translatable: false,
             id,
             title: title.to_string(),
             unread_count,
@@ -35845,6 +36164,7 @@ mod tests {
             .find(|(list, _, _)| *list == ChatListId::Main)
             .and_then(|(_, order, _)| *order);
         TgEvent::Chat(ChatUpdate::Full(ChatInfo {
+            is_translatable: false,
             id,
             title: format!("Chat {id}"),
             unread_count: 0,
@@ -39429,6 +39749,7 @@ mod tests {
         establish_identity(&mut session, &handle);
         // The source is a secret (ephemeral) chat: its content is not forwardable.
         session.apply(TgEvent::Chat(ChatUpdate::Full(ChatInfo {
+            is_translatable: false,
             id: -30,
             title: "Secret".to_string(),
             unread_count: 0,
@@ -40606,6 +40927,7 @@ mod tests {
     /// A Saved Messages `ChatInfo` (own private chat id 7) for a `SavedChatReply` fixture.
     fn saved_chat_info() -> ChatInfo {
         ChatInfo {
+            is_translatable: false,
             id: 7,
             title: "Saved Messages".to_string(),
             unread_count: 0,
@@ -46361,6 +46683,549 @@ mod tests {
             "revealing a spoiler in the translation must not reveal it in the source"
         );
     }
+    // ------------------------------------------------------------ chat translation
+    /// The supergroup chat used by the chat-translation tests (realistic TDLib id).
+    const AUTO_CHAT: i64 = -1001234567890;
+    /// Realistic incoming message ids for the chat-translation tests.
+    const AUTO_MSG_A: i64 = 4194304000;
+    const AUTO_MSG_B: i64 = 4195352576;
+    const AUTO_MSG_C: i64 = 4196401152;
+    /// A realistic outgoing message id (never auto-translated).
+    const AUTO_MSG_OUT: i64 = 4194303999;
+
+    /// Set the shared translation target to a fixed "en" so the auto-request tests are
+    /// deterministic regardless of the host locale.
+    fn set_translate_en(session: &mut TelegramSession) {
+        session.set_language_prefs(std::sync::Arc::new(LanguagePrefs {
+            translate_to: "en".to_string(),
+        }));
+    }
+    /// Deliver a successful `translateMessageText` reply for the exact in-flight request
+    /// (matching seq), returning false when nothing is in flight for that key.
+    fn deliver_translation_ok(
+        session: &mut TelegramSession,
+        chat_id: i64,
+        message_id: i64,
+        lang: &str,
+        text: &str,
+    ) -> bool {
+        let Some(&seq) = session
+            .pending_translate
+            .get(&(chat_id, message_id, lang.to_string()))
+        else {
+            return false;
+        };
+        session.apply(TgEvent::MessageTranslated {
+            chat_id,
+            message_id,
+            lang: lang.to_string(),
+            seq,
+            result: Ok(rich_text::FormattedText {
+                text: text.to_string(),
+                entities: Vec::new(),
+            }),
+        });
+        true
+    }
+    /// Deliver a failed `translateMessageText` reply for the exact in-flight request.
+    fn deliver_translation_fail(
+        session: &mut TelegramSession,
+        chat_id: i64,
+        message_id: i64,
+        lang: &str,
+    ) -> bool {
+        let Some(&seq) = session
+            .pending_translate
+            .get(&(chat_id, message_id, lang.to_string()))
+        else {
+            return false;
+        };
+        session.apply(TgEvent::MessageTranslated {
+            chat_id,
+            message_id,
+            lang: lang.to_string(),
+            seq,
+            result: Err("translate failed".to_string()),
+        });
+        true
+    }
+    /// How many `translateMessageText` requests for exactly this message were sent.
+    fn translate_count(handle: &FakeClient, chat_id: i64, message_id: i64) -> usize {
+        handle
+            .sent_bodies_of_type("translateMessageText")
+            .iter()
+            .filter(|b| {
+                b.get("chat_id").and_then(|v| v.as_i64()) == Some(chat_id)
+                    && b.get("message_id").and_then(|v| v.as_i64()) == Some(message_id)
+            })
+            .count()
+    }
+    /// Seed (and open) the chat-translation supergroup with realistic TDLib ids, establish
+    /// the identity and fix the translation language to "en".
+    fn setup_translate_supergroup(session: &mut TelegramSession, handle: &FakeClient) {
+        establish_identity(session, handle);
+        session.apply(group_chat_event(AUTO_CHAT));
+        session.open_chat(AUTO_CHAT);
+        set_translate_en(session);
+    }
+    /// Append an incoming text message to [`AUTO_CHAT`].
+    fn push_incoming(session: &mut TelegramSession, id: i64, text: &str) {
+        session.apply(TgEvent::NewMessage(text_message(
+            id, AUTO_CHAT, false, text,
+        )));
+    }
+    /// The opt-in notice is offered for a translatable chat with the toggle off, and the
+    /// Translate action arms the chat (and Dismiss suppresses the notice).
+    #[test]
+    fn translate_chat_notice_offered_and_armed() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        set_translate_en(&mut session);
+        session.apply(TgEvent::ChatIsTranslatable {
+            chat_id: 5,
+            is_translatable: true,
+        });
+        let text = render_collected_text(&mut session, |s, ui| s.chat_view_ui(ui));
+        assert!(
+            text.contains("Translate this chat to en?"),
+            "a translatable chat with the toggle off must offer the notice: {text}"
+        );
+        // The Translate action arms the chat and dismisses the notice.
+        session.enable_chat_translation(5);
+        assert!(session.translated_chats.contains(&5));
+        assert!(session.auto_translate_dismissed.contains(&5));
+        let after = render_collected_text(&mut session, |s, ui| s.chat_view_ui(ui));
+        assert!(
+            !after.contains("Translate this chat to en?"),
+            "an armed chat must not offer the notice: {after}"
+        );
+    }
+    /// The notice is hidden for a chat TDLib did not mark translatable, and for one that
+    /// was already dismissed.
+    #[test]
+    fn translate_chat_notice_hidden_for_non_translatable_or_dismissed() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        set_translate_en(&mut session);
+        let text = render_collected_text(&mut session, |s, ui| s.chat_view_ui(ui));
+        assert!(
+            !text.contains("Translate this chat to en?"),
+            "a non-translatable chat must not offer the notice: {text}"
+        );
+        session.apply(TgEvent::ChatIsTranslatable {
+            chat_id: 5,
+            is_translatable: true,
+        });
+        session.dismiss_chat_translation_notice(5);
+        let after = render_collected_text(&mut session, |s, ui| s.chat_view_ui(ui));
+        assert!(
+            !after.contains("Translate this chat to en?"),
+            "a dismissed chat must not offer the notice: {after}"
+        );
+    }
+    /// Auto-request an incoming text message but never an outgoing one.
+    #[test]
+    fn translate_chat_auto_requests_incoming_only() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_translate_supergroup(&mut session, &handle);
+        session.apply(TgEvent::NewMessage(text_message(
+            AUTO_MSG_OUT,
+            AUTO_CHAT,
+            true,
+            "sent",
+        )));
+        push_incoming(&mut session, AUTO_MSG_A, "hello");
+        session.enable_chat_translation(AUTO_CHAT);
+        let _ = render_collected_text(&mut session, |s, ui| s.chat_view_ui(ui));
+        assert_eq!(
+            translate_count(&handle, AUTO_CHAT, AUTO_MSG_A),
+            1,
+            "an incoming text message must be auto-requested"
+        );
+        assert_eq!(
+            translate_count(&handle, AUTO_CHAT, AUTO_MSG_OUT),
+            0,
+            "an outgoing message must not be auto-requested"
+        );
+    }
+    /// Auto-request skips an outgoing, an empty-text, and a privacy-masked body.
+    #[test]
+    fn translate_chat_auto_skips_outgoing_empty_and_masked() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_translate_supergroup(&mut session, &handle);
+        session.apply(TgEvent::NewMessage(text_message(
+            AUTO_MSG_OUT,
+            AUTO_CHAT,
+            true,
+            "sent",
+        )));
+        push_incoming(&mut session, AUTO_MSG_A, "");
+        push_incoming(&mut session, AUTO_MSG_B, "call +1 555 123 4567");
+        std::sync::Arc::make_mut(&mut session.privacy).streamer_mode = true;
+        session.enable_chat_translation(AUTO_CHAT);
+        let _ = render_collected_text(&mut session, |s, ui| s.chat_view_ui(ui));
+        assert_eq!(
+            translate_count(&handle, AUTO_CHAT, AUTO_MSG_OUT),
+            0,
+            "outgoing is skipped"
+        );
+        assert_eq!(
+            translate_count(&handle, AUTO_CHAT, AUTO_MSG_A),
+            0,
+            "empty text is skipped"
+        );
+        assert_eq!(
+            translate_count(&handle, AUTO_CHAT, AUTO_MSG_B),
+            0,
+            "a masked body is skipped"
+        );
+        assert_eq!(
+            translate_count(&handle, AUTO_CHAT, AUTO_MSG_C),
+            0,
+            "a masked body (unresolved) is skipped"
+        );
+        // A non-masked incoming message is requested.
+        std::sync::Arc::make_mut(&mut session.privacy).streamer_mode = false;
+        push_incoming(&mut session, 4196401153, "plain");
+        let _ = render_collected_text(&mut session, |s, ui| s.chat_view_ui(ui));
+        assert_eq!(
+            translate_count(&handle, AUTO_CHAT, 4196401153),
+            1,
+            "plain incoming text is requested"
+        );
+    }
+    /// At most four new auto requests are issued per rendered frame; the rest are deferred
+    /// to the next frame once the budget resets.
+    #[test]
+    fn translate_chat_respects_per_frame_budget() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_translate_supergroup(&mut session, &handle);
+        for (i, id) in [
+            AUTO_MSG_A, AUTO_MSG_B, AUTO_MSG_C, 4196401153, 4196401154, 4196401155,
+        ]
+        .iter()
+        .enumerate()
+        {
+            push_incoming(&mut session, *id, &format!("msg {i}"));
+        }
+        session.enable_chat_translation(AUTO_CHAT);
+        let _ = render_collected_text(&mut session, |s, ui| s.chat_view_ui(ui));
+        let first = handle.sent_bodies_of_type("translateMessageText").len();
+        assert_eq!(
+            first, 4,
+            "at most four auto requests may be issued per frame"
+        );
+        // The per-frame budget is not refilled mid-frame: a cap-hitting frame drains it to
+        // zero, and it is only reset at the start of the *next* timeline render.
+        assert_eq!(
+            session.auto_translate_budget, 0,
+            "a frame that hits the cap exhausts the per-frame budget"
+        );
+        let _ = render_collected_text(&mut session, |s, ui| s.chat_view_ui(ui));
+        let second = handle.sent_bodies_of_type("translateMessageText").len();
+        assert_eq!(second, 6, "the deferred requests land on the next frame");
+        // The reset to a fresh budget happened at the start of frame 2 (otherwise no further
+        // request could be issued); after it, frame 2 used the remaining two requests.
+        assert_eq!(
+            session.auto_translate_budget,
+            AUTO_TRANSLATE_PER_FRAME - 2,
+            "frame 2 resets the budget and then consumes only the deferred requests"
+        );
+    }
+    /// Auto must not request (and must not evict) when the in-flight lane is at its cap.
+    #[test]
+    fn translate_chat_never_evicts_pending() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_translate_supergroup(&mut session, &handle);
+        let cap = crate::telegram::translate::TRANSLATE_PENDING_CAP as i64;
+        for id in 0..cap {
+            session.request_translation(AUTO_CHAT, id, "en".to_string());
+        }
+        assert_eq!(
+            session.pending_translate.len(),
+            crate::telegram::translate::TRANSLATE_PENDING_CAP
+        );
+        push_incoming(&mut session, AUTO_MSG_A, "hello");
+        session.enable_chat_translation(AUTO_CHAT);
+        let _ = render_collected_text(&mut session, |s, ui| s.chat_view_ui(ui));
+        assert_eq!(
+            translate_count(&handle, AUTO_CHAT, AUTO_MSG_A),
+            0,
+            "auto must not request while the lane is at its cap"
+        );
+        assert_eq!(
+            session.pending_translate.len(),
+            crate::telegram::translate::TRANSLATE_PENDING_CAP,
+            "auto must not evict an in-flight request"
+        );
+    }
+    /// A failed auto request is not retried automatically (the cache Failed entry stops it),
+    /// and it stays un-retried even after the Failed cache entry is evicted, because the
+    /// message is already auto-owned.
+    #[test]
+    fn translate_chat_failed_not_auto_retried() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_translate_supergroup(&mut session, &handle);
+        push_incoming(&mut session, AUTO_MSG_A, "hello");
+        session.enable_chat_translation(AUTO_CHAT);
+        let _ = render_collected_text(&mut session, |s, ui| s.chat_view_ui(ui));
+        assert_eq!(translate_count(&handle, AUTO_CHAT, AUTO_MSG_A), 1);
+        assert!(deliver_translation_fail(
+            &mut session,
+            AUTO_CHAT,
+            AUTO_MSG_A,
+            "en"
+        ));
+        // A Failed entry blocks an automatic retry.
+        let _ = render_collected_text(&mut session, |s, ui| s.chat_view_ui(ui));
+        assert_eq!(
+            translate_count(&handle, AUTO_CHAT, AUTO_MSG_A),
+            1,
+            "a failed auto request must not be auto-retried"
+        );
+        // Item 3: even after the Failed cache entry is evicted (FIFO cap), the message remains
+        // auto-owned so it is never re-requested.
+        session
+            .translation_cache
+            .evict_message(AUTO_CHAT, AUTO_MSG_A);
+        assert!(
+            session
+                .translation_cache
+                .get(&TranslationKey::new(
+                    AUTO_CHAT,
+                    AUTO_MSG_A,
+                    "en".to_string()
+                ))
+                .is_none()
+        );
+        let _ = render_collected_text(&mut session, |s, ui| s.chat_view_ui(ui));
+        assert_eq!(
+            translate_count(&handle, AUTO_CHAT, AUTO_MSG_A),
+            1,
+            "an auto-attempted message must not be re-requested after its cache entry is evicted"
+        );
+    }
+    /// Three consecutive failed auto replies pause the auto lane and surface a banner.
+    #[test]
+    fn translate_chat_pauses_after_three_failures() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_translate_supergroup(&mut session, &handle);
+        session.enable_chat_translation(AUTO_CHAT);
+        for (id, text) in [
+            (AUTO_MSG_A, "one"),
+            (AUTO_MSG_B, "two"),
+            (AUTO_MSG_C, "three"),
+        ] {
+            push_incoming(&mut session, id, text);
+            let _ = render_collected_text(&mut session, |s, ui| s.chat_view_ui(ui));
+            assert!(deliver_translation_fail(&mut session, AUTO_CHAT, id, "en"));
+        }
+        assert!(
+            session.auto_translate_paused.contains(&AUTO_CHAT),
+            "a third consecutive failure must pause the auto lane"
+        );
+        let text = render_collected_text(&mut session, |s, ui| s.chat_view_ui(ui));
+        assert!(
+            text.contains("Chat translation unavailable"),
+            "a paused chat must show the banner: {text}"
+        );
+        // While paused, a new message is not auto-requested.
+        push_incoming(&mut session, 4196401153, "four");
+        let _ = render_collected_text(&mut session, |s, ui| s.chat_view_ui(ui));
+        assert_eq!(
+            translate_count(&handle, AUTO_CHAT, 4196401153),
+            0,
+            "a paused chat must not auto-request a new message"
+        );
+    }
+    /// The paused banner's Retry (or an explicit re-arm) re-enables the auto lane and resets
+    /// the failure counter; cached Failed entries stay Failed.
+    #[test]
+    fn translate_chat_retry_unpauses() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_translate_supergroup(&mut session, &handle);
+        session.enable_chat_translation(AUTO_CHAT);
+        for (id, text) in [
+            (AUTO_MSG_A, "one"),
+            (AUTO_MSG_B, "two"),
+            (AUTO_MSG_C, "three"),
+        ] {
+            push_incoming(&mut session, id, text);
+            let _ = render_collected_text(&mut session, |s, ui| s.chat_view_ui(ui));
+            assert!(deliver_translation_fail(&mut session, AUTO_CHAT, id, "en"));
+        }
+        assert!(session.auto_translate_paused.contains(&AUTO_CHAT));
+        // Explicit Retry re-arms the lane and resets the failure counter.
+        session.retry_paused_chat_translation(AUTO_CHAT);
+        assert!(!session.auto_translate_paused.contains(&AUTO_CHAT));
+        assert!(!session.auto_translate_failures.contains_key(&AUTO_CHAT));
+        // A new message now auto-requests again.
+        push_incoming(&mut session, 4196401153, "four");
+        let _ = render_collected_text(&mut session, |s, ui| s.chat_view_ui(ui));
+        assert_eq!(
+            translate_count(&handle, AUTO_CHAT, 4196401153),
+            1,
+            "Retry must re-arm auto-translation for new messages"
+        );
+        // Cached Failed entries stay Failed.
+        let key = TranslationKey::new(AUTO_CHAT, AUTO_MSG_A, "en".to_string());
+        assert!(matches!(
+            session.translation_cache.get(&key).map(|e| &e.state),
+            Some(TranslationState::Failed)
+        ));
+    }
+    /// Toggling off hides the chat's auto translations (rendering the source, hiding the
+    /// under-bubble line) while the cache is kept; toggling back on reuses the cached Done
+    /// entry without issuing a new request.
+    #[test]
+    fn translate_chat_off_shows_original_keeps_cache() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_translate_supergroup(&mut session, &handle);
+        push_incoming(&mut session, AUTO_MSG_A, "hola");
+        session.enable_chat_translation(AUTO_CHAT);
+        let _ = render_collected_text(&mut session, |s, ui| s.chat_view_ui(ui));
+        assert!(deliver_translation_ok(
+            &mut session,
+            AUTO_CHAT,
+            AUTO_MSG_A,
+            "en",
+            "hello"
+        ));
+        let shown = render_collected_text(&mut session, |s, ui| s.chat_view_ui(ui));
+        assert!(
+            shown.contains("hello"),
+            "auto translation shows while toggled on: {shown}"
+        );
+        assert!(
+            shown.contains("Translated to en"),
+            "auto line shows while toggled on: {shown}"
+        );
+        // Toggle off hides the auto translation and its under-bubble line, keeping the source.
+        session.disable_chat_translation(AUTO_CHAT);
+        let hidden = render_collected_text(&mut session, |s, ui| s.chat_view_ui(ui));
+        assert!(
+            hidden.contains("hola"),
+            "the source text renders while toggled off: {hidden}"
+        );
+        assert!(
+            !hidden.contains("hello"),
+            "auto translation hidden while toggled off: {hidden}"
+        );
+        assert!(
+            !hidden.contains("Translated to en"),
+            "auto line hidden while toggled off: {hidden}"
+        );
+        // Toggle back on reuses the cached Done entry - no new request.
+        session.enable_chat_translation(AUTO_CHAT);
+        let restored = render_collected_text(&mut session, |s, ui| s.chat_view_ui(ui));
+        assert!(
+            restored.contains("hello"),
+            "toggle-on reuses the cached translation: {restored}"
+        );
+        assert_eq!(
+            translate_count(&handle, AUTO_CHAT, AUTO_MSG_A),
+            1,
+            "re-enabling must not issue a new request for a cached message"
+        );
+    }
+    /// The header toggle glyph is shown for a normal chat and hidden in a secret chat.
+    #[test]
+    fn translate_chat_toggle_hidden_in_secret_chat() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_translate_supergroup(&mut session, &handle);
+        // A normal (non-secret) chat shows the toggle glyph.
+        let normal = render_collected_text(&mut session, |s, ui| s.chat_view_ui(ui));
+        assert!(
+            normal.contains(crate::ui::toolbar::glyph::TRANSLATE),
+            "the Translate toggle glyph must be present for a non-secret chat: {normal:?}"
+        );
+        // Switching to a secret chat hides the toggle glyph.
+        session.apply(secret_chat(9, 42, 9));
+        session.open_chat(9);
+        session.apply(TgEvent::NewMessage(text_message(100, 9, false, "secret")));
+        let secret = render_collected_text(&mut session, |s, ui| s.chat_view_ui(ui));
+        assert!(
+            !secret.contains(crate::ui::toolbar::glyph::TRANSLATE),
+            "the Translate toggle glyph must be absent for a secret chat: {secret:?}"
+        );
+    }
+    /// The Translate menu item is offered for a normal chat and hidden in a secret chat.
+    #[test]
+    fn translate_menu_hidden_in_secret_chat() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_translate_supergroup(&mut session, &handle);
+        let msg = text_message(AUTO_MSG_A, AUTO_CHAT, false, "hello");
+        let normal = render_collected_text(&mut session, |s, ui| {
+            let mut action = None;
+            let mut save = None;
+            s.context_menu_items(ui, &msg, &mut action, &mut save, true);
+        });
+        assert!(
+            normal.contains("Translate"),
+            "the Translate menu item must be offered for a non-secret chat: {normal}"
+        );
+        // A secret chat hides the item.
+        session.apply(secret_chat(9, 42, 9));
+        session.open_chat(9);
+        session.apply(TgEvent::NewMessage(text_message(100, 9, false, "secret")));
+        let secret_msg = text_message(100, 9, false, "secret");
+        let secret = render_collected_text(&mut session, |s, ui| {
+            let mut action = None;
+            let mut save = None;
+            s.context_menu_items(ui, &secret_msg, &mut action, &mut save, true);
+        });
+        assert!(
+            !secret.contains("Translate"),
+            "the Translate menu item must be hidden in a secret chat: {secret}"
+        );
+    }
+    /// The session-only translation toggles and ownership markers are cleared on an
+    /// auth/epoch reset (the same sites that clear `message_details`).
+    #[test]
+    fn translated_chats_cleared_on_auth_reset() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_translate_supergroup(&mut session, &handle);
+        session.enable_chat_translation(AUTO_CHAT);
+        assert!(session.translated_chats.contains(&AUTO_CHAT));
+        // A transition out of Ready invalidates the identity and must clear the per-chat
+        // translation state (session-only, like message_details).
+        session.apply(TgEvent::auth(AuthState::Closed));
+        assert!(
+            session.translated_chats.is_empty(),
+            "auth reset must clear the per-chat translation toggles"
+        );
+        assert!(
+            session.auto_translated.is_empty(),
+            "auth reset must clear the auto-ownership markers"
+        );
+        assert!(session.auto_translated_order.is_empty());
+    }
     /// A privacy-masked bubble body (streamer phone masking) is never translated: the
     /// "Translate" menu item is hidden for the message, and the masked original is kept.
     #[test]
@@ -46845,6 +47710,7 @@ mod tests {
         // A basic group: local-only revoke=false is implicitly global there, so only
         // "Delete for everyone" is offered even when the server permits a self-delete.
         session.apply(TgEvent::Chat(ChatUpdate::Full(ChatInfo {
+            is_translatable: false,
             id: 20,
             title: "Group".to_string(),
             unread_count: 0,
@@ -49799,6 +50665,7 @@ mod tests {
         let mut session = TelegramSession::new(Box::new(fake), &config_in(&dir));
         // Private chat with a main-list order and a regular peer: visible.
         session.apply(TgEvent::Chat(ChatUpdate::Full(ChatInfo {
+            is_translatable: false,
             id: 1,
             title: "Alex".to_string(),
             unread_count: 0,
@@ -49955,6 +50822,7 @@ mod tests {
         let fake = FakeClient::new();
         let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
         let chat = ChatInfo {
+            is_translatable: false,
             id: 777000123,
             title: "Alex".to_string(),
             unread_count: 7,
@@ -50298,6 +51166,7 @@ mod tests {
         let session = TelegramSession::new(Box::new(fake), &dummy_config());
         // Telegram service account (777000) redacts the raw service text.
         let service = ChatInfo {
+            is_translatable: false,
             id: 1,
             title: "Telegram".to_string(),
             unread_count: 0,
@@ -50317,6 +51186,7 @@ mod tests {
         };
         assert_eq!(session.chat_preview(&service), "Notification");
         let media = ChatInfo {
+            is_translatable: false,
             id: 2,
             title: "G".to_string(),
             unread_count: 0,
@@ -50344,6 +51214,7 @@ mod tests {
         establish_identity(&mut session, &handle);
         // A basic group with one known sender.
         session.apply(TgEvent::Chat(ChatUpdate::Full(ChatInfo {
+            is_translatable: false,
             id: 20,
             title: "Group".to_string(),
             unread_count: 0,
@@ -50884,6 +51755,7 @@ mod tests {
     // stale-reply isolation.
     fn channel_chat(id: i64) -> TgEvent {
         TgEvent::Chat(ChatUpdate::Full(ChatInfo {
+            is_translatable: false,
             id,
             title: "Channel".to_string(),
             unread_count: 0,
@@ -52283,6 +53155,7 @@ mod tests {
     /// A `ChatInfo` for a (non-channel) supergroup chat used by the forum tests.
     fn forum_chat_info(chat_id: i64) -> TgEvent {
         TgEvent::Chat(ChatUpdate::Full(ChatInfo {
+            is_translatable: false,
             id: chat_id,
             title: "Forum".to_string(),
             unread_count: 0,
@@ -53468,6 +54341,7 @@ mod tests {
         let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
         let chat = |id: i64, unread: i64| {
             TgEvent::Chat(ChatUpdate::Full(ChatInfo {
+                is_translatable: false,
                 id,
                 title: "Chat".to_string(),
                 unread_count: unread,
@@ -53950,6 +54824,7 @@ mod tests {
         );
         // Group incoming sender name also resolves through the alias.
         session.apply(TgEvent::Chat(ChatUpdate::Full(ChatInfo {
+            is_translatable: false,
             id: 30,
             title: "Group".to_string(),
             unread_count: 0,
@@ -54384,6 +55259,7 @@ mod tests {
         prefs.set_alias(slot, 5, Some("Bobby"));
         session.set_privacy(std::sync::Arc::new(prefs));
         session.apply(TgEvent::Chat(ChatUpdate::Full(ChatInfo {
+            is_translatable: false,
             id: 30,
             title: "Group".to_string(),
             unread_count: 0,
@@ -54967,6 +55843,7 @@ mod tests {
     /// denied, so only voice is available - exercising the SEND_SWITCHES union edge case).
     fn voice_chat(id: i64, user_id: i64) -> TgEvent {
         TgEvent::Chat(ChatUpdate::Full(ChatInfo {
+            is_translatable: false,
             id,
             title: "Alex".to_string(),
             unread_count: 0,
@@ -55437,6 +56314,7 @@ mod tests {
     /// where the chat is writable only through the video-note flag).
     fn video_chat(id: i64, user_id: i64) -> TgEvent {
         TgEvent::Chat(ChatUpdate::Full(ChatInfo {
+            is_translatable: false,
             id,
             title: "Alex".to_string(),
             unread_count: 0,
@@ -58486,6 +59364,7 @@ mod tests {
             None
         };
         TgEvent::Chat(ChatUpdate::Full(ChatInfo {
+            is_translatable: false,
             id: chat_id,
             title: "Group".to_string(),
             unread_count: 0,
