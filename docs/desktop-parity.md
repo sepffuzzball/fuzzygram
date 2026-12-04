@@ -109,6 +109,9 @@ Use the [native test matrix](tdlib-testing.md) to record results by platform.
 - **Mute:** Mute for a finite duration, then restore the default. Verify that
   message preview, sound, and other unrelated notification settings don't
   change. Test a failed request and a chat switch during the settings lookup.
+  Per-chat toggles, per-scope defaults, an exceptions list (Reset, Refresh,
+  "No exceptions") and a confirmed Reset all are implemented; the Mute flows
+  above are to be verified against the reference client.
 - **Contact profile:** Open a regular user's profile and compare the display
   name, public username, and bio where visible. Switch chats during the lookup
   and verify the old profile doesn't appear in the new chat.
@@ -126,6 +129,22 @@ Use the [native test matrix](tdlib-testing.md) to record results by platform.
   and web links, tray and dock behavior, screen readers, IME, scaling, and
   reduced motion. Test Windows and Arch Linux (including Wayland) first, then
   validate the supported packages on other Linux distributions and macOS.
+
+### Notifications and desktop integration
+
+The notification batch is implemented on `main` and is user-facing: toasts are
+decided and dispatched on a background service (so they also arrive while the
+window is hidden or minimized), driven by the TDLib notification API, with Open,
+Mark as read and Reply actions (Reply only as an inline reply where the daemon
+advertises `inline-reply`; otherwise it opens the chat with the composer focused).
+Signals are accepted only from `org.freedesktop.Notifications`. Unread mention
+and reaction counts carry jump buttons and mark-all-read for a chat and a forum
+topic. Per-chat toggles, per-scope defaults, an exceptions list (Reset,
+Refresh, "No exceptions") and a confirmed Reset all are implemented. A
+mute-aware count (unmuted chats only) is surfaced in the window title, the Unity
+LauncherEntry taskbar badge and the tray icon/tooltip; the setting off clears all
+three. The above notifications and tray/dock scenarios are now to be verified
+against the reference client.
 
 Record each capability as **unverified**, **implemented**, **verified**, or
 **blocked** with a reason. For verification, record the build and platform,

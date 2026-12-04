@@ -15,7 +15,7 @@ Fuzzygram. Do not count an upstream implementation or a local mock as verified.
 | `HIST` | 10 | Retention and access review; no bypass of self-destruct |
 | `FILTER` | 12 | Local filtering, link rules and keyword alerts |
 | `PRIV` | 13 | Local privacy and device tools; defer sponsor suppression, review protected content separately |
-| `APPEAR` | 15 | Appearance, presentation, notifications and typography |
+| `APPEAR` | 15 | Appearance, presentation, notifications and typography; the notification batch is implemented (see "Notifications and desktop integration") |
 | `CHATS` | 18 | Chat list, folders, navigation, search and management |
 | `MSG` | 15 | Message rendering, details, and related actions |
 | `COMPOSE` | 13 | Composer, shortcuts, and send options |
@@ -88,5 +88,28 @@ hidden.
   participants, mute; own camera and participant video tiles (at most 4 camera
   tiles plus 1 screen tile, 8 video endpoints); screen sharing in group video
   chats.
+
+## Notifications and desktop integration
+
+The following `APPEAR`-family behaviors are implemented on `main` and are
+user-facing. They remain **unverified** until covered by an acceptance scenario
+against a reference client (see the [desktop checklist](desktop-parity.md)).
+
+- **Background notification service:** toasts are decided and dispatched on a
+  background service, so they also arrive while the window is hidden or
+  minimized; reading the chat elsewhere closes the toast.
+- **Toast actions:** Open, Mark as read and Reply (inline only where the daemon
+  advertises `inline-reply`; otherwise Reply opens the chat with the composer
+  focused), with a spoofing guard that accepts only signals from
+  `org.freedesktop.Notifications`.
+- **Mention/reaction counts and jump:** unread mention and reaction badges, jump
+  buttons, and mark-all-read for a chat and a forum topic.
+- **Per-chat and scope notification settings:** per-chat toggles, per-scope
+  defaults, an exceptions list (Reset, Refresh, "No exceptions") and a confirmed
+  Reset all.
+- **Keyword alert:** a keyword alert in a muted chat toasts exactly once.
+- **Unread badge:** a mute-aware count (unmuted chats only) in the window title,
+  the Unity LauncherEntry taskbar badge and the tray icon/tooltip; turning the
+  setting off clears all three.
 
 [matrix]: https://github.com/eltavine/SereinGram/blob/f4c2cfe2af865c08f8f4e6e82d282ca0b65a3c12/docs/serein/features.md

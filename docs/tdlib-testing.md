@@ -617,3 +617,73 @@ admin and another is not.
   confirm nothing changes on another device; restore from Hidden.
 - Scroll: scroll up in a chat, open another, come back and confirm the
   position is kept; restart and confirm it starts at the bottom.
+
+## Notifications and desktop integration
+
+This batch is implemented on `main` and is user-facing; record the Fuzzygram
+build, TDLib revision, Telegram Desktop version, OS and session type, and the
+observed result for each scenario. Use disposable text and omit phone numbers,
+codes, credentials, and session paths from anything shared. The notification-api
+options (`notification_group_count_max` and `notification_group_size_max`) are
+set at startup, so toasts come from TDLib's notification API rather than from
+incoming-message heuristics.
+
+- **Notification API enabled at startup:** open a new session and confirm the
+  `notification_group_count_max` (25) and `notification_group_size_max` (10)
+  options are set before any message arrives, so the notification API is the
+  authoritative source.
+- **Unfocus and minimization:** send a message from the second device to an
+  unmuted chat in Fuzzygram while the Fuzzygram window is unfocused, then
+  minimized. Confirm a toast appears in both cases. Confirm no toast appears for
+  a message to the currently open, focused chat.
+- **Removed elsewhere:** read the chat (or the message) from the second device or
+  Telegram Desktop and confirm Fuzzygram closes the corresponding toast.
+- **Toast actions:** on the toast, confirm **Open** raises and focuses Fuzzygram
+  and opens that chat, and **Mark as read** clears the chat unread state. For
+  **Reply**, confirm an inline reply field on a daemon that advertises
+  `inline-reply` (KDE Plasma; SwayNC reported); elsewhere confirm **Reply** opens
+  the chat with the composer focused and does not send on its own.
+- **Spoofing guard:** confirm that a signal from a process other than
+  `org.freedesktop.Notifications` does not trigger a toast action (only
+  well-known-name signals are accepted), so a guessable action cannot be
+  spoofed.
+- **Keyword alert in a muted chat:** add a keyword rule for a word, mute the
+  chat, and send that word from the second device. Confirm exactly one toast
+  appears (no duplicate), and that a non-matching message in the muted chat stays
+  silent.
+- **Unread mentions/reactions:** confirm the unread mention and reaction counts
+  appear as badges, that the jump buttons go to the oldest unread mention or
+  reaction, and that mark-all-read works both from the chat context menu and from
+  a forum topic context menu. A mark-all-read must never be optimistic: it clears
+  only after the server replies.
+- **Per-chat and scope settings:** toggle a per-chat notification setting and a
+  per-scope default, then confirm the exceptions list reflects them. In the
+  exceptions list, confirm the per-row **Reset**, the **Refresh** control, and
+  that an all-default scope shows **"No exceptions"**. Confirm **Reset all
+  notification settings** asks for confirmation and that cancelling leaves the
+  settings unchanged.
+- **Unread badge:** with the badge enabled, confirm the window title shows
+  "(N) fuzzygram" (capped at "99+"), that the Unity LauncherEntry badge appears
+  on a KDE or Ubuntu dock, and that the tray icon shows the count and tooltip.
+  Confirm muted chats and muted accounts are excluded from the count, and that
+  disabling the setting clears the title, launcher and tray badge at once.
+  A hidden-window lag on some Wayland setups is a known limitation.
+
+### Automated filters
+
+The batch is covered by these automated test filters (each run separately):
+
+```bash
+cargo test --locked --features desktop notify
+cargo test --locked --features desktop notification
+cargo test --locked --features desktop toast_action
+cargo test --locked --features desktop parse_signal
+cargo test --locked --features desktop unread
+cargo test --locked --features desktop jump
+cargo test --locked --features desktop scope
+cargo test --locked --features desktop exception
+cargo test --locked --features desktop chat_mute
+cargo test --locked --features desktop badge
+cargo test --locked --features desktop launcher
+cargo test --locked --features desktop tray
+```

@@ -241,6 +241,43 @@ The following surfaces are implemented on `main` and are user-facing:
 - The voice note preview shows duration + waveform + Send/Discard only; it has
   no playback and no retry. Story captions are plain text.
 
+## Shipped: notifications and desktop integration
+
+Notifications and desktop integration are implemented on `main` and are
+user-facing. Toasts are decided and dispatched on a background service, so they
+also arrive while the window is hidden or minimized. The single count surfaced
+in the window title, taskbar launcher and tray badge reflects only unmuted chats.
+
+- **N0 Background service:** notification decisions and dispatch run on a
+  background service, so toasts arrive while the window is hidden or minimized.
+- **N1 TDLib notification API:** toasts are driven from the TDLib notification API
+  (`notification_group_count_max` and `notification_group_size_max` are enabled at
+  startup); reading the chat elsewhere closes the toast.
+- **N2 Toast actions:** Open, Mark as read and Reply (inline only where the daemon
+  advertises `inline-reply`; otherwise Reply opens the chat with the composer
+  focused), guarded so only signals from `org.freedesktop.Notifications` are
+  accepted.
+- **N3 Mention/reaction counts:** unread mention and reaction counts, jump
+  buttons, and mark-all-read for a chat and a forum topic.
+- **N4 Notification controls:** per-chat toggles, per-scope defaults, an
+  exceptions list (Reset, Refresh, "No exceptions") and a confirmed Reset all.
+- **N5 Unread badge:** a mute-aware count (unmuted chats only) in the window title
+  "(N) fuzzygram" (capped at "99+"), the Unity LauncherEntry taskbar badge and the
+  tray icon/tooltip; the setting off clears all three.
+
+### Deferred
+
+- **Custom notification sounds:** uploading custom notification sounds (the TDLib
+  saved-sounds API) is out of scope; the local per-account sound (none, chime,
+  ping, pop) is unchanged.
+- **Hidden-window refresh:** the unread badge refreshes on the next UI frame, so
+  a hidden window on some Wayland setups may lag.
+- **Raising the window from a notification (Wayland):** best effort; there is no
+  xdg-activation token for an already open window in winit 0.30.
+- **Inline reply capability:** used only where the daemon advertises
+  `inline-reply` (KDE Plasma; SwayNC reported). Elsewhere Reply opens the chat
+  with the composer focused.
+
 [desktop]: https://github.com/telegramdesktop/tdesktop/releases/tag/v7.4.6
 [desktop-deps]: https://github.com/telegramdesktop/tdesktop/blob/v7.4.6/.gitmodules
 [serein]: https://github.com/eltavine/SereinGram/blob/f4c2cfe2af865c08f8f4e6e82d282ca0b65a3c12/docs/serein/features.md
