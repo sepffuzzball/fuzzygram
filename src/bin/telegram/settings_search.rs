@@ -133,6 +133,14 @@ const KW_DRAFT_TRANSLATE_LANG: &[&str] = &[
     "composer",
     "draft translation",
 ];
+const KW_CHINESE_CONVERT: &[&str] = &[
+    "chinese",
+    "simplified",
+    "traditional",
+    "convert",
+    "han",
+    "opencc",
+];
 const KW_LOG_OUT: &[&str] = &["sign out", "logout", "session", "exit"];
 const KW_ACTIVE_SESSIONS: &[&str] = &["devices", "session", "terminate", "other devices"];
 const KW_PROXY_LIST: &[&str] = &["proxy", "server", "socks", "http", "mtproto", "add"];
@@ -285,7 +293,7 @@ const KW_MESSAGE_MENU: &[&str] = &[
 ///
 /// The host renders each row by `id`; nothing here depends on how the row is
 /// actually implemented.
-pub static ENTRIES: [SettingEntry; 60] = [
+pub static ENTRIES: [SettingEntry; 61] = [
     // ------------------------------------------------------------- Appearance
     SettingEntry {
         id: "theme",
@@ -500,6 +508,12 @@ pub static ENTRIES: [SettingEntry; 60] = [
         section: SettingsSection::Language,
         title: "Translate my drafts to",
         keywords: KW_DRAFT_TRANSLATE_LANG,
+    },
+    SettingEntry {
+        id: "chinese_convert",
+        section: SettingsSection::Language,
+        title: "Chinese conversion",
+        keywords: KW_CHINESE_CONVERT,
     },
     // --------------------------------------------------- Privacy & security
     SettingEntry {
@@ -1000,7 +1014,7 @@ mod tests {
         // The Media section is part of the canonical set and the catalog grew by 5.
         assert!(SettingsSection::ALL.contains(&SettingsSection::Media));
         assert_eq!(SettingsSection::ALL.len(), 10);
-        assert_eq!(ENTRIES.len(), 60);
+        assert_eq!(ENTRIES.len(), 61);
     }
 
     #[test]

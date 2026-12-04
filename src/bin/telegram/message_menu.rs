@@ -33,11 +33,12 @@ pub enum MenuItemId {
     Details,
     Translate,
     SelectText,
+    ConvertChinese,
 }
 
 impl MenuItemId {
     /// All arrangeable items, in default order.
-    pub const ALL: [MenuItemId; 14] = [
+    pub const ALL: [MenuItemId; 15] = [
         MenuItemId::Reply,
         MenuItemId::React,
         MenuItemId::CopyText,
@@ -52,6 +53,7 @@ impl MenuItemId {
         MenuItemId::Details,
         MenuItemId::Translate,
         MenuItemId::SelectText,
+        MenuItemId::ConvertChinese,
     ];
 
     /// The stable string id used for persistence (never changes).
@@ -72,6 +74,7 @@ impl MenuItemId {
             MenuItemId::Details => "details",
             MenuItemId::Translate => "translate",
             MenuItemId::SelectText => "select_text",
+            MenuItemId::ConvertChinese => "convert_chinese",
         }
     }
 
@@ -99,6 +102,7 @@ impl MenuItemId {
             MenuItemId::Details => "Message details",
             MenuItemId::Translate => "Translate",
             MenuItemId::SelectText => "Select text",
+            MenuItemId::ConvertChinese => "Convert Chinese",
         }
     }
 }
@@ -108,7 +112,7 @@ impl MenuItemId {
 /// appended (existing persisted orders that lack them get them appended by
 /// [`ordered_ids`]).
 #[must_use]
-pub const fn default_order() -> [MenuItemId; 14] {
+pub const fn default_order() -> [MenuItemId; 15] {
     MenuItemId::ALL
 }
 
@@ -208,6 +212,7 @@ mod tests {
                 "details",
                 "translate",
                 "select_text",
+                "convert_chinese",
             ]
         );
     }
@@ -269,6 +274,7 @@ mod tests {
                 MenuItemId::Select,
                 MenuItemId::Translate,
                 MenuItemId::SelectText,
+                MenuItemId::ConvertChinese,
             ]
         );
     }
@@ -332,10 +338,9 @@ mod tests {
         );
     }
 
-    /// A persisted order written before `translate`/`select_text` existed must still
-    /// include the new items: `ordered_ids`/`effective_order` append missing items
-    /// (visible by default), so an old saved order never silently drops the new
-    /// affordances.
+    /// A persisted order written before `translate`/`select_text`/`convert_chinese` existed
+    /// must still include the new items: `ordered_ids`/`effective_order` append missing items
+    /// (visible by default), so an old saved order never silently drops the new affordances.
     #[test]
     fn effective_order_includes_translate_for_old_saved_order() {
         let prefs = prefs_with_menu(vec![MenuItemPref {
@@ -346,7 +351,7 @@ mod tests {
         assert!(eff.contains(&MenuItemId::Reply));
         assert!(eff.contains(&MenuItemId::Translate));
         // The new items are appended after the historical default-order items.
-        assert_eq!(*eff.last().unwrap(), MenuItemId::SelectText);
+        assert_eq!(*eff.last().unwrap(), MenuItemId::ConvertChinese);
         assert!(ordered_ids(&prefs).contains(&MenuItemId::Translate));
         assert!(ordered_ids(&prefs).contains(&MenuItemId::SelectText));
     }
@@ -363,7 +368,24 @@ mod tests {
         let eff = effective_order(&prefs);
         assert!(eff.contains(&MenuItemId::SelectText));
         // The new item is appended after the historical default-order items.
-        assert_eq!(*eff.last().unwrap(), MenuItemId::SelectText);
+        assert_eq!(*eff.last().unwrap(), MenuItemId::ConvertChinese);
         assert!(ordered_ids(&prefs).contains(&MenuItemId::SelectText));
+        assert!(ordered_ids(&prefs).contains(&MenuItemId::ConvertChinese));
+    }
+
+    /// A persisted order written before `convert_chinese` existed must still include
+    /// the new item: `ordered_ids`/`effective_order` append it (visible by default),
+    /// so an old saved order never silently drops the conversion affordance.
+    #[test]
+    fn effective_order_includes_convert_chinese_for_old_saved_order() {
+        let prefs = prefs_with_menu(vec![MenuItemPref {
+            id: "reply".to_string(),
+            visible: true,
+        }]);
+        let eff = effective_order(&prefs);
+        assert!(eff.contains(&MenuItemId::ConvertChinese));
+        // The new item is appended after the historical default-order items.
+        assert_eq!(*eff.last().unwrap(), MenuItemId::ConvertChinese);
+        assert!(ordered_ids(&prefs).contains(&MenuItemId::ConvertChinese));
     }
 }

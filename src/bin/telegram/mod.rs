@@ -200,6 +200,8 @@ pub mod notify_service;
 pub mod ntgcalls;
 /// Fail-closed safety check + launch for the Downloads "Open file" action.
 mod open_file;
+/// Simplified/Traditional Chinese conversion via the system `opencc` binary.
+pub mod opencc;
 /// Bounded, typed **write** coordinator for the account's installed regular sticker
 /// packs (install / archive / uninstall / reorder / archived list / pack preview).
 /// Emits correlated `changeStickerSet`, `reorderInstalledStickerSets`,

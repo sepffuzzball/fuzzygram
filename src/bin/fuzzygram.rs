@@ -3910,6 +3910,30 @@ impl TelegramApp {
             }
             ui.add_space(6.0);
         }
+        if self.settings_nav.entry_visible("chinese_convert") {
+            ui.label(egui::RichText::new("Chinese conversion").strong());
+            ui.weak("Convert Simplified/Traditional Chinese text with the system opencc.");
+            let opencc_missing = self
+                .sessions
+                .get(&self.registry.active())
+                .map(|s| s.opencc_availability() == telegram::opencc::Availability::Missing)
+                .unwrap_or(false);
+            if opencc_missing {
+                ui.weak("opencc not found");
+            }
+            let mut current = self.language_prefs.chinese_convert.clone();
+            egui::ComboBox::from_id_salt("chinese-convert")
+                .selected_text(telegram::opencc::opencc_config_label(&current))
+                .show_ui(ui, |ui| {
+                    for (id, label) in telegram::opencc::OPENCC_CONFIGS {
+                        ui.selectable_value(&mut current, (*id).to_string(), *label);
+                    }
+                });
+            if current != self.language_prefs.chinese_convert {
+                Arc::make_mut(&mut self.language_prefs).chinese_convert = current;
+            }
+            ui.add_space(6.0);
+        }
     }
 
     /// Notification scope (account-level default) sections: per-scope preview / sound /
@@ -5674,6 +5698,11 @@ impl eframe::App for TelegramApp {
         // Drain every connected account first so the switcher badges and the active
         // chat view are never stale, and so background accounts keep correlating.
         self.poll_accounts();
+        // Install the egui context on every session so a background opencc conversion
+        // can wake the UI once its result lands (results must appear without input).
+        for session in self.sessions.values_mut() {
+            session.set_opencc_wake(ctx.clone());
+        }
         // Advance proxy auto-switch and surface proxy settings if a proxy/socks
         // link was just staged.
         self.tick_proxy_all();

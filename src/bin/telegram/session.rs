@@ -66,6 +66,10 @@ use crate::telegram::model::{
 };
 use crate::telegram::msg_time;
 use crate::telegram::ntgcalls;
+use crate::telegram::opencc::{
+    Availability, CONVERT_CACHE_CAP, ConvertCache, ConvertEntry, ConvertJob, ConvertKey,
+    ConvertOutcome, ConvertState, OpenccService,
+};
 use crate::telegram::pack_transfer::{self, PackTransferCoordinator};
 use crate::telegram::packs_write::{self, PacksWriteCoordinator};
 use crate::telegram::photo_pick::{PhotoPick, PhotoPickResult, PhotoStatus};
@@ -2455,8 +2459,39 @@ enum DraftTranslateStatus {
     Failed,
 }
 
-/// An armed one-click undo for a composer-draft translation. Restoring it puts
-/// the exact original text back; any edit to the translated text clears it.
+/// The in-flight state of a composer-draft Chinese-conversion request (a locally
+/// scheduled `opencc` job). Accepting a result requires an exact match against
+/// every field, so a result for a superseded request, another chat, or another
+/// topic is dropped.
+#[derive(Debug, Clone)]
+struct DraftConvert {
+    /// The chat the draft lives in.
+    chat_id: i64,
+    /// The forum topic the draft lives in (`None` for the ordinary composer).
+    topic: Option<i32>,
+    /// The session-unique correlation sequence for the in-flight request.
+    seq: u64,
+    /// The exact composer/forum draft text at click time. A result is only
+    /// applied while the active composer still equals this string exactly.
+    sent: String,
+    /// The composer surface that owns the draft.
+    composer: DraftComposer,
+    /// The allowlisted conversion id (e.g. `"s2t"`).
+    config: String,
+}
+
+/// What an armed draft undo restores (label and action differ by kind).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DraftUndoKind {
+    /// A `translateText` draft translation ("Translated to <code>").
+    Translate,
+    /// A local Chinese conversion ("Converted (<id>)").
+    Convert,
+}
+
+/// An armed one-click undo for a composer-draft translation or conversion.
+/// Restoring it puts the exact original text back; any edit to the translated
+/// text clears it.
 #[derive(Debug, Clone)]
 struct DraftUndo {
     /// The chat the draft lives in.
@@ -2465,12 +2500,35 @@ struct DraftUndo {
     topic: Option<i32>,
     /// The composer surface that owns the draft.
     composer: DraftComposer,
-    /// The target language code the translation used (never logged as an id).
+    /// The kind of draft operation (drives the undo label).
+    kind: DraftUndoKind,
+    /// The target language code / conversion id the operation used (never logged
+    /// as an arbitrary id).
     lang: String,
-    /// The exact text before translation.
+    /// The exact text before translation/conversion.
     original: String,
-    /// The exact text after translation.
+    /// The exact text after translation/conversion.
     translated: String,
+}
+
+/// The routing target for an in-flight `opencc` conversion, keyed by the
+/// session-monotonic correlation seq so a result can be matched back.
+#[derive(Debug, Clone)]
+enum ConvertInflight {
+    /// A message-body conversion: the result updates the per-message cache.
+    Message {
+        chat_id: i64,
+        message_id: i64,
+        config: String,
+    },
+    /// A composer-draft conversion: the result replaces the draft and arms undo.
+    Draft {
+        chat_id: i64,
+        topic: Option<i32>,
+        composer: DraftComposer,
+        sent: String,
+        config: String,
+    },
 }
 
 /// A deferred action collected from the "Aa" composer format menu. The menu is a
@@ -2481,6 +2539,8 @@ enum ComposerMenuAction {
     ToggleFormatToolbar(bool),
     /// Fire a draft-translate request for the active composer.
     RequestDraftTranslation,
+    /// Fire a Simplified/Traditional Chinese conversion of the active composer draft.
+    ConvertDraft,
 }
 
 /// A screenshot request that is correlated with an in-flight
@@ -3580,6 +3640,24 @@ pub struct TelegramSession {
     /// Cleared each speech-result render.
     #[cfg(test)]
     speech_render_text: Option<String>,
+    /// The shared Simplified/Traditional Chinese conversion service. One worker
+    /// thread runs `opencc` off the UI thread; results are drained each frame.
+    opencc: OpenccService,
+    /// Bounded per-session conversion cache (one entry per message+config).
+    convert_cache: ConvertCache,
+    /// Session-wide monotonic sequence for conversion jobs. Never reset, so a result
+    /// for a superseded request can never be mistaken for a newer one.
+    convert_seq: u64,
+    /// In-flight conversion jobs keyed by their correlation seq, so a channel result
+    /// can be routed to the message cache or the composer draft.
+    convert_inflight: HashMap<u64, ConvertInflight>,
+    /// The in-flight composer-draft `opencc` conversion request, if any.
+    draft_convert: Option<DraftConvert>,
+    /// Rect of the last-rendered "Show original"/"Show conversion" toggle in the
+    /// conversion line, recorded so a headless test can click it deterministically.
+    /// Cleared each conversion-line render.
+    #[cfg(test)]
+    convert_original_rect: Option<egui::Rect>,
     /// Per-frame `(chat_id, message_id) -> on-screen bubble rect` map recorded while
     /// rendering the timeline, used by the selection-bar "Screenshot" action to crop
     /// the window capture to the selected messages. Cleared at the start of every
@@ -4257,6 +4335,11 @@ impl TelegramSession {
             draft_translate: None,
             draft_translate_seq: 0,
             draft_undo: None,
+            opencc: OpenccService::new(),
+            convert_cache: ConvertCache::with_cap(CONVERT_CACHE_CAP),
+            convert_seq: 0,
+            convert_inflight: HashMap::new(),
+            draft_convert: None,
             speech_tracker: SpeechTracker::with_caps(
                 SPEECH_INFLIGHT_CAP,
                 SPEECH_FAILED_CAP,
@@ -4271,6 +4354,8 @@ impl TelegramSession {
             speech_button_label: None,
             #[cfg(test)]
             speech_render_text: None,
+            #[cfg(test)]
+            convert_original_rect: None,
             screenshot_bubble_rects: HashMap::new(),
             screenshot_clip: None,
             screenshot_pending: None,
@@ -5716,6 +5801,10 @@ impl TelegramSession {
         self.poll_chat_export(now);
         self.poll_pack_transfer(now);
         self.poll_open_note();
+        // Drain any completed `opencc` conversion (message-body or composer-draft) so its
+        // result lands without waiting for user input. The worker wakes the UI only when a
+        // result arrives; this poll never requests a per-frame repaint.
+        self.on_opencc_results();
         // Sponsored rosters may be requested for eligible channel/bot chats each
         // frame (so they can become displayable without being opened first), and
         // the controller's correlated fetch/action deadlines must be advanced.
@@ -6091,6 +6180,7 @@ impl TelegramSession {
             self.message_details = None;
             self.select_text = None;
             self.clear_draft_translation();
+            self.clear_convert_state();
             self.speech_tracker.clear();
             self.reminder = None;
             self.clear_auto_translate_state();
@@ -10523,6 +10613,7 @@ impl TelegramSession {
                     self.message_details = None;
                     self.select_text = None;
                     self.clear_draft_translation();
+                    self.clear_convert_state();
                     self.speech_tracker.clear();
                     self.reminder = None;
                     self.clear_auto_translate_state();
@@ -20591,6 +20682,18 @@ impl TelegramSession {
         self.auto_translate_inflight
             .retain(|k| k.0 != chat_id || k.1 != message_id);
         self.close_select_text_for(chat_id, message_id);
+        // A content edit also invalidates any prior Chinese conversion of the old text (and any
+        // in-flight request for it), so a stale conversion never renders against the edited
+        // message nor re-inserts after a late result.
+        self.convert_cache.evict_message(chat_id, message_id);
+        self.convert_inflight.retain(|_, inf| match inf {
+            ConvertInflight::Message {
+                chat_id: c,
+                message_id: mid,
+                ..
+            } => *c != chat_id || *mid != message_id,
+            _ => true,
+        });
     }
     /// Open the "Select text" popup for `(chat_id, message_id)`, snapshotting the plain
     /// message body (no entities). Opening a new popup replaces the old one; the old
@@ -20681,11 +20784,12 @@ impl TelegramSession {
             dt.status == DraftTranslateStatus::Pending && dt.chat_id == chat_id && dt.topic == topic
         })
     }
-    /// Clear any composer-draft translation state (in-flight request and armed undo).
-    /// Called wherever chat-scoped transient UI is reset: auth/epoch reset, chat switch,
+    /// Clear any composer-draft translation/conversion state (in-flight request and armed
+    /// undo). Called wherever chat-scoped transient UI is reset: auth/epoch reset, chat switch,
     /// and chat close, just like `select_text`.
     fn clear_draft_translation(&mut self) {
         self.draft_translate = None;
+        self.draft_convert = None;
         self.draft_undo = None;
     }
     /// Fire a `translateText` request for the active composer draft of `chat_id`/`topic`.
@@ -20777,6 +20881,7 @@ impl TelegramSession {
                     chat_id: dt.chat_id,
                     topic: dt.topic,
                     composer: dt.composer,
+                    kind: DraftUndoKind::Translate,
                     lang,
                     original,
                     translated,
@@ -20914,15 +21019,19 @@ impl TelegramSession {
             self.draft_undo = None;
             return;
         }
-        let code = self
+        let (kind, code) = self
             .draft_undo
             .as_ref()
-            .map(|u| u.lang.clone())
-            .unwrap_or_default();
+            .map(|u| (u.kind, u.lang.clone()))
+            .unwrap_or((DraftUndoKind::Translate, String::new()));
+        let label = match kind {
+            DraftUndoKind::Translate => format!("Translated to {code}"),
+            DraftUndoKind::Convert => format!("Converted ({code})"),
+        };
         let mut do_undo = false;
         let mut undo_rect = None;
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(format!("Translated to {code}")).weak());
+            ui.label(egui::RichText::new(label).weak());
             let resp = ui.button("Undo");
             if resp.clicked() {
                 do_undo = true;
@@ -21094,6 +21203,329 @@ impl TelegramSession {
                         self.request_translation(m.chat_id, m.id, lang.to_string());
                     }
                 });
+            }
+        }
+    }
+
+    /// Current cached availability of the `opencc` binary, readable without blocking.
+    pub fn opencc_availability(&self) -> Availability {
+        self.opencc.availability()
+    }
+
+    /// Install the egui context used to wake the UI when an `opencc` result lands, so a
+    /// conversion appears without waiting for user input. Called by the host each frame.
+    pub fn set_opencc_wake(&self, ctx: egui::Context) {
+        self.opencc.set_wake(ctx);
+    }
+
+    /// Drop every conversion artifact for the current account (cache, in-flight correlation
+    /// and the composer-draft request). Fired on an auth/epoch reset, where no message or
+    /// draft from the prior identity may linger. The monotonically-incrementing `convert_seq`
+    /// is deliberately not reset, so a late result from the previous account can never be
+    /// mistaken for a newer request.
+    fn clear_convert_state(&mut self) {
+        self.convert_cache = ConvertCache::with_cap(CONVERT_CACHE_CAP);
+        self.convert_inflight.clear();
+        self.draft_convert = None;
+        self.draft_undo = None;
+    }
+
+    /// Drain every completed `opencc` conversion. Called once per frame from the host's poll
+    /// (never requests a per-frame repaint; the worker wakes the UI only when a result lands).
+    fn on_opencc_results(&mut self) {
+        while let Some(outcome) = self.opencc.try_recv() {
+            self.route_opencc_outcome(outcome);
+        }
+    }
+
+    /// Route one conversion outcome to its in-flight target. Accepted only while the seq is
+    /// still tracked: a result for a superseded request (or a cleared/reset state) is dropped.
+    fn route_opencc_outcome(&mut self, outcome: ConvertOutcome) {
+        let Some(inflight) = self.convert_inflight.get(&outcome.seq).cloned() else {
+            return;
+        };
+        match inflight {
+            ConvertInflight::Message {
+                chat_id,
+                message_id,
+                config,
+            } => {
+                let key = ConvertKey::new(chat_id, message_id, config);
+                let accepted = self.convert_cache.get(&key).is_some_and(
+                    |e| matches!(e.state, ConvertState::Pending(s) if s == outcome.seq),
+                );
+                if accepted {
+                    self.convert_inflight.remove(&outcome.seq);
+                    if let Some(entry) = self.convert_cache.get_mut(&key) {
+                        entry.state = match outcome.result {
+                            Ok(text) => ConvertState::Done(text, outcome.seq),
+                            Err(_) => ConvertState::Failed,
+                        };
+                    }
+                }
+            }
+            ConvertInflight::Draft {
+                chat_id,
+                topic,
+                composer,
+                sent,
+                config,
+            } => self.apply_draft_conversion_result(
+                chat_id,
+                topic,
+                composer,
+                sent,
+                config,
+                outcome.seq,
+                outcome.result,
+            ),
+        }
+    }
+
+    /// Whether the "Convert Chinese" menu item is offered for `m`. Shown only when the binary
+    /// is available, the message is real and non-empty, its text contains a CJK ideograph, and
+    /// no conversion is Pending or on display for it (the under-bubble line then owns the
+    /// toggle). Secret chats keep it (in-app only). A privacy-masked body is never converted.
+    fn convert_available_for_message(&self, m: &Message) -> bool {
+        if self.opencc.availability() != Availability::Available {
+            return false;
+        }
+        if m.id <= 0 || m.text.is_empty() {
+            return false;
+        }
+        if self.body_masked(m) {
+            return false;
+        }
+        if !crate::telegram::opencc::contains_cjk(&m.text) {
+            return false;
+        }
+        let key = ConvertKey::new(m.chat_id, m.id, self.language_prefs.chinese_convert.clone());
+        !self.convert_cache.get(&key).is_some_and(|e| {
+            matches!(e.state, ConvertState::Pending(_))
+                || (matches!(e.state, ConvertState::Done(..)) && !e.show_original)
+        })
+    }
+
+    /// Fire a message-body conversion. Snapshots the message text at click time, records a
+    /// Pending cache entry and an in-flight correlation, and submits the job to the bounded
+    /// worker. If the queue is full the pending entry is dropped so the item can be retried
+    /// (never left Pending forever).
+    fn request_message_conversion(&mut self, chat_id: i64, message_id: i64) {
+        let config = self.language_prefs.chinese_convert.clone();
+        let input = self
+            .state
+            .messages
+            .get(&chat_id)
+            .and_then(|bucket| bucket.get(&message_id))
+            .map(|m| m.text.clone())
+            .unwrap_or_default();
+        self.convert_seq += 1;
+        let seq = self.convert_seq;
+        let key = ConvertKey::new(chat_id, message_id, config.clone());
+        self.convert_cache.insert(key, ConvertEntry::pending(seq));
+        self.convert_inflight.insert(
+            seq,
+            ConvertInflight::Message {
+                chat_id,
+                message_id,
+                config: config.clone(),
+            },
+        );
+        let job = ConvertJob { config, input, seq };
+        if !self.opencc.submit(job) {
+            self.convert_inflight.remove(&seq);
+            self.convert_cache.evict_message(chat_id, message_id);
+        }
+    }
+
+    /// Render the under-bubble Chinese-conversion affordance line for `(chat_id, message_id)`.
+    /// A completed conversion exposes the Show-original toggle (the only surface while the menu
+    /// item is hidden); Pending and Failed states surface as weak lines with a Retry. Never
+    /// logs the converted text (the cache entry holds it).
+    fn render_conversion_line(&mut self, ui: &mut egui::Ui, m: &Message, config: &str) {
+        let key = ConvertKey::new(m.chat_id, m.id, config.to_string());
+        let Some(entry) = self.convert_cache.get(&key).cloned() else {
+            return;
+        };
+        ui.add_space(2.0);
+        match &entry.state {
+            ConvertState::Pending(_) => {
+                ui.label(egui::RichText::new("Converting...").weak().size(11.0));
+            }
+            ConvertState::Done(..) => {
+                let text = if entry.show_original {
+                    "Show conversion".to_string()
+                } else {
+                    format!("Converted ({config}) - Show original")
+                };
+                let resp = ui.add(
+                    egui::Label::new(egui::RichText::new(text).weak().size(11.0))
+                        .sense(egui::Sense::click()),
+                );
+                #[cfg(test)]
+                {
+                    self.convert_original_rect = Some(resp.rect);
+                }
+                if resp.clicked() {
+                    if let Some(e) = self.convert_cache.get_mut(&key) {
+                        e.show_original = !e.show_original;
+                    }
+                    ui.ctx().request_repaint();
+                }
+            }
+            ConvertState::Failed => {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Conversion unavailable")
+                            .weak()
+                            .size(11.0),
+                    );
+                    if ui.small_button("Retry").clicked() {
+                        self.convert_cache.evict_message(m.chat_id, m.id);
+                        self.request_message_conversion(m.chat_id, m.id);
+                    }
+                });
+            }
+        }
+    }
+
+    /// Whether the "Convert draft (<id>)" item is offered for the active composer of
+    /// `chat_id`/`topic` with the given draft text. Shown only when the binary is available,
+    /// the draft is non-empty, it contains a CJK ideograph, and no conversion is Pending for
+    /// this chat/topic. Returns the config id to display, or `None` when hidden.
+    fn draft_convert_visible(&self, chat_id: i64, topic: Option<i32>, text: &str) -> Option<&str> {
+        if self.opencc.availability() != Availability::Available {
+            return None;
+        }
+        if text.trim().is_empty() {
+            return None;
+        }
+        if !crate::telegram::opencc::contains_cjk(text) {
+            return None;
+        }
+        if self
+            .draft_convert
+            .as_ref()
+            .is_some_and(|dc| dc.chat_id == chat_id && dc.topic == topic)
+        {
+            return None;
+        }
+        Some(self.language_prefs.chinese_convert.as_str())
+    }
+
+    /// Fire a composer-draft conversion. Snapshots the exact draft text at click time and
+    /// records in-flight state so the result can be accepted only while the composer is
+    /// unchanged, the chat/topic is open, and the same composer surface is active. Replaces
+    /// any previous in-flight state (the seq guard drops a stale result to the superseded
+    /// request). A fresh request invalidates any armed undo for this surface.
+    fn request_draft_conversion(
+        &mut self,
+        chat_id: i64,
+        topic: Option<i32>,
+        composer: DraftComposer,
+    ) {
+        let sent = match composer {
+            DraftComposer::Composer => self.composer.clone(),
+            DraftComposer::ForumComposer => self.forum_composer.clone(),
+        };
+        let config = self.language_prefs.chinese_convert.clone();
+        self.convert_seq += 1;
+        let seq = self.convert_seq;
+        self.draft_convert = Some(DraftConvert {
+            chat_id,
+            topic,
+            seq,
+            sent: sent.clone(),
+            composer,
+            config: config.clone(),
+        });
+        self.draft_undo = None;
+        self.convert_inflight.insert(
+            seq,
+            ConvertInflight::Draft {
+                chat_id,
+                topic,
+                composer,
+                sent: sent.clone(),
+                config: config.clone(),
+            },
+        );
+        let job = ConvertJob {
+            config,
+            input: sent,
+            seq,
+        };
+        if !self.opencc.submit(job) {
+            self.convert_inflight.remove(&seq);
+            self.draft_convert = None;
+        }
+    }
+
+    /// Apply a composer-draft conversion result. Accepted only while the in-flight draft
+    /// conversion still matches on every field (chat, topic, surface, seq), the chat/topic is
+    /// still the open one, and the active composer text still equals the `sent` snapshot
+    /// exactly (an edit dropped the result). On success the composer text is replaced and a
+    /// one-click undo arms; on failure the pending state is cleared so the item is re-offered.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_draft_conversion_result(
+        &mut self,
+        chat_id: i64,
+        topic: Option<i32>,
+        composer: DraftComposer,
+        sent: String,
+        _config: String,
+        seq: u64,
+        result: Result<String, String>,
+    ) {
+        self.convert_inflight.remove(&seq);
+        let Some(dc) = self.draft_convert.as_ref() else {
+            return;
+        };
+        if dc.chat_id != chat_id || dc.topic != topic || dc.composer != composer || dc.seq != seq {
+            return;
+        }
+        // The chat (and topic) must still be the open one.
+        if self.selected_chat != Some(chat_id) {
+            self.draft_convert = None;
+            return;
+        }
+        if let Some(t) = topic
+            && self.forum_selected_topic != Some(t)
+        {
+            self.draft_convert = None;
+            return;
+        }
+        // The active composer must still equal the `sent` snapshot exactly.
+        let active = match composer {
+            DraftComposer::Composer => &self.composer,
+            DraftComposer::ForumComposer => &self.forum_composer,
+        };
+        if *active != sent {
+            self.draft_convert = None;
+            return;
+        }
+        match result {
+            Ok(text) => {
+                let original = dc.sent.clone();
+                let lang = dc.config.clone();
+                match composer {
+                    DraftComposer::Composer => self.composer = text.clone(),
+                    DraftComposer::ForumComposer => self.forum_composer = text.clone(),
+                }
+                self.replacement_undo = None;
+                self.draft_undo = Some(DraftUndo {
+                    chat_id: dc.chat_id,
+                    topic: dc.topic,
+                    composer: dc.composer,
+                    kind: DraftUndoKind::Convert,
+                    lang,
+                    original,
+                    translated: text,
+                });
+                self.draft_convert = None;
+            }
+            Err(_) => {
+                self.draft_convert = None;
             }
         }
     }
@@ -28186,6 +28618,9 @@ impl TelegramSession {
         } else {
             None
         };
+        let convert_draft = self
+            .draft_convert_visible(chat_id, topic, &self.forum_composer)
+            .map(|s| s.to_string());
         let mut aa_rect = None;
         match composer_format_menu_ui(
             ui,
@@ -28194,6 +28629,7 @@ impl TelegramSession {
             self.message_prefs.show_format_toolbar,
             &self.message_prefs,
             draft_lang,
+            convert_draft.as_deref(),
             &mut aa_rect,
         ) {
             Some(ComposerMenuAction::ToggleFormatToolbar(show)) => {
@@ -28201,6 +28637,9 @@ impl TelegramSession {
             }
             Some(ComposerMenuAction::RequestDraftTranslation) => {
                 self.request_draft_translation(chat_id, topic, DraftComposer::ForumComposer);
+            }
+            Some(ComposerMenuAction::ConvertDraft) => {
+                self.request_draft_conversion(chat_id, topic, DraftComposer::ForumComposer);
             }
             None => {}
         }
@@ -30546,6 +30985,9 @@ impl TelegramSession {
             } else {
                 None
             };
+            let convert_draft = self
+                .draft_convert_visible(chat_id, None, &self.composer)
+                .map(|s| s.to_string());
             let mut aa_rect = None;
             if let Some(action) = composer_format_menu_ui(
                 ui,
@@ -30554,6 +30996,7 @@ impl TelegramSession {
                 self.message_prefs.show_format_toolbar,
                 &self.message_prefs,
                 draft_lang,
+                convert_draft.as_deref(),
                 &mut aa_rect,
             ) {
                 match action {
@@ -30562,6 +31005,9 @@ impl TelegramSession {
                     }
                     ComposerMenuAction::RequestDraftTranslation => {
                         self.request_draft_translation(chat_id, None, DraftComposer::Composer);
+                    }
+                    ComposerMenuAction::ConvertDraft => {
+                        self.request_draft_conversion(chat_id, None, DraftComposer::Composer);
                     }
                 }
             }
@@ -31688,6 +32134,12 @@ impl TelegramSession {
         let translate_lang = self.language_prefs.translate_to.clone();
         let translate_key = TranslationKey::new(m.chat_id, m.id, translate_lang.clone());
         let translate_entry = self.translation_cache.get(&translate_key).cloned();
+        // Simplified/Traditional Chinese conversion for this bubble. The config id comes from
+        // the shared prefs; the converted text would substitute the body (via the same
+        // rich-text path) only while no completed translation is on display.
+        let convert_config = self.language_prefs.chinese_convert.clone();
+        let convert_key = ConvertKey::new(m.chat_id, m.id, convert_config.clone());
+        let convert_entry = self.convert_cache.get(&convert_key).cloned();
         // A privacy-masked body (streamer phone masking) is never replaced by a translation:
         // the translation would expose the masked number, so the body is withheld from
         // substitution and the Translate menu item is hidden for it.
@@ -31700,6 +32152,13 @@ impl TelegramSession {
         let chat_auto_on = self.translated_chats.contains(&m.chat_id);
         let auto_owned = self.auto_translated.contains(&(m.chat_id, m.id));
         let translate_visible = chat_auto_on || !auto_owned;
+        // Whether a completed, non-original translation is currently on display. When it is,
+        // the Chinese-conversion affordance is suppressed (the translation wins the body).
+        let translation_shown = !body_masked
+            && translate_visible
+            && translate_entry.as_ref().is_some_and(|e| {
+                matches!(e.state, TranslationState::Done { .. }) && !e.show_original
+            });
         // Auto-request a translation for a toggled-on chat's incoming text message (budget
         // and lane conditions are checked inside; this never evicts a pending request).
         self.maybe_auto_translate(m);
@@ -31779,6 +32238,27 @@ impl TelegramSession {
                 } else {
                     None
                 };
+                // Simplified/Traditional Chinese conversion substitutes the body only while it
+                // is Done, the user is not showing the original, and no completed translation
+                // is on display (a translation wins). The converted text is plain (no entities)
+                // and is rendered through the same rich-text path. A privacy-masked body is
+                // never substituted.
+                let show_converted = !body_masked
+                    && !show_translated
+                    && convert_entry.as_ref().is_some_and(|e| {
+                        matches!(e.state, ConvertState::Done(..)) && !e.show_original
+                    });
+                let converted_ft: Option<rich_text::FormattedText> = if show_converted {
+                    match &convert_entry.as_ref().expect("done entry").state {
+                        ConvertState::Done(text, _) => Some(rich_text::FormattedText {
+                            text: text.clone(),
+                            entities: Vec::new(),
+                        }),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 if m.content_kind == ContentKind::NonText {
                     if !raster_ready && !sticker_ready {
                         ui.label(
@@ -31792,6 +32272,22 @@ impl TelegramSession {
                     // A completed translation is on display: render it through the same
                     // rich-text layout/paint path as the source, but with its own spoiler
                     // reveal bucket so it never shares the source's reveal set.
+                    self.render_formatted_text(
+                        ui,
+                        ft,
+                        SpoilerKey {
+                            chat_id: m.chat_id,
+                            message_id: m.id,
+                            translation: true,
+                        },
+                        max_w,
+                        palette,
+                    );
+                } else if let Some(ft) = &converted_ft {
+                    // A completed Chinese conversion is on display (no translation is). The
+                    // converted text is plain (empty entities), so it carries no spoiler; it is
+                    // still laid out through the shared rich-text path. A distinct spoiler
+                    // bucket keeps it isolated from the source text's reveal set.
                     self.render_formatted_text(
                         ui,
                         ft,
@@ -32000,6 +32496,13 @@ impl TelegramSession {
         // original); a manual single-message translation keeps its line.
         if translate_visible {
             self.render_translation_line(ui, m, &translate_key, &translate_lang);
+        }
+        // Under the bubble, render the Chinese-conversion affordance line for a message that
+        // has an in-flight / resolved / failed conversion. Shown only while a completed
+        // translation is NOT on display (a translation wins the body). A privacy-masked body
+        // never shows the conversion.
+        if !body_masked && !translation_shown && self.convert_cache.get(&convert_key).is_some() {
+            self.render_conversion_line(ui, m, &convert_config);
         }
         resp
     }
@@ -32302,6 +32805,19 @@ impl TelegramSession {
                     && ui.button("Select text").clicked()
                 {
                     self.open_select_text(m.chat_id, m.id);
+                    ui.close();
+                }
+            }
+            MenuItemId::ConvertChinese => {
+                // Convert the whole message's Simplified/Traditional Chinese text with the
+                // system `opencc` into the configured script. Offered for any real message
+                // with non-empty text that contains a CJK ideograph, only while the binary is
+                // available. Hidden once a conversion is Pending or on display (the under-bubble
+                // line then owns the Show-original toggle). A privacy-masked body (streamer
+                // phone masking) is never converted. Secret chats keep it (the conversion is
+                // in-app only and never sent to the server).
+                if self.convert_available_for_message(m) && ui.button("Convert Chinese").clicked() {
+                    self.request_message_conversion(m.chat_id, m.id);
                     ui.close();
                 }
             }
@@ -35367,6 +35883,7 @@ fn dispatch_formatted_text(
 /// formatting toolbar (`show_format_toolbar`). The toolbar flag is passed by value (so the
 /// session never clones the shared prefs) and the new value is returned only when the user
 /// actually toggles it, as `Some(new_value)`; `None` means no change.
+#[allow(clippy::too_many_arguments)]
 fn composer_format_menu_ui(
     ui: &mut egui::Ui,
     id: egui::Id,
@@ -35374,6 +35891,7 @@ fn composer_format_menu_ui(
     show_format_toolbar: bool,
     prefs: &MessagePrefs,
     draft_translate_lang: Option<&str>,
+    convert_draft: Option<&str>,
     aa_rect: &mut Option<egui::Rect>,
 ) -> Option<ComposerMenuAction> {
     let sel = egui::TextEdit::load_state(ui.ctx(), id)
@@ -35419,6 +35937,13 @@ fn composer_format_menu_ui(
             ui.separator();
             if ui.button(format!("Translate draft to {code}")).clicked() {
                 action = Some(ComposerMenuAction::RequestDraftTranslation);
+                ui.close();
+            }
+        }
+        if let Some(config) = convert_draft {
+            ui.separator();
+            if ui.button(format!("Convert draft ({config})")).clicked() {
+                action = Some(ComposerMenuAction::ConvertDraft);
                 ui.close();
             }
         }
@@ -47397,6 +47922,7 @@ mod tests {
         session.set_language_prefs(std::sync::Arc::new(LanguagePrefs {
             translate_to: "en".to_string(),
             draft_translate_to: "en".to_string(),
+            chinese_convert: crate::telegram::opencc::DEFAULT_OPENCC_CONFIG.to_string(),
         }));
     }
     /// Deliver a successful `translateMessageText` reply for the exact in-flight request
@@ -47968,6 +48494,354 @@ mod tests {
         assert!(
             plain_text.contains("Translate"),
             "Translate must be offered when the body is not masked: {plain_text}"
+        );
+    }
+    // ------------------------------------------------------------ Chinese conversion
+
+    /// Replace the session's real `opencc` with a fake one (pre-resolved Available) so
+    /// conversion tests never depend on the binary being installed. The fake runner echoes a
+    /// fixed converted form so a test can detect the substitution deterministically.
+    fn enable_fake_opencc(session: &mut TelegramSession) {
+        session.opencc = OpenccService::with_runner(Box::new(|config, input| {
+            Ok(format!("CONVERTED[{config}]:{input}"))
+        }));
+    }
+
+    /// Force the fake `opencc` to appear Missing so gating tests can assert the item is hidden.
+    /// The `with_runner` worker never re-probes, so the status sticks.
+    fn disable_fake_opencc(session: &mut TelegramSession) {
+        enable_fake_opencc(session);
+        session.opencc.set_availability(Availability::Missing);
+    }
+
+    /// Spin-drain `opencc` results until `cond` holds (or a bounded deadline), so a test is not
+    /// racy against the worker thread. Panics if the condition never settles.
+    fn wait_convert<F>(session: &mut TelegramSession, mut cond: F)
+    where
+        F: FnMut(&TelegramSession) -> bool,
+    {
+        for _ in 0..600 {
+            session.on_opencc_results();
+            if cond(session) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(cond(session), "opencc conversion did not settle");
+    }
+
+    /// The "Convert Chinese" item is hidden while the binary is unavailable.
+    #[test]
+    fn convert_chinese_hidden_when_opencc_missing() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        disable_fake_opencc(&mut session);
+        setup_regular_private(&mut session, &handle);
+        let msg = text_message(11, 5, false, "\u{4e2d}\u{6587}");
+        let text = render_collected_text(&mut session, |s, ui| {
+            let mut action = None;
+            let mut save = None;
+            s.context_menu_items(ui, &msg, &mut action, &mut save, true);
+        });
+        assert!(
+            !text.contains("Convert Chinese"),
+            "Convert Chinese must be hidden when opencc is missing: {text}"
+        );
+    }
+
+    /// The "Convert Chinese" item is hidden for a real message whose text has no CJK ideograph,
+    /// and offered only once the text contains one.
+    #[test]
+    fn convert_chinese_hidden_without_cjk() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        enable_fake_opencc(&mut session);
+        setup_regular_private(&mut session, &handle);
+        let latin = text_message(11, 5, false, "hello world");
+        let lat_text = render_collected_text(&mut session, |s, ui| {
+            let mut action = None;
+            let mut save = None;
+            s.context_menu_items(ui, &latin, &mut action, &mut save, true);
+        });
+        assert!(
+            !lat_text.contains("Convert Chinese"),
+            "a Latin body must not offer conversion: {lat_text}"
+        );
+        let cjk = text_message(11, 5, false, "\u{7b80}\u{4f53}\u{5b57}");
+        let cjk_text = render_collected_text(&mut session, |s, ui| {
+            let mut action = None;
+            let mut save = None;
+            s.context_menu_items(ui, &cjk, &mut action, &mut save, true);
+        });
+        assert!(
+            cjk_text.contains("Convert Chinese"),
+            "a CJK body must offer conversion: {cjk_text}"
+        );
+    }
+
+    /// The "Convert Chinese" item is offered in a secret chat (the conversion is in-app only and
+    /// never sent to the server, so it is allowed there, unlike translation).
+    #[test]
+    fn convert_chinese_shown_in_secret_chat() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        enable_fake_opencc(&mut session);
+        setup_regular_private(&mut session, &handle);
+        session.apply(secret_chat(9, 42, 9));
+        session.open_chat(9);
+        let msg = text_message(100, 9, false, "\u{4e2d}\u{6587}");
+        let text = render_collected_text(&mut session, |s, ui| {
+            let mut action = None;
+            let mut save = None;
+            s.context_menu_items(ui, &msg, &mut action, &mut save, true);
+        });
+        assert!(
+            text.contains("Convert Chinese"),
+            "Convert Chinese must be offered in a secret chat: {text}"
+        );
+    }
+
+    /// A completed message-body conversion substitutes the bubble body, and the under-bubble
+    /// "Show original" toggle restores the original text.
+    #[test]
+    fn convert_chinese_result_replaces_body_and_show_original_toggles() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        enable_fake_opencc(&mut session);
+        setup_regular_private(&mut session, &handle);
+        session.apply(TgEvent::NewMessage(text_message(
+            12,
+            5,
+            false,
+            "\u{4e2d}\u{6587}",
+        )));
+        session.request_message_conversion(5, 12);
+        let key = ConvertKey::new(5, 12, "s2t");
+        wait_convert(&mut session, |s| {
+            s.convert_cache
+                .get(&key)
+                .is_some_and(|e| matches!(e.state, ConvertState::Done(..)))
+        });
+        let text = render_collected_text(&mut session, |s, ui| s.chat_view_ui(ui));
+        assert!(
+            text.contains("CONVERTED[s2t]:\u{4e2d}\u{6587}"),
+            "the converted body must replace the source: {text}"
+        );
+        assert!(
+            !text.contains("Convert Chinese"),
+            "the menu item stays hidden: {text}"
+        );
+        // Click the "Show original" toggle on the under-bubble line.
+        let ctx = egui::Context::default();
+        let _ = run_chat_view(&ctx, &mut session, vec![]);
+        let rect = session.convert_original_rect.expect("a toggle must render");
+        let pos = rect.center();
+        let _ = run_chat_view(&ctx, &mut session, vec![egui::Event::PointerMoved(pos)]);
+        let _ = run_chat_view(
+            &ctx,
+            &mut session,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let _ = run_chat_view(
+            &ctx,
+            &mut session,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let after = render_collected_text(&mut session, |s, ui| s.chat_view_ui(ui));
+        assert!(
+            !after.contains("CONVERTED[s2t]:\u{4e2d}\u{6587}"),
+            "showing the original must restore the source body: {after}"
+        );
+        assert!(
+            session
+                .convert_cache
+                .get(&key)
+                .is_some_and(|e| e.show_original),
+            "the toggle must flip show_original"
+        );
+    }
+
+    /// A stale seq (no longer correlated) is dropped without clearing the pending request; the
+    /// real in-flight result still lands.
+    #[test]
+    fn convert_chinese_stale_seq_dropped() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        enable_fake_opencc(&mut session);
+        setup_regular_private(&mut session, &handle);
+        session.apply(TgEvent::NewMessage(text_message(
+            12,
+            5,
+            false,
+            "\u{4e2d}\u{6587}",
+        )));
+        session.request_message_conversion(5, 12);
+        let key = ConvertKey::new(5, 12, "s2t");
+        assert!(matches!(
+            session.convert_cache.get(&key).map(|e| &e.state),
+            Some(ConvertState::Pending(_))
+        ));
+        // A stale seq must not be applied (it is not tracked), leaving the request pending.
+        session.route_opencc_outcome(ConvertOutcome {
+            seq: 99,
+            result: Ok("STALE".to_string()),
+        });
+        wait_convert(&mut session, |s| {
+            s.convert_cache
+                .get(&key)
+                .is_some_and(|e| matches!(e.state, ConvertState::Done(..)))
+        });
+        // The real result (not the stale one) must have landed.
+        assert!(matches!(
+            session.convert_cache.get(&key).map(|e| &e.state),
+            Some(ConvertState::Done(text, _)) if text == "CONVERTED[s2t]:\u{4e2d}\u{6587}"
+        ));
+    }
+
+    /// Editing a message evicts its conversion cache entry (a stale conversion of the old text
+    /// must never render against the edited message).
+    #[test]
+    fn convert_chinese_evicted_on_edit() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        enable_fake_opencc(&mut session);
+        setup_regular_private(&mut session, &handle);
+        session.apply(TgEvent::NewMessage(text_message(
+            12,
+            5,
+            false,
+            "\u{4e2d}\u{6587}",
+        )));
+        session.request_message_conversion(5, 12);
+        let key = ConvertKey::new(5, 12, "s2t");
+        wait_convert(&mut session, |s| {
+            s.convert_cache
+                .get(&key)
+                .is_some_and(|e| matches!(e.state, ConvertState::Done(..)))
+        });
+        assert!(session.convert_cache.get(&key).is_some());
+        session.apply(TgEvent::ContentUpdated {
+            chat_id: 5,
+            message_id: 12,
+            text: "edited".to_string(),
+            content_kind: ContentKind::Text,
+            plain_text: false,
+            media: None,
+            poll: None,
+            custom_emoji: Vec::new(),
+            entities: Vec::new(),
+            speech: None,
+        });
+        assert!(
+            session.convert_cache.get(&key).is_none(),
+            "an edit must evict the stale conversion cache entry"
+        );
+        assert!(session.convert_inflight.is_empty());
+    }
+
+    /// A composer-draft conversion replaces the draft and arms a one-click Undo that restores
+    /// the exact original text.
+    #[test]
+    fn convert_draft_replaces_and_undo_restores() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        enable_fake_opencc(&mut session);
+        setup_regular_private(&mut session, &handle);
+        session.composer = "\u{4e2d}\u{6587} draft".to_string();
+        session.request_draft_conversion(5, None, DraftComposer::Composer);
+        wait_convert(&mut session, |s| s.composer != "\u{4e2d}\u{6587} draft");
+        assert_eq!(session.composer, "CONVERTED[s2t]:\u{4e2d}\u{6587} draft");
+        assert!(session.draft_undo.is_some());
+        // Render the composer and click the armed Undo button.
+        let ctx = egui::Context::default();
+        let _ = run_composer_ui(&ctx, &mut session, vec![]);
+        let rect = session
+            .undo_button_rect
+            .expect("the undo button must render");
+        click_composer_button(&ctx, &mut session, rect);
+        assert_eq!(session.composer, "\u{4e2d}\u{6587} draft");
+        assert!(
+            session.draft_undo.is_none(),
+            "undo must consume the armed undo state"
+        );
+    }
+
+    /// A composer-draft conversion result is dropped when the draft is edited while in flight.
+    #[test]
+    fn convert_draft_dropped_if_draft_edited() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        enable_fake_opencc(&mut session);
+        setup_regular_private(&mut session, &handle);
+        session.composer = "\u{4e2d}\u{6587} draft".to_string();
+        session.request_draft_conversion(5, None, DraftComposer::Composer);
+        // Edit the draft while the conversion is in flight.
+        session.composer = "edited".to_string();
+        wait_convert(&mut session, |s| s.draft_convert.is_none());
+        assert_eq!(session.composer, "edited");
+        assert!(
+            session.draft_undo.is_none(),
+            "a dropped result must not arm an undo"
+        );
+    }
+
+    /// An auth/epoch reset clears every conversion artifact (cache, in-flight correlation and
+    /// composer-draft request) so nothing from a prior account leaks.
+    #[test]
+    fn convert_state_cleared_on_auth_reset() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        enable_fake_opencc(&mut session);
+        setup_regular_private(&mut session, &handle);
+        session.apply(TgEvent::NewMessage(text_message(
+            12,
+            5,
+            false,
+            "\u{4e2d}\u{6587}",
+        )));
+        session.request_message_conversion(5, 12);
+        let key = ConvertKey::new(5, 12, "s2t");
+        wait_convert(&mut session, |s| {
+            s.convert_cache
+                .get(&key)
+                .is_some_and(|e| matches!(e.state, ConvertState::Done(..)))
+        });
+        session.composer = "\u{4e2d}\u{6587}".to_string();
+        session.request_draft_conversion(5, None, DraftComposer::Composer);
+        assert!(session.convert_cache.len() > 0);
+        assert!(!session.convert_inflight.is_empty());
+        assert!(session.draft_convert.is_some());
+        session.apply(TgEvent::auth(AuthState::Closed));
+        assert!(
+            session.convert_cache.len() == 0,
+            "auth reset must clear the conversion cache"
+        );
+        assert!(
+            session.convert_inflight.is_empty(),
+            "auth reset must clear the in-flight correlation"
+        );
+        assert!(
+            session.draft_convert.is_none(),
+            "auth reset must clear the composer-draft conversion"
         );
     }
     /// Render the "Select text" popup for one frame on `ctx`, feeding `events`. The popup
@@ -48727,6 +49601,7 @@ mod tests {
         session.set_language_prefs(std::sync::Arc::new(LanguagePrefs {
             translate_to: "en".to_string(),
             draft_translate_to: "fr".to_string(),
+            chinese_convert: crate::telegram::opencc::DEFAULT_OPENCC_CONFIG.to_string(),
         }));
         session.apply(TgEvent::DraftTranslated {
             seq: 1,
@@ -48785,6 +49660,7 @@ mod tests {
             chat_id: 777000123,
             topic: None,
             composer: DraftComposer::Composer,
+            kind: DraftUndoKind::Translate,
             lang: "en".into(),
             original: "hello".into(),
             translated: "bonjour".into(),
@@ -48816,6 +49692,7 @@ mod tests {
             chat_id: 777000123,
             topic: None,
             composer: DraftComposer::Composer,
+            kind: DraftUndoKind::Translate,
             lang: "en".into(),
             original: "hello".into(),
             translated: "bonjour".into(),

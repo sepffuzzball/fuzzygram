@@ -8,6 +8,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::telegram::opencc::DEFAULT_OPENCC_CONFIG;
+use crate::telegram::opencc::is_opencc_config;
 use crate::telegram::rich_text::TextEntity;
 
 /// Every allowed `to_language_code` value, in the exact order the schema lists
@@ -98,6 +100,10 @@ pub struct LanguagePrefs {
     pub translate_to: String,
     /// The target language code for translating a composer draft in place.
     pub draft_translate_to: String,
+    /// The `opencc` conversion id for Simplified/Traditional Chinese conversion
+    /// (allowlisted in [`crate::telegram::opencc::OPENCC_CONFIGS`]). `"s2t"` on
+    /// missing/invalid, clamped on load.
+    pub chinese_convert: String,
 }
 
 impl Default for LanguagePrefs {
@@ -105,19 +111,24 @@ impl Default for LanguagePrefs {
         Self {
             translate_to: default_translate_language(current_env_lang().as_deref()),
             draft_translate_to: default_translate_language(current_env_lang().as_deref()),
+            chinese_convert: DEFAULT_OPENCC_CONFIG.to_string(),
         }
     }
 }
 
 impl LanguagePrefs {
     /// Clamp every field into its supported set. Idempotent. An unknown code
-    /// falls back to [`DEFAULT_TRANSLATE_LANGUAGE`].
+    /// falls back to [`DEFAULT_TRANSLATE_LANGUAGE`]; an unknown conversion id
+    /// falls back to [`DEFAULT_OPENCC_CONFIG`].
     pub fn sanitize(&mut self) {
         if !is_translate_lang(&self.translate_to) {
             self.translate_to = DEFAULT_TRANSLATE_LANGUAGE.to_string();
         }
         if !is_translate_lang(&self.draft_translate_to) {
             self.draft_translate_to = DEFAULT_TRANSLATE_LANGUAGE.to_string();
+        }
+        if !is_opencc_config(&self.chinese_convert) {
+            self.chinese_convert = DEFAULT_OPENCC_CONFIG.to_string();
         }
     }
 
@@ -599,5 +610,26 @@ mod tests {
         assert!(err.is_none());
         assert_eq!(prefs.translate_to, "fr");
         assert_eq!(prefs.draft_translate_to, DEFAULT_TRANSLATE_LANGUAGE);
+    }
+
+    #[test]
+    fn language_prefs_missing_chinese_convert_defaults_s2t() {
+        // A document written before chinese_convert existed must still load,
+        // defaulting the new field to the safe s2t config.
+        let (prefs, err) = LanguagePrefs::from_json(r#"{"translate_to":"fr"}"#);
+        assert!(err.is_none());
+        assert_eq!(prefs.chinese_convert, "s2t");
+        assert!(crate::telegram::opencc::is_opencc_config(
+            &prefs.chinese_convert
+        ));
+    }
+
+    #[test]
+    fn language_prefs_invalid_chinese_convert_falls_back() {
+        // An unknown conversion id is clamped to the safe default on load.
+        let (prefs, err) =
+            LanguagePrefs::from_json(r#"{"translate_to":"fr","chinese_convert":"bogus"}"#);
+        assert!(err.is_none());
+        assert_eq!(prefs.chinese_convert, "s2t");
     }
 }
