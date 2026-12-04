@@ -1,0 +1,581 @@
+name: Build & Release
+#
+# High-level release pipeline: resolve the version, build TDLib (cached), the
+# Fuzzygram app, and the Arch / Debian / Windows installers by calling the
+# committed packaging/ scripts, smoke-test each INSTALLED package with
+# `fuzzygram --self-check`, and on a v* tag publish a GitHub Release.
+#
+# Build logic lives in the scripts, not here. macOS is deferred (no macOS jobs).
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+# Read-only by default; only the publish job is granted write access.
+permissions:
+  contents: read
+
+# Never cancel a release run: each tag/dispatch must complete or fail cleanly.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # Pinned TDLib revision (docs/tdlib-testing.md).
+  TDLIB_COMMIT: 1b9efe84d6e9a2e2f6eadeeea32b0726d2b8c25d
+
+jobs:
+  meta:
+    name: Resolve version
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      is_tag: ${{ steps.resolve.outputs.is_tag }}
+      suffix: ${{ steps.resolve.outputs.suffix }}
+    env:
+      FUZZYGRAM_API_ID: ${{ secrets.FUZZYGRAM_API_ID }}
+      FUZZYGRAM_API_HASH: ${{ secrets.FUZZYGRAM_API_HASH }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve version and validate
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
+          [[ -n "$version" ]] || { echo "::error:: could not read version from Cargo.toml"; exit 1; }
+          tag="${GITHUB_REF_NAME}"
+          is_tag="false"
+          suffix=""
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            is_tag="true"
+            if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error:: tag '$tag' does not match ^v[0-9]+.[0-9]+.[0-9]+$"
+              exit 1
+            fi
+            if [[ "$tag" != "v${version}" ]]; then
+              echo "::error:: tag '$tag' does not equal 'v${version}'"
+              exit 1
+            fi
+            git fetch --quiet origin main
+            if ! git merge-base --is-ancestor HEAD origin/main; then
+              echo "::error:: tagged commit is not an ancestor of origin/main"
+              exit 1
+            fi
+            if [[ -z "$FUZZYGRAM_API_ID" || -z "$FUZZYGRAM_API_HASH" ]]; then
+              echo "::error:: FUZZYGRAM_API_ID and FUZZYGRAM_API_HASH must be set for a tag release"
+              exit 1
+            fi
+          else
+            if [[ -z "$FUZZYGRAM_API_ID" || -z "$FUZZYGRAM_API_HASH" ]]; then
+              suffix="-nocreds"
+            fi
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "is_tag=$is_tag" >> "$GITHUB_OUTPUT"
+          echo "suffix=$suffix" >> "$GITHUB_OUTPUT"
+
+  linux-build:
+    name: Linux (.deb)
+    runs-on: ubuntu-latest
+    container: debian:bookworm
+    timeout-minutes: 90
+    needs: meta
+    env:
+      FUZZYGRAM_BUILD_API_ID: ${{ secrets.FUZZYGRAM_API_ID }}
+      FUZZYGRAM_BUILD_API_HASH: ${{ secrets.FUZZYGRAM_API_HASH }}
+    steps:
+      - name: Install Debian build dependencies
+        run: |
+          set -euo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential pkg-config git curl ca-certificates unzip file tar gzip \
+            libasound2-dev libx11-dev libxcb1-dev libxext-dev libxrandr-dev libxi-dev \
+            libxinerama-dev libxcursor-dev libxkbcommon-dev libwayland-dev \
+            libgl1-mesa-dev libegl1-mesa-dev
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Restore TDLib cache
+        uses: actions/cache@v4
+        with:
+          path: tdlib-linux
+          key: tdlib-linux-${{ env.TDLIB_COMMIT }}-${{ hashFiles('packaging/scripts/build-tdlib-linux.sh') }}
+      - name: Build TDLib (if not cached)
+        run: |
+          set -euo pipefail
+          if [[ -f tdlib-linux/libtdjson.so ]]; then
+            echo "tdlib cached; skipping TDLib build ($(stat -c%s tdlib-linux/libtdjson.so) bytes)"
+          else
+            packaging/scripts/build-tdlib-linux.sh tdlib-linux
+          fi
+      - name: Install Rust
+        run: |
+          set -euo pipefail
+          if command -v cargo >/dev/null 2>&1; then
+            echo "cargo already present: $(cargo --version)"
+          else
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build app (release, desktop)
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --features desktop --bin fuzzygram
+      - name: Export icons
+        run: |
+          set -euo pipefail
+          target/release/fuzzygram --export-icons icons/
+      - name: Fetch NTgCalls
+        run: packaging/scripts/fetch-ntgcalls.sh linux ntg
+      - name: Collect licenses
+        run: |
+          set -euo pipefail
+          packaging/scripts/collect-licenses.sh linux licenses tdlib-linux ntg
+      - name: Stage Linux root
+        run: |
+          set -euo pipefail
+          ntg_lib="$(find ntg -name libntgcalls.so -print -quit)"
+          [[ -n "$ntg_lib" ]] || { echo "::error:: libntgcalls.so not found under ntg/"; exit 1; }
+          packaging/scripts/stage-linux.sh \
+            --bin target/release/fuzzygram \
+            --tdjson tdlib-linux/libtdjson.so \
+            --ntgcalls "$ntg_lib" \
+            --icons icons \
+            --licenses licenses \
+            --version "${{ needs.meta.outputs.version }}" \
+            --out dist-stage
+      - name: Verify ELF dependencies
+        run: packaging/scripts/check-elf-deps.sh dist-stage
+      - name: Build .deb
+        run: |
+          set -euo pipefail
+          packaging/scripts/build-deb.sh --stage dist-stage --version "${{ needs.meta.outputs.version }}" --out dist
+      - name: Rename with suffix and tar the stage
+        run: |
+          set -euo pipefail
+          suffix="${{ needs.meta.outputs.suffix }}"
+          deb="dist/fuzzygram_${{ needs.meta.outputs.version }}_amd64.deb"
+          mv "$deb" "fuzzygram_${{ needs.meta.outputs.version }}_amd64${suffix}.deb"
+          tar -czf "fuzzygram-linux-stage${suffix}.tar.gz" -C dist-stage .
+      - name: Upload .deb
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-deb
+          path: fuzzygram_${{ needs.meta.outputs.version }}_amd64*.deb
+      - name: Upload stage (for Arch)
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-stage
+          path: fuzzygram-linux-stage*.tar.gz
+
+  arch-package:
+    name: Arch Linux (.pkg.tar.zst)
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    timeout-minutes: 60
+    needs: [linux-build, meta]
+    steps:
+      - name: Install Arch build tools
+        run: pacman -Syu --noconfirm base-devel git zstd
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Download Linux stage
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-stage
+          path: stage
+      - name: Build the Arch package as a non-root user
+        run: |
+          set -euo pipefail
+          mkdir -p arch-work dist
+          tar -xzf stage/fuzzygram-linux-stage*.tar.gz -C arch-work
+          useradd -m builder
+          chown -R builder:builder arch-work dist
+          su -s /bin/bash builder -c "cd '$GITHUB_WORKSPACE' && packaging/scripts/build-arch.sh --stage '$GITHUB_WORKSPACE/arch-work' --version '${{ needs.meta.outputs.version }}' --out '$GITHUB_WORKSPACE/dist'"
+          suffix="${{ needs.meta.outputs.suffix }}"
+          mv "dist/fuzzygram-${{ needs.meta.outputs.version }}-1-x86_64.pkg.tar.zst" \
+             "fuzzygram-${{ needs.meta.outputs.version }}-1-x86_64${suffix}.pkg.tar.zst"
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: arch-pkg
+          path: fuzzygram-*-x86_64*.pkg.tar.zst
+
+  windows-build:
+    name: Windows (Inno Setup)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 120
+    needs: meta
+    env:
+      FUZZYGRAM_BUILD_API_ID: ${{ secrets.FUZZYGRAM_API_ID }}
+      FUZZYGRAM_BUILD_API_HASH: ${{ secrets.FUZZYGRAM_API_HASH }}
+    steps:
+      - name: Ensure extraction tools are present
+        run: |
+          set -euo pipefail
+          command -v curl >/dev/null 2>&1 || { echo "::error:: curl missing"; exit 1; }
+          command -v sha256sum >/dev/null 2>&1 || { echo "::error:: sha256sum missing"; exit 1; }
+          if ! command -v unzip >/dev/null 2>&1; then
+            echo "unzip missing; installing via chocolatey"
+            choco install unzip -y --no-progress
+            echo "/c/ProgramData/chocolatey/bin" >> "$GITHUB_PATH"
+            export PATH="/c/ProgramData/chocolatey/bin:$PATH"
+          fi
+          command -v unzip >/dev/null 2>&1 || { echo "::error:: unzip still missing"; exit 1; }
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Restore TDLib cache
+        uses: actions/cache@v4
+        with:
+          path: tdlib-windows
+          key: tdlib-windows-${{ env.TDLIB_COMMIT }}-${{ hashFiles('packaging/scripts/build-tdlib-windows.sh') }}
+      - name: Build TDLib (if not cached)
+        run: |
+          set -euo pipefail
+          if [[ -f tdlib-windows/tdjson.dll ]]; then
+            echo "tdlib cached; skipping TDLib build"
+          else
+            packaging/scripts/build-tdlib-windows.sh tdlib-windows
+          fi
+      - name: Install Rust
+        run: |
+          set -euo pipefail
+          if command -v cargo >/dev/null 2>&1; then
+            echo "cargo already present: $(cargo --version)"
+          else
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build app (release, desktop, static CRT)
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --features desktop --bin fuzzygram
+      - name: Export icons
+        run: |
+          set -euo pipefail
+          target/release/fuzzygram.exe --export-icons icons/
+      - name: Fetch NTgCalls
+        run: packaging/scripts/fetch-ntgcalls.sh windows ntg
+      - name: Fetch FFmpeg (Windows build)
+        run: packaging/scripts/fetch-ffmpeg-windows.sh ffmpeg
+      - name: Collect licenses
+        run: |
+          set -euo pipefail
+          packaging/scripts/collect-licenses.sh windows licenses tdlib-windows ntg ffmpeg
+      - name: Stage Windows root
+        run: |
+          set -euo pipefail
+          packaging/scripts/stage-windows.sh \
+            --exe target/release/fuzzygram.exe \
+            --tdjson-dir tdlib-windows \
+            --ntgcalls-dir ntg \
+            --ffmpeg-dir ffmpeg \
+            --icons icons \
+            --licenses licenses \
+            --out win-stage
+      - name: Locate VC / UCRT redistributable
+        run: |
+          set -euo pipefail
+          # VC runtime: only the x64 MSVC redist CRT dir (Microsoft.VC14*.CRT) under
+          # the VS install. Exclude onecore / debug_nonredist / Debug copies and every
+          # non-x64 arch dir. If several MSVC version dirs match, take the highest by
+          # version (sort -V) and require the whole CRT set is present.
+          vcdir="$(find "/c/Program Files/Microsoft Visual Studio" -type f \
+            -path '*/VC/Redist/MSVC/*/x64/Microsoft.VC14*.CRT/vcruntime140.dll' \
+            ! -path '*onecore*' ! -path '*debug_nonredist*' ! -path '*Debug*' \
+            -print 2>/dev/null | sort -V | tail -n1 || true)"
+          [[ -n "$vcdir" ]] || { echo "::error:: vcruntime140.dll not found under an x64 MSVC redist CRT dir"; exit 1; }
+          vc_redist="$(dirname "$vcdir")"
+          for d in vcruntime140.dll vcruntime140_1.dll msvcp140.dll; do
+            [[ -f "$vc_redist/$d" ]] || { echo "::error:: $d missing from $vc_redist"; exit 1; }
+          done
+          echo "VC_REDIST=$vc_redist" >> "$GITHUB_ENV"
+          # UCRT: only the x64 ucrt DLLs dir, highest version.
+          ucrt="$(find "/c/Program Files (x86)/Windows Kits/10/Redist" -type f \
+            -path '*/ucrt/DLLs/x64/ucrtbase.dll' -print 2>/dev/null | sort -V | tail -n1 || true)"
+          [[ -n "$ucrt" ]] || { echo "::error:: ucrtbase.dll not found under Windows Kits ucrt/DLLs/x64"; exit 1; }
+          ucrt_redist="$(dirname "$ucrt")"
+          echo "UCRT_REDIST=$ucrt_redist" >> "$GITHUB_ENV"
+          echo "$vc_redist"
+          echo "$ucrt_redist"
+      - name: Check PE dependencies
+        run: |
+          set -euo pipefail
+          packaging/scripts/check-pe-deps.sh win-stage --vc-redist "$VC_REDIST" --ucrt-redist "$UCRT_REDIST"
+      - name: Build installer
+        run: |
+          set -euo pipefail
+          iscc="/c/Program Files (x86)/Inno Setup 6/ISCC.exe"
+          if [[ ! -f "$iscc" ]]; then
+            echo "ISCC not at the expected path; installing Inno Setup via chocolatey"
+            choco install innosetup -y --no-progress
+            echo "/c/ProgramData/chocolatey/bin" >> "$GITHUB_PATH"
+          fi
+          [[ -f "$iscc" ]] || { echo "::error:: ISCC.exe not found"; exit 1; }
+          mkdir -p win-dist
+          stage_win="$(cygpath -w "$PWD/win-stage")"
+          dist_win="$(cygpath -w "$PWD/win-dist")"
+          "$iscc" \
+            "/DAppVersion=${{ needs.meta.outputs.version }}" \
+            "/DStageDir=$stage_win" \
+            "/DOutputDir=$dist_win" \
+            packaging/windows/fuzzygram.iss
+      - name: Rename with suffix
+        run: |
+          set -euo pipefail
+          suffix="${{ needs.meta.outputs.suffix }}"
+          mv "win-dist/fuzzygram-${{ needs.meta.outputs.version }}-windows-x64-setup.exe" \
+             "fuzzygram-${{ needs.meta.outputs.version }}-windows-x64-setup${suffix}.exe"
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-setup
+          path: fuzzygram-*-windows-x64-setup*.exe
+
+  smoke-debian:
+    name: Smoke the Debian package
+    runs-on: ubuntu-latest
+    container: debian:bookworm
+    timeout-minutes: 20
+    needs: [linux-build, meta]
+    env:
+      HOME: /root
+    steps:
+      - name: Download .deb
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-deb
+          path: deb
+      - name: Install package
+        run: |
+          apt-get update
+          apt-get install -y ./deb/fuzzygram_*.deb
+      - name: Run self-check and validate the report
+        shell: bash
+        run: |
+          rc=0
+          fuzzygram --self-check report.txt || rc=$?
+          cat report.txt
+          if [[ "$rc" -ne 0 ]]; then
+            echo "::error:: fuzzygram --self-check exited $rc"
+            exit 1
+          fi
+          if [[ "${{ needs.meta.outputs.is_tag }}" == "true" ]]; then
+            grep -q '^api_credentials: baked$' report.txt \
+              || { echo "::error:: api_credentials not baked"; exit 1; }
+          fi
+      - name: Upload report
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-debian-report
+          path: report.txt
+
+  smoke-arch:
+    name: Smoke the Arch package
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    timeout-minutes: 20
+    needs: [arch-package, meta]
+    env:
+      HOME: /root
+    steps:
+      - name: Download package
+        uses: actions/download-artifact@v4
+        with:
+          name: arch-pkg
+          path: pkg
+      - name: Install package
+        run: |
+          pacman -Syu --noconfirm
+          pacman -U --noconfirm ./pkg/fuzzygram-*-x86_64*.pkg.tar.zst
+      - name: Run self-check and validate the report
+        shell: bash
+        run: |
+          rc=0
+          fuzzygram --self-check report.txt || rc=$?
+          cat report.txt
+          if [[ "$rc" -ne 0 ]]; then
+            echo "::error:: fuzzygram --self-check exited $rc"
+            exit 1
+          fi
+          if [[ "${{ needs.meta.outputs.is_tag }}" == "true" ]]; then
+            grep -q '^api_credentials: baked$' report.txt \
+              || { echo "::error:: api_credentials not baked"; exit 1; }
+          fi
+      - name: Upload report
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-arch-report
+          path: report.txt
+
+  smoke-windows:
+    name: Smoke the Windows installer
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 20
+    needs: [windows-build, meta]
+    steps:
+      - name: Download installer
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-setup
+          path: setup
+      - name: Install silently and run self-check
+        run: |
+          set -euo pipefail
+          export MSYS_NO_PATHCONV=1
+          installer="$(ls setup/fuzzygram-*-windows-x64-setup*.exe)"
+          install_dir="$RUNNER_TEMP/fuzzygram-install"
+          "$installer" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART "/DIR=$install_dir"
+          report="$GITHUB_WORKSPACE\\report.txt"
+          export HOME="$RUNNER_TEMP"
+          powershell -NoProfile -Command "
+            \$install = '$install_dir';
+            \$report = '$report';
+            Write-Host ('Running: ' + (Join-Path \$install 'fuzzygram.exe'));
+            \$p = Start-Process -FilePath (Join-Path \$install 'fuzzygram.exe') -ArgumentList '--self-check', \$report -Wait -PassThru -WorkingDirectory \$install;
+            Write-Host ('ExitCode: ' + \$p.ExitCode);
+            if (\$p.ExitCode -ne 0) { exit \$p.ExitCode }
+          "
+          report_posix="$(cygpath -u "$report")"
+          cat "$report_posix"
+          if [[ "${{ needs.meta.outputs.is_tag }}" == "true" ]]; then
+            grep -q '^api_credentials: baked$' "$report_posix" \
+              || { echo "::error:: api_credentials not baked"; exit 1; }
+          fi
+      - name: Upload report
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-windows-report
+          path: report.txt
+
+  publish:
+    name: Publish GitHub Release
+    if: needs.meta.outputs.is_tag == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs:
+      - meta
+      - linux-build
+      - arch-package
+      - windows-build
+      - smoke-debian
+      - smoke-arch
+      - smoke-windows
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Download the three packages
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-deb
+          path: rel
+      - name: Download the Arch package
+        uses: actions/download-artifact@v4
+        with:
+          name: arch-pkg
+          path: rel
+      - name: Download the Windows installer
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-setup
+          path: rel
+      - name: Require exactly the three packages and write SHA256SUMS
+        run: |
+          set -euo pipefail
+          version="${{ needs.meta.outputs.version }}"
+          deb="rel/fuzzygram_${version}_amd64.deb"
+          arch="rel/fuzzygram-${version}-1-x86_64.pkg.tar.zst"
+          exe="rel/fuzzygram-${version}-windows-x64-setup.exe"
+          [[ -f "$deb" ]] || { echo "::error:: missing $deb"; exit 1; }
+          [[ -f "$arch" ]] || { echo "::error:: missing $arch"; exit 1; }
+          [[ -f "$exe" ]] || { echo "::error:: missing $exe"; exit 1; }
+          count="$(find rel -maxdepth 1 -type f | wc -l)"
+          [[ "$count" -eq 3 ]] || { echo "::error:: expected exactly 3 files in rel/, found $count"; exit 1; }
+          (
+            cd rel
+            sha256sum "fuzzygram_${version}_amd64.deb" \
+                      "fuzzygram-${version}-1-x86_64.pkg.tar.zst" \
+                      "fuzzygram-${version}-windows-x64-setup.exe" > SHA256SUMS
+          )
+          cat rel/SHA256SUMS
+      - name: Ensure no release already exists for the tag
+        run: |
+          set -euo pipefail
+          tag="v${{ needs.meta.outputs.version }}"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error:: a release for $tag already exists; delete the draft and rerun"
+            exit 1
+          fi
+      - name: Create the draft release and upload assets
+        run: |
+          set -euo pipefail
+          version="${{ needs.meta.outputs.version }}"
+          tag="v$version"
+          notes="$(mktemp)"
+          cat > "$notes" <<EOF
+          # Fuzzygram $version
+
+          Fuzzygram is a native Telegram client for the desktop.
+
+          ## Linux (Debian / Ubuntu)
+
+          Install the .deb with your package manager (it depends on ffmpeg, which
+          apt pulls in automatically):
+
+          \`\`\`
+          sudo apt install ./fuzzygram_${version}_amd64.deb
+          \`\`\`
+
+          To upgrade to a later Fuzzygram, install the newer .deb the same way.
+
+          ## Arch Linux
+
+          \`\`\`
+          sudo pacman -U fuzzygram-${version}-1-x86_64.pkg.tar.zst
+          \`\`\`
+
+          Upgrade in place with \`pacman -U\` on the new package; the package manager
+          keeps the rest of the system consistent.
+
+          ## Windows
+
+          Run the installer. Windows SmartScreen may warn that the app and the
+          installer are unsigned: choose "More info" then "Run anyway". Fuzzygram
+          is not code-signed yet. The installer places TDLib, NTgCalls and FFmpeg
+          next to the application.
+          EOF
+          gh release create "$tag" \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft \
+            --verify-tag \
+            --title "Fuzzygram $version" \
+            --notes-file "$notes" \
+            "rel/fuzzygram_${version}_amd64.deb" \
+            "rel/fuzzygram-${version}-1-x86_64.pkg.tar.zst" \
+            "rel/fuzzygram-${version}-windows-x64-setup.exe" \
+            "rel/SHA256SUMS"
+      - name: Publish the release (un-draft)
+        run: |
+          set -euo pipefail
+          tag="v${{ needs.meta.outputs.version }}"
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false
