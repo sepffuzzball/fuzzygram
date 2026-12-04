@@ -1456,6 +1456,21 @@ pub enum TgEvent {
     /// `chats`, or an `ok`/`error`). Raw JSON is retained so the session can
     /// exact-correlate by `@extra` and only store a genuine `chats` list.
     ExceptionsReply(String),
+    /// A correlated `fztr`-prefixed `translateMessageText` reply. The request
+    /// payload (chat id, message id, target language, sequence) is decoded from
+    /// the `@extra` itself, so no session state is needed to route it; `result`
+    /// is `Ok` with the translated `formattedText`, or `Err` with the TDLib
+    /// error message. `lang` is never logged. `seq` correlates the reply to the
+    /// specific in-flight request; a stale reply (message edited/deleted while
+    /// the request was in flight) carries a seq no longer in the pending map,
+    /// so it is dropped instead of re-inserting a cache entry for the old text.
+    MessageTranslated {
+        chat_id: i64,
+        message_id: i64,
+        lang: String,
+        seq: u64,
+        result: Result<crate::telegram::rich_text::FormattedText, String>,
+    },
 }
 impl TgEvent {
     /// Build an [`TgEvent::Auth`] event from a typed state, reconstructing a minimal
@@ -1816,6 +1831,25 @@ impl fmt::Debug for TgEvent {
                 .finish(),
             TgEvent::ScopeReply(_) => f.write_str("ScopeReply(<redacted>)"),
             TgEvent::ExceptionsReply(_) => f.write_str("ExceptionsReply(<redacted>)"),
+            TgEvent::MessageTranslated {
+                chat_id,
+                message_id,
+                lang,
+                seq,
+                result,
+            } => {
+                let outcome = match result {
+                    Ok(_) => "ok",
+                    Err(_) => "error",
+                };
+                f.debug_struct("MessageTranslated")
+                    .field("chat_id", chat_id)
+                    .field("message_id", message_id)
+                    .field("lang", lang)
+                    .field("seq", seq)
+                    .field("result", &outcome)
+                    .finish()
+            }
         }
     }
 }

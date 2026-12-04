@@ -31,11 +31,12 @@ pub enum MenuItemId {
     RemindMe,
     Select,
     Details,
+    Translate,
 }
 
 impl MenuItemId {
     /// All arrangeable items, in default order.
-    pub const ALL: [MenuItemId; 12] = [
+    pub const ALL: [MenuItemId; 13] = [
         MenuItemId::Reply,
         MenuItemId::React,
         MenuItemId::CopyText,
@@ -48,6 +49,7 @@ impl MenuItemId {
         MenuItemId::RemindMe,
         MenuItemId::Select,
         MenuItemId::Details,
+        MenuItemId::Translate,
     ];
 
     /// The stable string id used for persistence (never changes).
@@ -66,6 +68,7 @@ impl MenuItemId {
             MenuItemId::RemindMe => "remind_me",
             MenuItemId::Select => "select",
             MenuItemId::Details => "details",
+            MenuItemId::Translate => "translate",
         }
     }
 
@@ -91,14 +94,16 @@ impl MenuItemId {
             MenuItemId::RemindMe => "Remind me...",
             MenuItemId::Select => "Select",
             MenuItemId::Details => "Message details",
+            MenuItemId::Translate => "Translate",
         }
     }
 }
 
 /// The default (shipped) order of the arrangeable items. Reproduces the historical
-/// context-menu order exactly.
+/// context-menu order exactly, with the newer `Translate` item appended (existing
+/// persisted orders that lack it get it appended by [`ordered_ids`]).
 #[must_use]
-pub const fn default_order() -> [MenuItemId; 12] {
+pub const fn default_order() -> [MenuItemId; 13] {
     MenuItemId::ALL
 }
 
@@ -196,6 +201,7 @@ mod tests {
                 "remind_me",
                 "select",
                 "details",
+                "translate",
             ]
         );
     }
@@ -255,6 +261,7 @@ mod tests {
                 MenuItemId::ForwardSaved,
                 MenuItemId::RemindMe,
                 MenuItemId::Select,
+                MenuItemId::Translate,
             ]
         );
     }
@@ -316,5 +323,22 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// A persisted order written before `translate` existed must still include the
+    /// new item: `ordered_ids`/`effective_order` append missing items (visible by
+    /// default), so an old saved order never silently drops the new affordance.
+    #[test]
+    fn effective_order_includes_translate_for_old_saved_order() {
+        let prefs = prefs_with_menu(vec![MenuItemPref {
+            id: "reply".to_string(),
+            visible: true,
+        }]);
+        let eff = effective_order(&prefs);
+        assert!(eff.contains(&MenuItemId::Reply));
+        assert!(eff.contains(&MenuItemId::Translate));
+        // The new item is appended after the historical default-order items.
+        assert_eq!(*eff.last().unwrap(), MenuItemId::Translate);
+        assert!(ordered_ids(&prefs).contains(&MenuItemId::Translate));
     }
 }

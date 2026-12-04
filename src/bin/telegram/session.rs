@@ -108,6 +108,10 @@ use crate::telegram::sponsored_ui::{
 };
 use crate::telegram::startup::LastOpened;
 use crate::telegram::stories;
+use crate::telegram::translate::{
+    LanguagePrefs, TRANSLATE_PENDING_CAP, TRANSLATION_CACHE_CAP, TranslationCache,
+    TranslationEntry, TranslationKey, TranslationState, build_translate_extra,
+};
 use crate::ui::appearance::{AppearancePrefs, bubble_corners, control_radius, paint_tail};
 use crate::ui::media_folders;
 use crate::ui::theme::Palette;
@@ -2770,6 +2774,17 @@ struct GroupCallState {
     screen_tex: Option<egui::TextureHandle>,
 }
 
+/// The reveal-state bucket for a single rendered body (a source message or a translated
+/// rendering). The `translation` flag keeps a translated rendering's reveal set and interact
+/// id separate from the source's, so revealing a spoiler block in one never reveals it in
+/// the other, and the rich-text interact surface ids never collide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct SpoilerKey {
+    chat_id: i64,
+    message_id: i64,
+    translation: bool,
+}
+
 /// A full connected session: the client plus UI-managed state.
 pub struct TelegramSession {
     pub client: Box<dyn TgClient>,
@@ -3002,6 +3017,21 @@ pub struct TelegramSession {
     /// The message display preferences (12/24-hour clock). `Arc` shared with the host;
     /// replaced via `set_message_prefs` (cheap ptr-eq skip).
     message_prefs: std::sync::Arc<MessagePrefs>,
+    /// The target-language preference for in-app message translation (the "Translate to"
+    /// setting). `Arc` shared with the host; replaced via `set_language_prefs` (cheap
+    /// ptr-eq skip).
+    language_prefs: std::sync::Arc<LanguagePrefs>,
+    /// Bounded per-session translation cache (one entry per message+language). Evicted on
+    /// content edit / deletion so stale translations never render.
+    translation_cache: TranslationCache,
+    /// In-flight `translateMessageText` requests, bounded, keyed by (chat_id, message_id,
+    /// lang) -> the request `@extra` sequence. Oldest entries are evicted first when the
+    /// bound is exceeded.
+    pending_translate: std::collections::HashMap<(i64, i64, String), u64>,
+    /// FIFO insertion order for [`Self::pending_translate`], so eviction is oldest-first.
+    pending_translate_order: std::collections::VecDeque<(i64, i64, String)>,
+    /// Monotonic counter for the `fztr` `@extra` sequence (never logged).
+    translate_seq: u64,
     /// Local alias edits staged by the contact-profile window during rendering
     /// (`(user_id, Some(alias))` to set, `(user_id, None)` to clear). The host drains
     /// this after each frame and applies it to the shared [`PrivacyPrefs`] so the alias
@@ -3410,10 +3440,12 @@ pub struct TelegramSession {
     /// can locate and click a reaction on a photo message. Cleared each bubble render.
     #[cfg(test)]
     reaction_chip_rects: Vec<egui::Rect>,
-    /// Per-message revealed spoiler indices (keyed chat_id, message_id). A spoiler block is
-    /// rendered hidden until the user clicks it; this is the only place the reveal state lives
-    /// and it is dropped when the message leaves the store (no persistent memory growth).
-    revealed_spoilers: HashMap<(i64, i64), HashSet<usize>>,
+    /// Per-message revealed spoiler indices. A spoiler block is rendered hidden until the
+    /// user clicks it; this is the only place the reveal state lives and it is dropped when
+    /// the message leaves the store (no persistent memory growth). The `translation` flag
+    /// keys a translated rendering's reveal set (and interact id) separately from the
+    /// source's, so revealing a spoiler in one never reveals it in the other.
+    revealed_spoilers: HashMap<SpoilerKey, HashSet<usize>>,
     /// Per-message SFW media the user clicked to reveal this session (keyed chat_id,
     /// message_id). While [`super::sfw`] conceals media and [`PrivacyPrefs::sfw_mode`] is on,
     /// a revealed key renders through the normal path (downloads included). Cleared when
@@ -3919,6 +3951,11 @@ impl TelegramSession {
             privacy: std::sync::Arc::new(PrivacyPrefs::default()),
             media: std::sync::Arc::new(MediaPrefs::default()),
             message_prefs: std::sync::Arc::new(MessagePrefs::default()),
+            language_prefs: std::sync::Arc::new(LanguagePrefs::default()),
+            translation_cache: TranslationCache::with_cap(TRANSLATION_CACHE_CAP),
+            pending_translate: std::collections::HashMap::new(),
+            pending_translate_order: std::collections::VecDeque::new(),
+            translate_seq: 0,
             pending_alias_edits: Vec::new(),
             compiled_filters: CompiledFilters::from_prefs(&PrivacyPrefs::default()),
             last_filters: Vec::new(),
@@ -4321,6 +4358,15 @@ impl TelegramSession {
             return;
         }
         self.message_prefs = prefs;
+    }
+    /// Replace the shared language preferences (the "Translate to" target). Cheap
+    /// pointer-equality skip so it is safe to call every frame. The session reads the
+    /// target language while rendering the translate affordance.
+    pub fn set_language_prefs(&mut self, prefs: Arc<LanguagePrefs>) {
+        if Arc::ptr_eq(&self.language_prefs, &prefs) {
+            return;
+        }
+        self.language_prefs = prefs;
     }
     /// Take any pending composer-settings edit staged by this session this frame,
     /// returning the modified prefs (if any) and clearing the pending flag. The host
@@ -10818,6 +10864,15 @@ impl TelegramSession {
             } => {
                 self.cancel_transfer_if_deleted(chat_id, &message_ids);
                 self.on_delete_messages(chat_id, &message_ids);
+            }
+            TgEvent::MessageTranslated {
+                chat_id,
+                message_id,
+                lang,
+                seq,
+                result,
+            } => {
+                self.on_message_translated(chat_id, message_id, &lang, seq, result);
             }
             TgEvent::ChatReadInbox {
                 chat_id,
@@ -19858,6 +19913,159 @@ impl TelegramSession {
         }
         self.early_events.insert((chat_id, temp_id), result);
     }
+    /// Request a client-side translation of `message_id` into `lang` via TDLib
+    /// `translateMessageText`. Never re-requests while a request is already in flight for
+    /// the same message+language (the cache records a [`TranslationState::Pending`]); the
+    /// in-flight map is bounded and oldest-evicted.
+    fn request_translation(&mut self, chat_id: i64, message_id: i64, lang: String) {
+        let key = TranslationKey::new(chat_id, message_id, lang.clone());
+        match self.translation_cache.get_mut(&key) {
+            Some(entry) if matches!(entry.state, TranslationState::Pending) => return,
+            Some(entry) => {
+                entry.state = TranslationState::Pending;
+                entry.show_original = false;
+            }
+            None => {
+                self.translation_cache.insert(
+                    key.clone(),
+                    TranslationEntry {
+                        state: TranslationState::Pending,
+                        show_original: false,
+                    },
+                );
+            }
+        }
+        // Bounded in-flight set (oldest first). A transient map only caps outstanding
+        // requests; the cache already prevents re-requesting a pending message.
+        let pk = (chat_id, message_id, lang.clone());
+        if !self.pending_translate.contains_key(&pk) {
+            if self.pending_translate.len() >= TRANSLATE_PENDING_CAP
+                && let Some(oldest) = self.pending_translate_order.pop_front()
+            {
+                self.pending_translate.remove(&oldest);
+                // The evicted request is dropped, so its cache entry must not stay Pending
+                // forever (a later Retry would be impossible). Mark it Failed so the
+                // under-bubble affordance offers a Retry instead.
+                let evicted = TranslationKey::new(oldest.0, oldest.1, oldest.2);
+                if let Some(e) = self.translation_cache.get_mut(&evicted) {
+                    e.state = TranslationState::Failed;
+                }
+            }
+            self.translate_seq += 1;
+            self.pending_translate
+                .insert(pk.clone(), self.translate_seq);
+            self.pending_translate_order.push_back(pk);
+        }
+        let extra = build_translate_extra(chat_id, message_id, &lang, self.translate_seq);
+        let req = serde_json::json!({
+            "@type": "translateMessageText",
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "to_language_code": lang,
+            "tone": "",
+            "@extra": extra,
+        })
+        .to_string();
+        self.client.send(req);
+    }
+    /// Apply a `translateMessageText` reply. A reply is accepted only when it correlates to
+    /// the exact in-flight request (matching seq); a stale reply from a message that was
+    /// edited or deleted while the request was in flight no longer has that seq in the
+    /// pending map, so it is dropped and nothing is touched. On acceptance the reply only
+    /// updates the existing cache entry (never inserts a new one: `request_translation`
+    /// already created it as Pending), then clears the in-flight correlation.
+    fn on_message_translated(
+        &mut self,
+        chat_id: i64,
+        message_id: i64,
+        lang: &str,
+        seq: u64,
+        result: Result<crate::telegram::rich_text::FormattedText, String>,
+    ) {
+        let pk = (chat_id, message_id, lang.to_string());
+        if self.pending_translate.get(&pk) != Some(&seq) {
+            // A stale reply (the message was edited/deleted, evicting the in-flight request)
+            // must not re-insert a cache entry for the old text, and must not clear a newer
+            // pending correlation for this exact key.
+            return;
+        }
+        let state = match result {
+            Ok(ft) => TranslationState::Done {
+                text: ft.text,
+                entities: ft.entities,
+            },
+            Err(_) => TranslationState::Failed,
+        };
+        let key = TranslationKey::new(chat_id, message_id, lang);
+        if let Some(entry) = self.translation_cache.get_mut(&key) {
+            entry.state = state;
+            entry.show_original = false;
+        }
+        self.pending_translate.remove(&pk);
+        self.pending_translate_order.retain(|k| k != &pk);
+        // The reply wakes the client and repaints; no per-frame repaint is added here.
+    }
+    /// Drop every translation trace for a message: its cache entries (all languages) and any
+    /// in-flight request. Used on content edit and message delete so a reply for the old text
+    /// is rejected by the seq guard instead of re-inserting a stale cache entry.
+    fn evict_translation_for_message(&mut self, chat_id: i64, message_id: i64) {
+        self.translation_cache.evict_message(chat_id, message_id);
+        self.pending_translate_order
+            .retain(|k| k.0 != chat_id || k.1 != message_id);
+        self.pending_translate
+            .retain(|k, _| k.0 != chat_id || k.1 != message_id);
+    }
+    /// Render the under-bubble translation affordance line. Draws nothing when there is no
+    /// translation state for this message+language; Pending shows "Translating...", a
+    /// completed translation shows the Show-original toggle, and a failure shows the
+    /// retry affordance. The message text stays in the bubble in the Pending/Failed states.
+    fn render_translation_line(
+        &mut self,
+        ui: &mut egui::Ui,
+        m: &Message,
+        key: &TranslationKey,
+        lang: &str,
+    ) {
+        let Some(entry) = self.translation_cache.get(key).cloned() else {
+            return;
+        };
+        ui.add_space(2.0);
+        match &entry.state {
+            TranslationState::Pending => {
+                ui.label(egui::RichText::new("Translating...").weak().size(11.0));
+            }
+            TranslationState::Done { .. } => {
+                let text = if entry.show_original {
+                    "Show translation".to_string()
+                } else {
+                    format!("Translated to {lang} - Show original")
+                };
+                let resp = ui.add(
+                    egui::Label::new(egui::RichText::new(text).weak().size(11.0))
+                        .sense(egui::Sense::click()),
+                );
+                if resp.clicked() {
+                    if let Some(e) = self.translation_cache.get_mut(key) {
+                        e.show_original = !e.show_original;
+                    }
+                    ui.ctx().request_repaint();
+                }
+            }
+            TranslationState::Failed => {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Translation unavailable")
+                            .weak()
+                            .size(11.0),
+                    );
+                    if ui.small_button("Retry").clicked() {
+                        self.request_translation(m.chat_id, m.id, lang.to_string());
+                    }
+                });
+            }
+        }
+    }
+
     fn on_content_updated(&mut self, event: TgEvent) {
         let TgEvent::ContentUpdated {
             chat_id,
@@ -19873,6 +20081,11 @@ impl TelegramSession {
         else {
             return;
         };
+        // A content edit invalidates any prior translation of the old text; drop the cache
+        // entries so a stale translation never renders against the edited message. Any
+        // in-flight request for the old text is dropped too, so a late reply is rejected by
+        // the seq guard instead of re-inserting a stale cache entry.
+        self.evict_translation_for_message(chat_id, message_id);
         // A content edit invalidates any in-flight capture for this exact source, even
         // if the row is not currently loaded. Ordered before applying the metadata.
         self.invalidate_source(chat_id, message_id);
@@ -19890,7 +20103,16 @@ impl TelegramSession {
         }
         // New text means any previously revealed spoiler index into the old text is stale;
         // drop it so the edited message starts with all spoilers hidden again.
-        self.revealed_spoilers.remove(&(chat_id, message_id));
+        self.revealed_spoilers.remove(&SpoilerKey {
+            chat_id,
+            message_id,
+            translation: false,
+        });
+        self.revealed_spoilers.remove(&SpoilerKey {
+            chat_id,
+            message_id,
+            translation: true,
+        });
         match self
             .state
             .messages
@@ -20468,6 +20690,9 @@ impl TelegramSession {
         // capture behind (and no later reply writes to the catalog for it).
         for id in message_ids {
             self.invalidate_source(chat_id, *id);
+            // A deleted message's translation (if any) is gone; drop its cache entries and any
+            // in-flight request so a late reply cannot re-create a stale translation.
+            self.evict_translation_for_message(chat_id, *id);
             // A deleted sticker's preview is gone; discard it.
             self.clear_preview_for(chat_id, *id);
             // A deleted message that carried the chat's reply markup (or an inline
@@ -30209,6 +30434,17 @@ impl TelegramSession {
                 .map(|a| a.file_id),
         }
     }
+    /// Whether the bubble body of `m` is privacy-masked before rendering. Only streamer
+    /// mode masks the body text (phone numbers to bullets). A masked body must not be
+    /// replaced by a translation (the translation would reveal the masked phone), so the
+    /// Translate affordance is withheld for such a message.
+    fn body_masked(&self, m: &Message) -> bool {
+        if !self.privacy().streamer_mode {
+            return false;
+        }
+        let text = friendly_content(m);
+        crate::telegram::streamer::mask_phones_in_text(&text) != text
+    }
     /// Draw one rounded, bounded-width chat bubble (incoming left, outgoing right), with
     /// sender name, reply context, safe text and the media metadata note. The bubble is the
     /// right-click surface for the media save / reply / edit / delete context menu.
@@ -30255,6 +30491,18 @@ impl TelegramSession {
         self.sfw_tile_rect = None;
         #[cfg(test)]
         self.reaction_chip_rects.clear();
+        // A translation affordance applies only when the message carries text (or a
+        // caption, which the model exposes as `m.text`). The target language comes from
+        // the shared `language_prefs`; reading it here (before the frame closure) lets the
+        // bubble body substitute the translated text and the under-bubble line reuse the
+        // same key/entry without re-borrowing `self`.
+        let translate_lang = self.language_prefs.translate_to.clone();
+        let translate_key = TranslationKey::new(m.chat_id, m.id, translate_lang.clone());
+        let translate_entry = self.translation_cache.get(&translate_key).cloned();
+        // A privacy-masked body (streamer phone masking) is never replaced by a translation:
+        // the translation would expose the masked number, so the body is withheld from
+        // substitution and the Translate menu item is hidden for it.
+        let body_masked = self.body_masked(m);
         let inner = frame.show(ui, |ui| {
             ui.vertical(|ui| {
                 ui.set_max_width(max_w);
@@ -30307,6 +30555,29 @@ impl TelegramSession {
                     && masked_text
                         .as_deref()
                         .is_some_and(|masked| masked != text.as_str());
+                // In-app translation: when the translation for this message+language is done
+                // and the user is not showing the original again, substitute the translated
+                // text/entities for the bubble body. Rendered through the same rich-text path
+                // below (never a new renderer). A privacy-masked body (streamer phone mask)
+                // is not substituted. The pending/failed states keep the source text in the
+                // bubble and surface a line under it instead.
+                let show_translated = !body_masked
+                    && translate_entry.as_ref().is_some_and(|e| {
+                        matches!(e.state, TranslationState::Done { .. }) && !e.show_original
+                    });
+                let trans_ft: Option<rich_text::FormattedText> = if show_translated {
+                    match &translate_entry.as_ref().expect("done entry").state {
+                        TranslationState::Done { text, entities } => {
+                            Some(rich_text::FormattedText {
+                                text: text.clone(),
+                                entities: entities.clone(),
+                            })
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 if m.content_kind == ContentKind::NonText {
                     if !raster_ready && !sticker_ready {
                         ui.label(
@@ -30316,6 +30587,21 @@ impl TelegramSession {
                                 .strong(),
                         );
                     }
+                } else if let Some(ft) = &trans_ft {
+                    // A completed translation is on display: render it through the same
+                    // rich-text layout/paint path as the source, but with its own spoiler
+                    // reveal bucket so it never shares the source's reveal set.
+                    self.render_formatted_text(
+                        ui,
+                        ft,
+                        SpoilerKey {
+                            chat_id: m.chat_id,
+                            message_id: m.id,
+                            translation: true,
+                        },
+                        max_w,
+                        palette,
+                    );
                 } else if !m.entities.is_empty() && (m.custom_emoji.is_empty() || m.has_spoiler()) {
                     // Rich-text entity-bearing message (no custom emoji), or a message that
                     // carries a spoiler block: render through the shared layout_job path so
@@ -30506,6 +30792,10 @@ impl TelegramSession {
         resp.context_menu(|ui| {
             self.context_menu_items(ui, m, action, save, regular_private);
         });
+        // Under the bubble, render the translation affordance line for a message that has
+        // an in-flight / resolved / failed translation. While a completed translation is on
+        // display the menu item is hidden, so this line is the only surface to toggle it.
+        self.render_translation_line(ui, m, &translate_key, &translate_lang);
         resp
     }
     /// Render the per-message context-menu contents for one bubble.
@@ -30753,6 +31043,37 @@ impl TelegramSession {
                     ui.close();
                 }
             }
+            MenuItemId::Translate => {
+                // Translate the whole message via TDLib `translateMessageText` into the
+                // configured target language. Offered for any real message with non-empty
+                // text/caption; hidden once a completed translation is already on display
+                // (the bubble line then owns the Show-original toggle). A privacy-masked
+                // body (streamer phone masking) is never translated, so the item is hidden
+                // for it. Secret chats are allowed (the translation is in-app only, never a
+                // copy path).
+                let lang = self.language_prefs.translate_to.clone();
+                let key = TranslationKey::new(m.chat_id, m.id, lang.clone());
+                let translating_now = self.translation_cache.get(&key).is_some_and(|e| {
+                    matches!(e.state, TranslationState::Done { .. }) && !e.show_original
+                });
+                if m.id > 0
+                    && !m.text.is_empty()
+                    && !self.body_masked(m)
+                    && !translating_now
+                    && ui.button("Translate").clicked()
+                {
+                    match self.translation_cache.get(&key) {
+                        Some(e) if matches!(e.state, TranslationState::Done { .. }) => {
+                            // Already translated; just show the stored result (no re-request).
+                            if let Some(e) = self.translation_cache.get_mut(&key) {
+                                e.show_original = false;
+                            }
+                        }
+                        _ => self.request_translation(m.chat_id, m.id, lang),
+                    }
+                    ui.close();
+                }
+            }
         }
     }
     /// Render a text bubble that contains inline custom-emoji spans.
@@ -30895,27 +31216,52 @@ impl TelegramSession {
         max_w: f32,
         palette: Palette,
     ) {
-        let streamer = self.privacy().streamer_mode;
         let ft = rich_text::FormattedText {
             text: text.to_string(),
             entities: m.entities.clone(),
         };
+        self.render_formatted_text(
+            ui,
+            &ft,
+            SpoilerKey {
+                chat_id: m.chat_id,
+                message_id: m.id,
+                translation: false,
+            },
+            max_w,
+            palette,
+        );
+    }
+    /// Render an arbitrary [`rich_text::FormattedText`] through the same rich-text
+    /// layout/paint path (entity markup, links, spoilers). `spoiler_key` names the reveal
+    /// state bucket so a translation never shares the source message's spoiler reveal set
+    /// (its `translation` flag keys a separate set and interact id).
+    fn render_formatted_text(
+        &mut self,
+        ui: &mut egui::Ui,
+        ft: &rich_text::FormattedText,
+        spoiler_key: SpoilerKey,
+        max_w: f32,
+        palette: Palette,
+    ) {
+        let streamer = self.privacy().streamer_mode;
+        let text = &ft.text;
         let wrap_w = ui.available_width().min(max_w).max(1.0);
         let base = egui::TextFormat {
             font_id: egui::FontId::proportional(15.0),
             color: palette.text,
             ..Default::default()
         };
-        let revealed = self.revealed_spoilers.entry((m.chat_id, m.id)).or_default();
+        let revealed = self.revealed_spoilers.entry(spoiler_key).or_default();
         let (mut job, spans) =
-            rich_text::layout_job(&ft, &base, palette.accent, palette.panel, revealed);
+            rich_text::layout_job(ft, &base, palette.accent, palette.panel, revealed);
         job.wrap = egui::text::TextWrapping::wrap_at_width(wrap_w);
         let galley = ui.painter().layout_job(job);
         let (_, rect) = ui.allocate_space(galley.size());
         ui.painter().galley(rect.min, galley.clone(), palette.text);
         // Interaction surface for link / spoiler clicks. Uses an explicit stable per-message
         // id so the reveal/open click is never confused with the bubble's media interact.
-        let id = ui.id().with(("rich-text", m.chat_id, m.id));
+        let id = ui.id().with(("rich-text", spoiler_key));
         let resp = ui.interact(rect, id, egui::Sense::click());
         let mut open_url: Option<(String, Option<String>)> = None;
         let mut toggle_spoiler = None;
@@ -30963,7 +31309,7 @@ impl TelegramSession {
         }
         if let Some(idx) = toggle_spoiler {
             self.revealed_spoilers
-                .entry((m.chat_id, m.id))
+                .entry(spoiler_key)
                 .or_default()
                 .insert(idx);
             ui.ctx().request_repaint();
@@ -45522,9 +45868,14 @@ mod tests {
         let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
         setup_regular_private(&mut session, &handle);
         // A prior click revealed spoiler index 0 on this message.
-        session
-            .revealed_spoilers
-            .insert((5, 10), HashSet::from([0usize]));
+        session.revealed_spoilers.insert(
+            SpoilerKey {
+                chat_id: 5,
+                message_id: 10,
+                translation: false,
+            },
+            HashSet::from([0usize]),
+        );
         // An edit replaces the text and installs the new entities (not the stale previous ones).
         session.apply(TgEvent::ContentUpdated {
             chat_id: 5,
@@ -45555,8 +45906,269 @@ mod tests {
             crate::telegram::rich_text::EntityKind::TextUrl { .. }
         ));
         assert!(
-            !session.revealed_spoilers.contains_key(&(5, 10)),
+            !session.revealed_spoilers.contains_key(&SpoilerKey {
+                chat_id: 5,
+                message_id: 10,
+                translation: false
+            }),
             "an edit must reset the revealed-spoiler set for that message"
+        );
+    }
+    /// An edit that lands while a translation request is in flight evicts both the cached
+    /// entry and the in-flight correlation, so the eventual reply (for the old text) is
+    /// dropped instead of re-inserting a stale cache entry for the edited message.
+    #[test]
+    fn translate_reply_after_edit_is_dropped() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        // Request a translation for message 11 -> it is Pending and in flight (seq 1).
+        session.request_translation(5, 11, "en".to_string());
+        let key = TranslationKey::new(5, 11, "en");
+        assert!(matches!(
+            session.translation_cache.get(&key).map(|e| &e.state),
+            Some(TranslationState::Pending)
+        ));
+        assert_eq!(
+            session.pending_translate.get(&(5, 11, "en".to_string())),
+            Some(&1)
+        );
+        // Edit the message while the request is in flight.
+        session.apply(TgEvent::ContentUpdated {
+            chat_id: 5,
+            message_id: 11,
+            text: "edited text".to_string(),
+            content_kind: ContentKind::Text,
+            plain_text: false,
+            media: None,
+            poll: None,
+            custom_emoji: Vec::new(),
+            entities: Vec::new(),
+        });
+        // The edit evicted the cached entry and the in-flight correlation.
+        assert!(session.translation_cache.get(&key).is_none());
+        assert!(
+            !session
+                .pending_translate
+                .contains_key(&(5, 11, "en".to_string()))
+        );
+        // The late reply for the old text must not re-create a stale cache entry.
+        session.apply(TgEvent::MessageTranslated {
+            chat_id: 5,
+            message_id: 11,
+            lang: "en".to_string(),
+            seq: 1,
+            result: Ok(rich_text::FormattedText {
+                text: "old-text translation".to_string(),
+                entities: Vec::new(),
+            }),
+        });
+        assert!(
+            session.translation_cache.get(&key).is_none(),
+            "a reply for the pre-edit text must not leave a stale cache entry"
+        );
+        assert!(session.pending_translate.is_empty());
+        // The edited message still shows its own text, not the stale translation.
+        assert_eq!(session.state.messages[&5][&11].text, "edited text");
+    }
+    /// A reply whose `seq` no longer matches the in-flight correlation is stale and is dropped
+    /// without clearing the (newer) pending request or mutating the cache entry.
+    #[test]
+    fn translate_reply_with_stale_seq_is_dropped() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        session.request_translation(5, 11, "en".to_string());
+        let key = TranslationKey::new(5, 11, "en");
+        // A stale seq (not the in-flight 1) must be ignored.
+        session.apply(TgEvent::MessageTranslated {
+            chat_id: 5,
+            message_id: 11,
+            lang: "en".to_string(),
+            seq: 7,
+            result: Ok(rich_text::FormattedText {
+                text: "stale".to_string(),
+                entities: Vec::new(),
+            }),
+        });
+        // The request stays pending and the cache entry is untouched (still Pending).
+        assert_eq!(
+            session.pending_translate.get(&(5, 11, "en".to_string())),
+            Some(&1)
+        );
+        assert!(matches!(
+            session.translation_cache.get(&key).map(|e| &e.state),
+            Some(TranslationState::Pending)
+        ));
+        // The matching seq (1) still lands normally; a stale reply never cleared it.
+        session.apply(TgEvent::MessageTranslated {
+            chat_id: 5,
+            message_id: 11,
+            lang: "en".to_string(),
+            seq: 1,
+            result: Ok(rich_text::FormattedText {
+                text: "hello".to_string(),
+                entities: Vec::new(),
+            }),
+        });
+        assert!(session.pending_translate.is_empty());
+        assert!(matches!(
+            session.translation_cache.get(&key).map(|e| &e.state),
+            Some(TranslationState::Done { .. })
+        ));
+    }
+    /// When the bounded in-flight set evicts the oldest pending request, that request's cache
+    /// entry is marked Failed (never left Pending forever), so a later Retry re-requests it.
+    #[test]
+    fn translate_pending_eviction_marks_failed() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        // Issue one more distinct request than the in-flight cap, so the oldest is evicted.
+        let cap = crate::telegram::translate::TRANSLATE_PENDING_CAP as i64;
+        for id in 1..=(crate::telegram::translate::TRANSLATE_PENDING_CAP + 1) {
+            session.request_translation(5, id as i64, "en".to_string());
+        }
+        // The first (oldest) request was evicted from the pending set, but its cache entry is
+        // Failed (so Retry works) rather than stuck Pending.
+        let evicted = TranslationKey::new(5, 1, "en");
+        assert!(
+            !session
+                .pending_translate
+                .contains_key(&(5, 1, "en".to_string())),
+            "the oldest in-flight request must be evicted at the cap"
+        );
+        assert!(
+            matches!(
+                session.translation_cache.get(&evicted).map(|e| &e.state),
+                Some(TranslationState::Failed),
+            ),
+            "the evicted request's cache entry must be Failed, not stuck Pending"
+        );
+        // A newer request (the last one issued) is still Pending and in flight.
+        let newest = TranslationKey::new(5, cap + 1, "en");
+        assert!(matches!(
+            session.translation_cache.get(&newest).map(|e| &e.state),
+            Some(TranslationState::Pending)
+        ));
+        assert_eq!(
+            session.pending_translate.len(),
+            crate::telegram::translate::TRANSLATE_PENDING_CAP,
+            "the pending set must stay capped"
+        );
+    }
+    /// A translated rendering carries its own spoiler reveal bucket and interact id, so
+    /// revealing a spoiler block in the translation never reveals the source's identical
+    /// block, and the two buckets stay distinct.
+    #[test]
+    fn translated_spoiler_reveal_is_separate() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        establish_identity(&mut session, &handle);
+        let source_ft = rich_text::FormattedText {
+            text: "hidden secret".to_string(),
+            entities: vec![rich_text::TextEntity {
+                offset_utf16: 0,
+                length_utf16: 13,
+                kind: rich_text::EntityKind::Spoiler,
+            }],
+        };
+        let trans_ft = rich_text::FormattedText {
+            text: "traduit secret".to_string(),
+            entities: vec![rich_text::TextEntity {
+                offset_utf16: 0,
+                length_utf16: 15,
+                kind: rich_text::EntityKind::Spoiler,
+            }],
+        };
+        let skey = SpoilerKey {
+            chat_id: 5,
+            message_id: 11,
+            translation: false,
+        };
+        let tkey = SpoilerKey {
+            chat_id: 5,
+            message_id: 11,
+            translation: true,
+        };
+        assert_ne!(
+            skey, tkey,
+            "the source and translation must use distinct buckets"
+        );
+        // Render both through the real rich-text path; each creates its own reveal bucket.
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    session.render_formatted_text(ui, &source_ft, skey, 800.0, Palette::dark());
+                    session.render_formatted_text(ui, &trans_ft, tkey, 800.0, Palette::dark());
+                });
+            },
+        );
+        assert!(session.revealed_spoilers.contains_key(&skey));
+        assert!(session.revealed_spoilers.contains_key(&tkey));
+        // Revealing a spoiler index in the translation bucket must not reveal the source's.
+        session.revealed_spoilers.entry(tkey).or_default().insert(0);
+        assert!(
+            !session
+                .revealed_spoilers
+                .get(&skey)
+                .is_some_and(|s| s.contains(&0)),
+            "revealing a spoiler in the translation must not reveal it in the source"
+        );
+    }
+    /// A privacy-masked bubble body (streamer phone masking) is never translated: the
+    /// "Translate" menu item is hidden for the message, and the masked original is kept.
+    #[test]
+    fn translate_hidden_for_masked_message() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        // A phone-bearing body is masked in streamer mode.
+        session.apply(TgEvent::NewMessage(text_message(
+            12,
+            5,
+            false,
+            "call +1 555 123 4567",
+        )));
+        let masked = text_message(12, 5, false, "call +1 555 123 4567");
+        std::sync::Arc::make_mut(&mut session.privacy).streamer_mode = true;
+        assert!(
+            session.body_masked(&masked),
+            "a phone-bearing body is masked in streamer mode"
+        );
+        // The Translate menu item is hidden for the masked message.
+        let masked_text = render_collected_text(&mut session, |s, ui| {
+            let mut action = None;
+            let mut save = None;
+            s.context_menu_items(ui, &masked, &mut action, &mut save, true);
+        });
+        assert!(
+            !masked_text.contains("Translate"),
+            "Translate must be hidden for a privacy-masked body: {masked_text}"
+        );
+        // Without a phone, the same message body is not masked and Translate is offered.
+        std::sync::Arc::make_mut(&mut session.privacy).streamer_mode = false;
+        let plain = text_message(12, 5, false, "call +1 555 123 4567");
+        assert!(!session.body_masked(&plain));
+        let plain_text = render_collected_text(&mut session, |s, ui| {
+            let mut action = None;
+            let mut save = None;
+            s.context_menu_items(ui, &plain, &mut action, &mut save, true);
+        });
+        assert!(
+            plain_text.contains("Translate"),
+            "Translate must be offered when the body is not masked: {plain_text}"
         );
     }
     #[test]
@@ -51708,7 +52320,11 @@ mod tests {
         assert!(
             session
                 .revealed_spoilers
-                .get(&(10, 5))
+                .get(&SpoilerKey {
+                    chat_id: 10,
+                    message_id: 5,
+                    translation: false
+                })
                 .is_none_or(|s| s.is_empty()),
             "the spoiler must start hidden (no revealed index)"
         );

@@ -1,0 +1,466 @@
+//! Pure translation support: the allowlisted target-language list, the locale
+//! default resolution, the per-account translation cache, and the `fztr` request
+//! lane helpers. Side-effect free - the session wires it in.
+//!
+//! The language list below is copied VERBATIM from `docs/td_api.tl`, the
+//! `translateText.to_language_code` supported-value comment (lines 13673-13676);
+//! the same list is referenced by `translateMessageText`.
+
+use serde::{Deserialize, Serialize};
+
+use crate::telegram::rich_text::TextEntity;
+
+/// Every allowed `to_language_code` value, in the exact order the schema lists
+/// them (docs/td_api.tl lines 13673-13676, `translateText.to_language_code`).
+/// 116 entries.
+pub const TRANSLATE_LANGUAGES: &[&str] = &[
+    "af", "sq", "am", "ar", "hy", "az", "eu", "be", "bn", "bs", "bg", "ca", "ceb", "zh-CN", "zh",
+    "zh-Hans", "zh-TW", "zh-Hant", "co", "hr", "cs", "da", "nl", "en", "eo", "et", "fi", "fr",
+    "fy", "gl", "ka", "de", "el", "gu", "ht", "ha", "haw", "he", "iw", "hi", "hmn", "hu", "is",
+    "ig", "id", "in", "ga", "it", "ja", "jv", "kn", "kk", "km", "rw", "ko", "ku", "ky", "lo", "la",
+    "lv", "lt", "lb", "mk", "mg", "ms", "ml", "mt", "mi", "mr", "mn", "my", "ne", "no", "ny", "or",
+    "ps", "fa", "pl", "pt", "pt-BR", "pa", "ro", "ru", "sm", "gd", "sr", "st", "sn", "sd", "si",
+    "sk", "sl", "so", "es", "su", "sw", "sv", "tl", "tg", "ta", "tt", "te", "th", "tr", "tk", "uk",
+    "ur", "ug", "uz", "vi", "cy", "xh", "yi", "ji", "yo", "zu",
+];
+
+/// The safe fallback target language when no stored/preferred code is valid.
+pub const DEFAULT_TRANSLATE_LANGUAGE: &str = "en";
+
+/// Bound on the per-session translation cache (one entry per message+language).
+pub const TRANSLATION_CACHE_CAP: usize = 512;
+/// Bound on the number of in-flight translate requests the session tracks.
+pub const TRANSLATE_PENDING_CAP: usize = 64;
+
+/// Whether `code` is an allowed `to_language_code`.
+#[must_use]
+pub fn is_translate_lang(code: &str) -> bool {
+    TRANSLATE_LANGUAGES.contains(&code)
+}
+
+/// The locale environment variable, resolved LC_ALL -> LC_MESSAGES -> LANG
+/// (the caller reads env; the pure [`default_translate_language`] does not).
+/// Empty values are skipped, and `None` is returned when none is set.
+#[must_use]
+pub fn current_env_lang() -> Option<String> {
+    ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .iter()
+        .find_map(|var| std::env::var(var).ok().filter(|v| !v.is_empty()))
+}
+
+/// Resolve a target language from a raw locale string such as `LC_ALL` /
+/// `LC_MESSAGES` / `LANG` (or `None` for "no locale"). The locale's encoding
+/// and modifier suffixes are stripped; `zh_TW*`/`zh_HK*` map to `zh-TW`, other
+/// `zh*` to `zh-CN`, `C`/`POSIX` to `en`, and anything else is reduced to its
+/// lowercase two-letter prefix. The result is only returned if it is in
+/// [`TRANSLATE_LANGUAGES`]; otherwise `en` is returned.
+#[must_use]
+pub fn default_translate_language(env_lang: Option<&str>) -> String {
+    let Some(lang) = env_lang else {
+        return DEFAULT_TRANSLATE_LANGUAGE.to_string();
+    };
+    // Strip "en_US.UTF-8" -> "en_US", and "en_US@euro" -> "en_US".
+    let base = lang
+        .split('.')
+        .next()
+        .unwrap_or(lang)
+        .split('@')
+        .next()
+        .unwrap_or(lang)
+        .trim();
+    if base.eq_ignore_ascii_case("C") || base.eq_ignore_ascii_case("POSIX") {
+        return DEFAULT_TRANSLATE_LANGUAGE.to_string();
+    }
+    let candidate = if base.starts_with("zh_TW") || base.starts_with("zh_HK") {
+        "zh-TW".to_string()
+    } else if base.starts_with("zh") {
+        "zh-CN".to_string()
+    } else {
+        base.chars()
+            .take(2)
+            .collect::<String>()
+            .to_ascii_lowercase()
+    };
+    if is_translate_lang(&candidate) {
+        candidate
+    } else {
+        DEFAULT_TRANSLATE_LANGUAGE.to_string()
+    }
+}
+
+/// Persisted per-account language preferences (the "Translate to" target).
+/// Field is `#[serde(default)]` so a document written before the field existed,
+/// or missing it, falls back to the historical default.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LanguagePrefs {
+    /// The target language code for translation of message text.
+    pub translate_to: String,
+}
+
+impl Default for LanguagePrefs {
+    fn default() -> Self {
+        Self {
+            translate_to: default_translate_language(current_env_lang().as_deref()),
+        }
+    }
+}
+
+impl LanguagePrefs {
+    /// Clamp every field into its supported set. Idempotent. An unknown code
+    /// falls back to [`DEFAULT_TRANSLATE_LANGUAGE`].
+    pub fn sanitize(&mut self) {
+        if !is_translate_lang(&self.translate_to) {
+            self.translate_to = DEFAULT_TRANSLATE_LANGUAGE.to_string();
+        }
+    }
+
+    /// Serialize to canonical JSON.
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    /// Parse from JSON, failing closed. An invalid document returns
+    /// [`Self::default`] together with a path-free error message. A valid
+    /// document is sanitized before being returned.
+    #[must_use]
+    pub fn from_json(json: &str) -> (LanguagePrefs, Option<String>) {
+        match serde_json::from_str::<LanguagePrefs>(json) {
+            Ok(mut prefs) => {
+                prefs.sanitize();
+                (prefs, None)
+            }
+            Err(err) => (
+                LanguagePrefs::default(),
+                Some(format!("invalid language settings: {err}")),
+            ),
+        }
+    }
+}
+
+/// A scoped key for a translation of one message into one language.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TranslationKey {
+    pub chat_id: i64,
+    pub message_id: i64,
+    pub lang: String,
+}
+
+impl TranslationKey {
+    /// Build a key from an owned or borrowed language code.
+    #[must_use]
+    pub fn new(chat_id: i64, message_id: i64, lang: impl Into<String>) -> Self {
+        Self {
+            chat_id,
+            message_id,
+            lang: lang.into(),
+        }
+    }
+}
+
+/// The in-flight or resolved translation state for one key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TranslationState {
+    /// A request is outstanding; do not re-request until it resolves.
+    Pending,
+    /// A successful translation with the translated text and its entities.
+    Done {
+        text: String,
+        entities: Vec<TextEntity>,
+    },
+    /// The request failed (e.g. non-Premium) and may be retried.
+    Failed,
+}
+
+/// One cache entry: the resolved state plus the per-message "show original"
+/// override (whether the bubble deliberately shows the source text again).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranslationEntry {
+    pub state: TranslationState,
+    pub show_original: bool,
+}
+
+/// A bounded per-session translation cache. FIFO eviction: the oldest inserted
+/// entry is dropped first once the cache exceeds [`TRANSLATION_CACHE_CAP`],
+/// so it never grows unbounded. Entries are keyed by (chat_id, message_id,
+/// lang); evicting a message drops every language entry for it.
+#[derive(Debug, Default)]
+pub struct TranslationCache {
+    map: std::collections::HashMap<TranslationKey, TranslationEntry>,
+    order: std::collections::VecDeque<TranslationKey>,
+    cap: usize,
+}
+
+impl TranslationCache {
+    /// A new cache with the given bound.
+    #[must_use]
+    pub fn with_cap(cap: usize) -> Self {
+        Self {
+            map: std::collections::HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            cap,
+        }
+    }
+
+    /// The entry for a key, if any.
+    #[must_use]
+    pub fn get(&self, key: &TranslationKey) -> Option<&TranslationEntry> {
+        self.map.get(key)
+    }
+
+    /// A mutable reference to the entry for a key, if any.
+    #[must_use]
+    pub fn get_mut(&mut self, key: &TranslationKey) -> Option<&mut TranslationEntry> {
+        self.map.get_mut(key)
+    }
+
+    /// Insert (or replace) an entry for `key`. Evicts the oldest entry when the
+    /// cache would exceed its cap. Does nothing to existing order entries for
+    /// a key already present (the key stays at its original FIFO position).
+    #[allow(clippy::map_entry)]
+    pub fn insert(&mut self, key: TranslationKey, entry: TranslationEntry) {
+        if self.map.contains_key(&key) {
+            self.map.insert(key, entry);
+            return;
+        }
+        if self.order.len() >= self.cap
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.map.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, entry);
+    }
+
+    /// Drop every translation entry for a message (all languages). Used when the
+    /// message content is edited or the message is deleted.
+    pub fn evict_message(&mut self, chat_id: i64, message_id: i64) {
+        let mut removed: Vec<TranslationKey> = Vec::new();
+        self.map.retain(|key, _| {
+            if key.chat_id == chat_id && key.message_id == message_id {
+                removed.push(key.clone());
+                false
+            } else {
+                true
+            }
+        });
+        // Rebuild the FIFO order without the evicted keys.
+        self.order.retain(|key| !removed.contains(key));
+    }
+
+    /// The number of cached entries (for tests / stats).
+    #[must_use]
+    #[allow(dead_code)]
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// Whether the cache has no entries.
+    #[must_use]
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+}
+
+// ---------------------------------------------------------------- fztr lane
+
+/// Build the `fztr` correlation `@extra` for a translate request. The shape is
+/// `fztr:<chat_id>:<message_id>:<lang>:<seq>`; `seq` is a session-unique counter
+/// so two requests for the same message/language are still distinguishable.
+#[must_use]
+pub fn build_translate_extra(chat_id: i64, message_id: i64, lang: &str, seq: u64) -> String {
+    format!("fztr:{chat_id}:{message_id}:{lang}:{seq}")
+}
+
+/// Whether this lane owns an `@extra` token, and it has the exact translate
+/// shape. The suffix must be four colon-delimited parts: two int53 ids, a
+/// non-empty ASCII language code, and a decimal sequence. Any `fztr`-prefixed
+/// token that does not match is not this lane's.
+#[must_use]
+pub fn is_translate_extra(extra: &str) -> bool {
+    let Some(suffix) = extra.strip_prefix("fztr:") else {
+        return false;
+    };
+    let mut parts = suffix.split(':');
+    let (Some(chat), Some(msg), Some(lang), Some(seq), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    chat.parse::<i64>().is_ok()
+        && msg.parse::<i64>().is_ok()
+        && !lang.is_empty()
+        && lang.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && seq.parse::<u64>().is_ok()
+}
+
+/// Decode the correlation payload from an `fztr` `@extra`, returning the
+/// `(chat_id, message_id, lang, seq)` for the request. Returns `None` when the
+/// token is not this lane's exact shape.
+#[must_use]
+pub fn decode_translate_extra(extra: &str) -> Option<(i64, i64, String, u64)> {
+    let suffix = extra.strip_prefix("fztr:")?;
+    let mut parts = suffix.split(':');
+    let chat = parts.next()?.parse::<i64>().ok()?;
+    let msg = parts.next()?.parse::<i64>().ok()?;
+    let lang = parts.next()?.to_string();
+    let seq = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some()
+        || lang.is_empty()
+        || !lang.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return None;
+    }
+    Some((chat, msg, lang, seq))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn translate_languages_contains_en_and_zh_variants() {
+        assert!(is_translate_lang("en"));
+        assert!(is_translate_lang("zh"));
+        assert!(is_translate_lang("zh-CN"));
+        assert!(is_translate_lang("zh-TW"));
+        assert!(is_translate_lang("pt-BR"));
+        assert!(is_translate_lang("sr"));
+        assert!(!is_translate_lang("bogus"));
+        assert!(!is_translate_lang(""));
+        // The list is exactly the schema's canonical length.
+        assert_eq!(TRANSLATE_LANGUAGES.len(), 116);
+    }
+
+    #[test]
+    fn default_language_maps_zh_tw_and_zh_cn() {
+        assert_eq!(default_translate_language(Some("zh_TW.UTF-8")), "zh-TW");
+        assert_eq!(default_translate_language(Some("zh_HK")), "zh-TW");
+        assert_eq!(default_translate_language(Some("zh_CN.UTF-8")), "zh-CN");
+        assert_eq!(default_translate_language(Some("zh")), "zh-CN");
+        assert_eq!(default_translate_language(Some("zh.UTF-8")), "zh-CN");
+    }
+
+    #[test]
+    fn default_language_falls_back_to_en_for_c_and_unknown() {
+        assert_eq!(default_translate_language(Some("C")), "en");
+        assert_eq!(default_translate_language(Some("C.UTF-8")), "en");
+        assert_eq!(default_translate_language(Some("POSIX")), "en");
+        // A locale whose two-letter prefix is not in the allowlist falls back.
+        assert_eq!(default_translate_language(Some("xx_XX")), "en");
+        // No locale at all.
+        assert_eq!(default_translate_language(None), "en");
+    }
+
+    #[test]
+    fn cache_is_bounded_and_evicts() {
+        let mut cache = TranslationCache::with_cap(3);
+        cache.insert(
+            TranslationKey::new(1, 4000, "en"),
+            TranslationEntry {
+                state: TranslationState::Pending,
+                show_original: false,
+            },
+        );
+        cache.insert(
+            TranslationKey::new(1, 4001, "en"),
+            TranslationEntry {
+                state: TranslationState::Pending,
+                show_original: false,
+            },
+        );
+        cache.insert(
+            TranslationKey::new(1, 4002, "en"),
+            TranslationEntry {
+                state: TranslationState::Pending,
+                show_original: false,
+            },
+        );
+        assert_eq!(cache.len(), 3);
+        // Exceeding the cap evicts the oldest inserted entry (FIFO).
+        cache.insert(
+            TranslationKey::new(1, 4003, "en"),
+            TranslationEntry {
+                state: TranslationState::Pending,
+                show_original: false,
+            },
+        );
+        assert_eq!(cache.len(), 3);
+        assert!(
+            cache.get(&TranslationKey::new(1, 4000, "en")).is_none(),
+            "the oldest entry must be evicted"
+        );
+        assert!(cache.get(&TranslationKey::new(1, 4003, "en")).is_some());
+        // Re-inserting an existing key replaces in place and does not grow.
+        cache.insert(
+            TranslationKey::new(1, 4001, "en"),
+            TranslationEntry {
+                state: TranslationState::Done {
+                    text: "hi".into(),
+                    entities: Vec::new(),
+                },
+                show_original: false,
+            },
+        );
+        assert_eq!(cache.len(), 3);
+    }
+
+    #[test]
+    fn cache_evict_message_drops_all_langs() {
+        let mut cache = TranslationCache::with_cap(16);
+        for lang in ["en", "fr", "de"] {
+            cache.insert(
+                TranslationKey::new(1, 4000, lang),
+                TranslationEntry {
+                    state: TranslationState::Pending,
+                    show_original: false,
+                },
+            );
+        }
+        // A second message's entry must survive the eviction.
+        cache.insert(
+            TranslationKey::new(2, 4001, "en"),
+            TranslationEntry {
+                state: TranslationState::Pending,
+                show_original: false,
+            },
+        );
+        assert_eq!(cache.len(), 4);
+        cache.evict_message(1, 4000);
+        assert_eq!(cache.len(), 1);
+        // All language entries for message 4000 are gone.
+        for lang in ["en", "fr", "de"] {
+            assert!(
+                cache.get(&TranslationKey::new(1, 4000, lang)).is_none(),
+                "language {lang} entry must be evicted"
+            );
+        }
+        // The unrelated message is untouched.
+        assert!(cache.get(&TranslationKey::new(2, 4001, "en")).is_some());
+    }
+
+    #[test]
+    fn translate_extra_exact_shape_and_decode() {
+        let extra = build_translate_extra(-1001234567890, 4194304000, "zh-TW", 7);
+        assert_eq!(extra, "fztr:-1001234567890:4194304000:zh-TW:7");
+        assert!(is_translate_extra(&extra));
+        assert_eq!(
+            decode_translate_extra(&extra),
+            Some((-1001234567890, 4194304000, "zh-TW".to_string(), 7))
+        );
+        // Not this lane, and malformed shapes.
+        assert!(!is_translate_extra("fzq1"));
+        assert!(!is_translate_extra("fztr"));
+        assert!(!is_translate_extra("fztr:1:2:en"));
+        assert!(!is_translate_extra("fztr:1:2:en:7:extra"));
+        assert!(!is_translate_extra("fztr:x:2:en:7"));
+        assert!(decode_translate_extra("fzq1").is_none());
+        assert!(decode_translate_extra("fztr:1:2:en:7").is_some());
+    }
+}

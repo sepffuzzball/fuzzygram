@@ -45,6 +45,7 @@ use telegram::settings_search::{SettingsNav, SettingsSection};
 use telegram::shortcuts::{self, ShortcutAction};
 use telegram::startup::{self, LastOpened, StartupPrefs, StartupTarget};
 use telegram::td_hub::TdHub;
+use telegram::translate::LanguagePrefs;
 use ui::appearance::{AppearancePrefs, BubbleShape, Density};
 use ui::fonts::{self, FontFamilyEntry, FontPickerState};
 use ui::launcher_badge::LauncherBadge;
@@ -1675,6 +1676,9 @@ struct TelegramApp {
     /// Message display preferences (12/24-hour clock for bubble send/edit times).
     /// Kept in an `Arc` so the active session can be handed a cheap clone every frame.
     message_prefs: Arc<MessagePrefs>,
+    /// Language preferences (the "Translate to" target). Kept in an `Arc` so the active
+    /// session can be handed a cheap clone every frame.
+    language_prefs: Arc<LanguagePrefs>,
     /// Transient UI state for the Settings > Media "Composer" editor (template and
     /// replacement draft buffers).
     composer_ui: ComposerUiState,
@@ -1890,6 +1894,7 @@ impl TelegramApp {
     const MESSAGES_KEY: &str = "telegram_messages";
     const TRAY_KEY: &str = "telegram_tray";
     const STARTUP_KEY: &str = "telegram_startup";
+    const LANGUAGE_KEY: &str = "telegram_language";
     const LAST_OPENED_KEY: &str = "telegram_last_opened";
     const SCALE_RANGE: std::ops::RangeInclusive<u16> = 75..=200;
 
@@ -1989,6 +1994,7 @@ impl TelegramApp {
                     privacy: Arc::new(PrivacyPrefs::default()),
                     media: Arc::new(MediaPrefs::default()),
                     message_prefs: Arc::new(MessagePrefs::default()),
+                    language_prefs: Arc::new(LanguagePrefs::default()),
                     composer_ui: ComposerUiState::default(),
                     filter_editor: FilterEditorUi::default(),
                     alert_editor: AlertEditorUi::default(),
@@ -2100,6 +2106,7 @@ impl TelegramApp {
             privacy: Arc::new(PrivacyPrefs::default()),
             media: Arc::new(MediaPrefs::default()),
             message_prefs: Arc::new(MessagePrefs::default()),
+            language_prefs: Arc::new(LanguagePrefs::default()),
             composer_ui: ComposerUiState::default(),
             filter_editor: FilterEditorUi::default(),
             alert_editor: AlertEditorUi::default(),
@@ -2620,6 +2627,13 @@ impl TelegramApp {
             }
             self.message_prefs = Arc::new(prefs);
         }
+        if let Some(json) = storage.and_then(|s| s.get_string(Self::LANGUAGE_KEY)) {
+            let (prefs, err) = LanguagePrefs::from_json(&json);
+            if let Some(err) = err {
+                self.prefs_notice = Some(err);
+            }
+            self.language_prefs = Arc::new(prefs);
+        }
         // Never echo a stored wallpaper path into the text field (host paths must not
         // appear in the UI); the "Choose image…" field always starts empty. A set
         // custom-image state is indicated by the "Custom image set" label instead.
@@ -2651,6 +2665,7 @@ impl TelegramApp {
         storage.set_string(Self::PRIVACY_KEY, self.privacy.to_json());
         storage.set_string(Self::MEDIA_KEY, self.media.to_json());
         storage.set_string(Self::MESSAGES_KEY, self.message_prefs.to_json());
+        storage.set_string(Self::LANGUAGE_KEY, self.language_prefs.to_json());
         storage.set_string(Self::TRAY_KEY, self.tray_prefs.to_json());
         storage.set_string(
             Self::STARTUP_KEY,
@@ -2874,6 +2889,7 @@ impl TelegramApp {
             privacy: Arc::new(PrivacyPrefs::default()),
             media: Arc::new(MediaPrefs::default()),
             message_prefs: Arc::new(MessagePrefs::default()),
+            language_prefs: Arc::new(LanguagePrefs::default()),
             composer_ui: ComposerUiState::default(),
             filter_editor: FilterEditorUi::default(),
             alert_editor: AlertEditorUi::default(),
@@ -3283,6 +3299,7 @@ impl TelegramApp {
                 SettingsSection::Media => self.media_rows_ui(ui),
                 SettingsSection::Accounts => self.accounts_rows_ui(ui, theme_ids),
                 SettingsSection::Notifications => self.notifications_rows_ui(ui),
+                SettingsSection::Language => self.language_rows_ui(ui),
                 SettingsSection::PrivacyAndSecurity => self.privacy_rows_ui(ui, logout_slot),
                 SettingsSection::ProxyAndNetwork => self.proxy_rows_ui(ui),
                 SettingsSection::Tray => self.tray_rows_ui(ui),
@@ -3856,6 +3873,27 @@ impl TelegramApp {
         // Account-level notification scope defaults, per-scope exceptions and the
         // global reset. Each section is gated independently by `entry_visible`.
         self.notification_scope_rows_ui(ui);
+    }
+
+    /// Settings > Language: the "Translate to" target-language picker. In-app only (the
+    /// bubble shows the translation and a toggle line; it never copies the message).
+    fn language_rows_ui(&mut self, ui: &mut egui::Ui) {
+        if self.settings_nav.entry_visible("translate_to") {
+            ui.label(egui::RichText::new("Translate to").strong());
+            ui.weak("The target language for the Translate context-menu item (in-app only).");
+            let mut current = self.language_prefs.translate_to.clone();
+            egui::ComboBox::from_id_salt("translate-to")
+                .selected_text(current.clone())
+                .show_ui(ui, |ui| {
+                    for lang in telegram::translate::TRANSLATE_LANGUAGES {
+                        ui.selectable_value(&mut current, (*lang).to_string(), *lang);
+                    }
+                });
+            if current != self.language_prefs.translate_to {
+                Arc::make_mut(&mut self.language_prefs).translate_to = current;
+            }
+            ui.add_space(6.0);
+        }
     }
 
     /// Notification scope (account-level default) sections: per-scope preview / sound /
@@ -5776,6 +5814,7 @@ impl eframe::App for TelegramApp {
                                 session.set_privacy(self.privacy.clone());
                                 session.set_media_prefs(self.media.clone());
                                 session.set_message_prefs(self.message_prefs.clone());
+                                session.set_language_prefs(self.language_prefs.clone());
                                 session.folder_rail_ui(ui);
                             }
                         });
@@ -5797,6 +5836,7 @@ impl eframe::App for TelegramApp {
             session.set_privacy(self.privacy.clone());
             session.set_media_prefs(self.media.clone());
             session.set_message_prefs(self.message_prefs.clone());
+            session.set_language_prefs(self.language_prefs.clone());
             if session.state.auth.is_ready() && !narrow {
                 egui::SidePanel::left("tg_chats")
                     .frame(egui::Frame::side_top_panel(&ctx.style()).fill(palette.panel))
@@ -6803,6 +6843,7 @@ mod tests {
         session.set_privacy(app.privacy.clone());
         session.set_media_prefs(app.media.clone());
         session.set_message_prefs(app.message_prefs.clone());
+        session.set_language_prefs(app.language_prefs.clone());
         let ctx = egui::Context::default();
         deliver_group_notice(&mut app, &handles, 0, 10, 1, false, &ctx);
         assert_eq!(
@@ -6837,6 +6878,7 @@ mod tests {
         session.set_privacy(app.privacy.clone());
         session.set_media_prefs(app.media.clone());
         session.set_message_prefs(app.message_prefs.clone());
+        session.set_language_prefs(app.language_prefs.clone());
         let ctx = egui::Context::default();
         deliver_group_notice(&mut app, &handles, 0, 10, 1, false, &ctx);
         let rec = recorded_toasts(&app);
@@ -6932,6 +6974,7 @@ mod tests {
         session.set_privacy(app.privacy.clone());
         session.set_media_prefs(app.media.clone());
         session.set_message_prefs(app.message_prefs.clone());
+        session.set_language_prefs(app.language_prefs.clone());
         let ctx = egui::Context::default();
         // The chat is TDLib-muted, so an ordinary message would not notify. A matching
         // keyword alert must bypass the chat mute (but not account mute or Hide).
@@ -6984,6 +7027,7 @@ mod tests {
         session.set_privacy(app.privacy.clone());
         session.set_media_prefs(app.media.clone());
         session.set_message_prefs(app.message_prefs.clone());
+        session.set_language_prefs(app.language_prefs.clone());
         let ctx = egui::Context::default();
         push_muted_chat(&mut app, &handles, 0, 10);
         deliver_notice(&mut app, &handles, 0, 10, false, &ctx);
@@ -7034,6 +7078,7 @@ mod tests {
         session.set_privacy(app.privacy.clone());
         session.set_media_prefs(app.media.clone());
         session.set_message_prefs(app.message_prefs.clone());
+        session.set_language_prefs(app.language_prefs.clone());
         let ctx = egui::Context::default();
         push_muted_chat(&mut app, &handles, 0, 10);
         deliver_notice(&mut app, &handles, 0, 10, false, &ctx);
@@ -7077,6 +7122,7 @@ mod tests {
         session.set_privacy(app.privacy.clone());
         session.set_media_prefs(app.media.clone());
         session.set_message_prefs(app.message_prefs.clone());
+        session.set_language_prefs(app.language_prefs.clone());
         let ctx = egui::Context::default();
         // A real notification group would raise a toast/badge (the chat is not
         // muted), but the account-level mute suppresses it; a keyword alert never

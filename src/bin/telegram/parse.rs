@@ -43,9 +43,11 @@ use crate::telegram::raster;
 use crate::telegram::reactions;
 use crate::telegram::resend::is_resend_extra;
 use crate::telegram::rich;
+use crate::telegram::rich_text::parse_formatted_text;
 use crate::telegram::search::{is_search_extra, parse_search_reply};
 use crate::telegram::stories;
 use crate::telegram::transfers::is_transfer_extra;
+use crate::telegram::translate::{decode_translate_extra, is_translate_extra};
 use serde_json::Value;
 
 /// Whether `extra` is one of this lane's own `fzu`-prefixed unread-mention/reaction
@@ -135,6 +137,35 @@ pub fn parse_update(raw: &str) -> Option<TgEvent> {
             _ => ReplyResult::Empty,
         };
         return Some(TgEvent::Reply { extra, result });
+    }
+    // `fztr`-prefixed replies belong to the translation lane (`translateMessageText`):
+    // a `formattedText`, or an `error`. The request's chat/message/language are decoded
+    // from the `@extra` itself, so the typed event is built here without any session-side
+    // correlation state (the pending map in the session only bounds in-flight requests).
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(is_translate_extra)
+    {
+        let extra = v.get("@extra")?.as_str()?.to_string();
+        let (chat_id, message_id, lang, seq) = decode_translate_extra(&extra)?;
+        let result = if kind == "formattedText" {
+            match parse_formatted_text(&v) {
+                Some(ft) => Ok(ft),
+                None => Err("Translated text unavailable.".to_string()),
+            }
+        } else if kind == "error" {
+            Err(str_at(&v, "message").unwrap_or("").to_string())
+        } else {
+            return None;
+        };
+        return Some(TgEvent::MessageTranslated {
+            chat_id,
+            message_id,
+            lang,
+            seq,
+            result,
+        });
     }
     // `fza`-prefixed replies belong to the message-action coordinator (reply/edit/delete).
     // They carry a `messageProperties` permission reply, or the `message`/`ok`/`error`
@@ -5001,6 +5032,7 @@ mod tests {
         "fzyx",
         "fzvc",
         "fzvg",
+        "fztr",
     ];
     #[test]
     fn write_lane_prefixes_never_collide_with_existing_lanes() {
@@ -5965,5 +5997,111 @@ mod tests {
             "fzne7"
         ));
         assert!(!crate::telegram::notify_scope::is_exception_extra("fzno7"));
+    }
+    /// The `fztr` translate lane must never be claimed by another lane or by the
+    /// generic `fz:` prefix, and its exact shape is required before any reply is
+    /// routed to it.
+    #[test]
+    fn translate_extra_exact_shape() {
+        // The real lane helper builds the token (never a hand-made shortcut).
+        let extra =
+            crate::telegram::translate::build_translate_extra(-1001234567890, 4194304000, "en", 1);
+        assert!(crate::telegram::translate::is_translate_extra(&extra));
+        assert_eq!(
+            crate::telegram::translate::decode_translate_extra(&extra),
+            Some((-1001234567890, 4194304000, "en".to_string(), 1))
+        );
+        // Shape must be exact: `fztr` + chat + message + lang + seq.
+        assert!(!crate::telegram::translate::is_translate_extra("fztr"));
+        assert!(!crate::telegram::translate::is_translate_extra(
+            "fztr:1:2:en"
+        ));
+        assert!(!crate::telegram::translate::is_translate_extra(
+            "fztr:1:2:en:7:xx"
+        ));
+        assert!(!crate::telegram::translate::is_translate_extra(
+            "fztr:x:2:en:7"
+        ));
+        assert!(!crate::telegram::translate::is_translate_extra("fzs"));
+        // Disjoint from the generic `fz:` prefix and the sibling `fztg` lane.
+        assert!(!crate::telegram::translate::is_translate_extra("fz:7"));
+        assert!(!crate::telegram::translate::is_translate_extra("fztg1"));
+    }
+    /// A `formattedText` reply under a real `fztr` `@extra` routes to the typed
+    /// `TgEvent::MessageTranslated`, preserving the entity markup.
+    #[test]
+    fn translate_reply_routes_formatted_text() {
+        let extra =
+            crate::telegram::translate::build_translate_extra(-1001234567890, 4194304000, "en", 1);
+        let raw = serde_json::json!({
+            "@type": "formattedText",
+            "text": "Hello world",
+            "entities": [
+                {
+                    "@type": "textEntity",
+                    "offset": 0,
+                    "length": 5,
+                    "type": {"@type": "textEntityTypeBold"},
+                }
+            ],
+            "@extra": extra,
+        })
+        .to_string();
+        let ev = super::parse_update(&raw).expect("formattedText reply must parse");
+        match ev {
+            super::TgEvent::MessageTranslated {
+                chat_id,
+                message_id,
+                lang,
+                seq,
+                result,
+            } => {
+                assert_eq!(chat_id, -1001234567890);
+                assert_eq!(message_id, 4194304000);
+                assert_eq!(lang, "en");
+                assert_eq!(seq, 1);
+                let ft = result.expect("formattedText resolves to Ok");
+                assert_eq!(ft.text, "Hello world");
+                assert_eq!(ft.entities.len(), 1);
+                assert_eq!(ft.entities[0].offset_utf16, 0);
+                assert_eq!(ft.entities[0].length_utf16, 5);
+                assert_eq!(
+                    ft.entities[0].kind,
+                    crate::telegram::rich_text::EntityKind::Bold
+                );
+            }
+            other => panic!("expected MessageTranslated, got {other:?}"),
+        }
+    }
+    /// An `error` reply under a real `fztr` `@extra` routes to the typed
+    /// `TgEvent::MessageTranslated` with a failed result.
+    #[test]
+    fn translate_error_routes_failed() {
+        let extra =
+            crate::telegram::translate::build_translate_extra(-1001234567890, 4194304000, "en", 1);
+        let raw = serde_json::json!({
+            "@type": "error",
+            "code": 400,
+            "message": "TRANSLATE_TEXT_FAILED_PREMIUM_REQUIRED",
+            "@extra": extra,
+        })
+        .to_string();
+        let ev = super::parse_update(&raw).expect("error reply must parse");
+        match ev {
+            super::TgEvent::MessageTranslated {
+                chat_id,
+                message_id,
+                lang,
+                result,
+                ..
+            } => {
+                assert_eq!(chat_id, -1001234567890);
+                assert_eq!(message_id, 4194304000);
+                assert_eq!(lang, "en");
+                let err = result.expect_err("error resolves to Err");
+                assert_eq!(err, "TRANSLATE_TEXT_FAILED_PREMIUM_REQUIRED");
+            }
+            other => panic!("expected MessageTranslated, got {other:?}"),
+        }
     }
 }

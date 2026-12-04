@@ -315,6 +315,10 @@ pub mod tgs_stickers;
 /// feature, which also enables the `image` WebP codec).
 /// Upload progress, cancel and retry tracking for outgoing media messages.
 pub mod transfers;
+/// Pure translation support: the allowlisted target-language list, locale default
+/// resolution, the per-session bounded translation cache, and the `fztr` request
+/// lane (`translateMessageText`) helpers. Side-effect free; the session wires it.
+pub mod translate;
 /// XDG Downloads directory resolver (no shell evaluation) and its pure parser.
 mod user_dirs;
 /// Round video-note recording, encoding and send dispatch (square H.264/AAC MP4 via an

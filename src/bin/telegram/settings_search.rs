@@ -34,6 +34,8 @@ pub enum SettingsSection {
     Accounts,
     /// Per-account notification mute and sound.
     Notifications,
+    /// The target language for in-app message translation.
+    Language,
     /// Active sessions (devices) and sign-out.
     PrivacyAndSecurity,
     /// Proxy list, pings, auto-switch, link import and network statistics.
@@ -48,11 +50,12 @@ pub enum SettingsSection {
 
 impl SettingsSection {
     /// Every section, in canonical order. The first section is "Appearance".
-    pub const ALL: [SettingsSection; 9] = [
+    pub const ALL: [SettingsSection; 10] = [
         SettingsSection::Appearance,
         SettingsSection::Media,
         SettingsSection::Accounts,
         SettingsSection::Notifications,
+        SettingsSection::Language,
         SettingsSection::PrivacyAndSecurity,
         SettingsSection::ProxyAndNetwork,
         SettingsSection::Tray,
@@ -68,6 +71,7 @@ impl SettingsSection {
             SettingsSection::Media => "Media",
             SettingsSection::Accounts => "Accounts",
             SettingsSection::Notifications => "Notifications",
+            SettingsSection::Language => "Language",
             SettingsSection::PrivacyAndSecurity => "Privacy & security",
             SettingsSection::ProxyAndNetwork => "Proxy & network",
             SettingsSection::Tray => "Tray",
@@ -120,6 +124,7 @@ const KW_NOTIFICATION_SCOPE_CHANNEL: &[&str] =
 const KW_NOTIFICATION_EXCEPTIONS: &[&str] =
     &["exception", "override", "per-chat", "chat exceptions"];
 const KW_NOTIFICATION_RESET_ALL: &[&str] = &["reset", "restore defaults", "reset all"];
+const KW_TRANSLATE_LANG: &[&str] = &["translate", "translation", "language", "target language"];
 const KW_LOG_OUT: &[&str] = &["sign out", "logout", "session", "exit"];
 const KW_ACTIVE_SESSIONS: &[&str] = &["devices", "session", "terminate", "other devices"];
 const KW_PROXY_LIST: &[&str] = &["proxy", "server", "socks", "http", "mtproto", "add"];
@@ -272,7 +277,7 @@ const KW_MESSAGE_MENU: &[&str] = &[
 ///
 /// The host renders each row by `id`; nothing here depends on how the row is
 /// actually implemented.
-pub static ENTRIES: [SettingEntry; 58] = [
+pub static ENTRIES: [SettingEntry; 59] = [
     // ------------------------------------------------------------- Appearance
     SettingEntry {
         id: "theme",
@@ -474,6 +479,13 @@ pub static ENTRIES: [SettingEntry; 58] = [
         section: SettingsSection::Notifications,
         title: "Reset all notification settings",
         keywords: KW_NOTIFICATION_RESET_ALL,
+    },
+    // ----------------------------------------------------------------- Language
+    SettingEntry {
+        id: "translate_to",
+        section: SettingsSection::Language,
+        title: "Translate to",
+        keywords: KW_TRANSLATE_LANG,
     },
     // --------------------------------------------------- Privacy & security
     SettingEntry {
@@ -973,8 +985,8 @@ mod tests {
         }
         // The Media section is part of the canonical set and the catalog grew by 5.
         assert!(SettingsSection::ALL.contains(&SettingsSection::Media));
-        assert_eq!(SettingsSection::ALL.len(), 9);
-        assert_eq!(ENTRIES.len(), 58);
+        assert_eq!(SettingsSection::ALL.len(), 10);
+        assert_eq!(ENTRIES.len(), 59);
     }
 
     #[test]
