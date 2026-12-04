@@ -1,3 +1,4 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 //! Fuzzygram local-catalog desktop prototype.
 //!
 //! This binary is gated behind the `desktop` Cargo feature so normal library
@@ -13,7 +14,7 @@ mod telegram;
 mod ui;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -101,13 +102,14 @@ enum Mode {
     Demo,
     /// Persistent catalog at the given path (never seeded).
     Db(PathBuf),
-    /// Connected Telegram slice. The paths may be supplied on the CLI or via env;
-    /// they are resolved (and validated to be absolute) before the client starts.
+    /// Connected Telegram slice. The paths may be supplied on the CLI or via env
+    /// or resolved from built-in defaults/bundled resources; they are validated
+    /// before the client starts. With no arguments this is the default mode.
     Telegram {
         tdlib: Option<PathBuf>,
         session_dir: Option<PathBuf>,
     },
-    /// No selection given: print usage.
+    /// Usage explicitly requested via `--help`/`-h`.
     Help,
 }
 
@@ -167,7 +169,7 @@ fn parse_args(args: &[String]) -> Result<Mode, String> {
     match (demo, db) {
         (true, None) => Ok(Mode::Demo),
         (false, Some(path)) => Ok(Mode::Db(path)),
-        (false, None) => Ok(Mode::Help),
+        (false, None) => Ok(Mode::Telegram { tdlib, session_dir }),
         (true, Some(_)) => Err("choose either --demo or --db PATH, not both".to_string()),
     }
 }
@@ -177,19 +179,32 @@ fn print_usage() {
         "fuzzygram — Telegram desktop preview and offline media organizer\n\
          \n\
          Usage:\n\
-         \x20 fuzzygram --demo                open an in-memory catalog seeded with sample data\n\
-         \x20 fuzzygram --db PATH             open (creating if needed) the persistent catalog at PATH\n\
+         \x20 fuzzygram                     connect to Telegram using built-in defaults\n\
+         \x20 fuzzygram --demo              open an in-memory catalog seeded with sample data\n\
+         \x20 fuzzygram --db PATH           open (creating if needed) the persistent catalog at PATH\n\
          \x20 fuzzygram --telegram --tdlib PATH --session-dir PATH\n\
-         \x20                                connect to Telegram via the loaded libtdjson\n\
+         \x20                              connect to Telegram via the loaded libtdjson\n\
          \n\
-         Telegram mode needs:\n\
-         \x20 --tdlib PATH         absolute path to libtdjson (or FUZZYGRAM_TDLIB)\n\
-         \x20 --session-dir PATH   dedicated directory for the session DB (or FUZZYGRAM_SESSION_DIR)\n\
-         \x20 FUZZYGRAM_API_ID     Telegram client api_id (int32), via environment\n\
-         \x20 FUZZYGRAM_API_HASH   Telegram client api_hash, via environment\n\
-         \x20 FUZZYGRAM_TDLIB_DB_KEY  required: secret text used as the local DB encryption key\n\
+         Telegram mode resolution (first hit wins):\n\
+         \x20 --tdlib PATH          absolute path to libtdjson, else\n\
+         \x20 FUZZYGRAM_TDLIB       absolute path environment variable, else bundled libtdjson\n\
+         \x20 --session-dir PATH    absolute path to the session directory, else\n\
+         \x20 FUZZYGRAM_SESSION_DIR  absolute path environment variable, else the per-user\n\
+         \x20                        data directory (XDG / Application Support / APPDATA)\n\
          \n\
-         No arguments, --help, or -h prints this usage.\n\
+         Environment variables:\n\
+         \x20 FUZZYGRAM_API_ID          Telegram client api_id (int32)\n\
+         \x20 FUZZYGRAM_API_HASH        Telegram client api_hash\n\
+         \x20 FUZZYGRAM_BUILD_API_ID    build-time default api_id (used when no runtime value)\n\
+         \x20 FUZZYGRAM_BUILD_API_HASH  build-time default api_hash\n\
+         \x20 FUZZYGRAM_TDLIB_DB_KEY    secret text used as the local DB encryption key, else\n\
+         \x20                           <session-dir>/tdlib_db_key, else a random key is generated\n\
+         \x20 FUZZYGRAM_NTGCALLS        absolute path to the ntgcalls library\n\
+         \x20 FUZZYGRAM_FFMPEG          absolute path to ffmpeg\n\
+         \x20 FUZZYGRAM_FFPROBE         absolute path to ffprobe\n\
+         \x20 FUZZYGRAM_OPENCC          path to the opencc binary\n\
+         \n\
+         --help or -h prints this usage.\n\
          Ref keys are opaque and are not claimed to resolve to real media."
     );
 }
@@ -6088,27 +6103,253 @@ fn publish_badge_and_tray<T: BadgeTray>(
     changed
 }
 
-/// Resolve a required path from the CLI or environment, and require it absolute
-/// (TDLib needs an explicit absolute tdjson path and a dedicated session dir).
-fn resolve_required_path(
-    cli: Option<PathBuf>,
-    env: &str,
-    flag: &str,
-) -> std::result::Result<PathBuf, String> {
-    let path = match cli {
-        Some(p) => p,
-        None => std::env::var(env)
-            .map(PathBuf::from)
-            .map_err(|_| format!("{flag} PATH or {env} is required"))?,
-    };
-    if !path.is_absolute() {
-        return Err(format!("{flag} path must be absolute: {}", path.display()));
+/// Resolve the tdjson library path. A CLI `--tdlib` or `FUZZYGRAM_TDLIB` wins and
+/// must be absolute (TDLib wants an explicit path), then a bundled `libtdjson`
+/// next to the executable, then an error that lists the bundled directories that
+/// were searched.
+fn resolve_tdlib(cli: Option<PathBuf>) -> Result<PathBuf, String> {
+    if let Some(p) = cli {
+        if !p.is_absolute() {
+            return Err(format!("--tdlib path must be absolute: {}", p.display()));
+        }
+        return Ok(p);
     }
-    Ok(path)
+    if let Some(e) = std::env::var_os("FUZZYGRAM_TDLIB") {
+        let p = PathBuf::from(e);
+        if p.as_os_str().is_empty() {
+            return Err("FUZZYGRAM_TDLIB is empty".to_string());
+        }
+        if !p.is_absolute() {
+            return Err(format!(
+                "FUZZYGRAM_TDLIB path must be absolute: {}",
+                p.display()
+            ));
+        }
+        return Ok(p);
+    }
+    if let Some(bundled) = telegram::app_paths::bundled_tdjson() {
+        return Ok(bundled);
+    }
+    let exe = std::env::current_exe().unwrap_or_default();
+    let dirs = telegram::app_paths::bundled_dirs(telegram::app_paths::Os::from_current(), &exe);
+    let mut msg = "tdjson library not found: set FUZZYGRAM_TDLIB or pass --tdlib; no bundled \
+                   libtdjson was found. Searched:"
+        .to_string();
+    for d in &dirs {
+        msg.push(' ');
+        msg.push_str(&d.display().to_string());
+    }
+    Err(msg)
+}
+
+/// Resolve the session directory. A CLI `--session-dir` or `FUZZYGRAM_SESSION_DIR`
+/// wins and must be absolute, otherwise the per-user data directory for the
+/// platform is used, otherwise an error naming the two env-var/flag inputs.
+fn resolve_session_dir(cli: Option<PathBuf>) -> Result<PathBuf, String> {
+    if let Some(p) = cli {
+        if !p.is_absolute() {
+            return Err(format!(
+                "--session-dir path must be absolute: {}",
+                p.display()
+            ));
+        }
+        return Ok(p);
+    }
+    if let Some(e) = std::env::var_os("FUZZYGRAM_SESSION_DIR") {
+        let p = PathBuf::from(e);
+        if p.as_os_str().is_empty() {
+            return Err("FUZZYGRAM_SESSION_DIR is empty".to_string());
+        }
+        if !p.is_absolute() {
+            return Err(format!(
+                "FUZZYGRAM_SESSION_DIR path must be absolute: {}",
+                p.display()
+            ));
+        }
+        return Ok(p);
+    }
+    if let Some(dir) = telegram::app_paths::current_data_dir() {
+        return Ok(dir);
+    }
+    Err("--session-dir PATH or FUZZYGRAM_SESSION_DIR is required (no platform data directory found)"
+        .to_string())
+}
+
+/// Create the session directory and any missing parents. On Unix the directory is
+/// private (`0700`); the intermediate parents get the same mode.
+fn create_dir_all_private(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(path)
+    }
+}
+
+/// Pick the Telegram API id: a valid runtime (env) value wins, else a valid baked
+/// build-time value, else `None`. Valid means it parses as an `i32` greater than 0
+/// (the same validation the previous env-only path applied).
+fn pick_api_id(runtime: Option<&str>, baked: Option<&str>) -> Option<i32> {
+    let valid = |s: &str| s.parse::<i32>().ok().filter(|&id| id > 0);
+    runtime.and_then(valid).or_else(|| baked.and_then(valid))
+}
+
+/// Pick the Telegram API hash: a non-empty trimmed runtime (env) value wins, else
+/// a non-empty trimmed baked build-time value, else `None`.
+fn pick_api_hash(runtime: Option<&str>, baked: Option<&str>) -> Option<String> {
+    let valid = |s: &str| {
+        let t = s.trim();
+        if t.is_empty() {
+            None
+        } else {
+            Some(t.to_string())
+        }
+    };
+    runtime.and_then(valid).or_else(|| baked.and_then(valid))
+}
+
+/// Generate 32 random bytes from the OS and hex-encode them. Never logged.
+fn generated_db_key() -> Result<String, String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|e| format!("failed to generate a random DB key: {e}"))?;
+    let mut hex = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+/// Create the local DB-key file with `key`. On Unix the file is created private
+/// (`0600`) and only when it does not already exist.
+fn create_db_key(path: &Path, key: &str) -> Result<(), String> {
+    use std::io::Write;
+    let mut f =
+        open_new_db_key(path).map_err(|e| format!("could not create {}: {e}", path.display()))?;
+    f.write_all(key.as_bytes())
+        .map_err(|e| format!("could not write {}: {e}", path.display()))
+}
+
+#[cfg(unix)]
+fn open_new_db_key(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_new_db_key(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+}
+
+/// Replace the contents of an existing (empty) DB-key file with `key`. On Unix a
+/// file that must be created is made private (`0600`); an existing file keeps its
+/// current mode.
+fn overwrite_db_key(path: &Path, key: &str) -> Result<(), String> {
+    use std::io::Write;
+    let mut f = open_existing_db_key(path)
+        .map_err(|e| format!("could not overwrite {}: {e}", path.display()))?;
+    f.write_all(key.as_bytes())
+        .map_err(|e| format!("could not write {}: {e}", path.display()))
+}
+
+#[cfg(unix)]
+fn open_existing_db_key(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_existing_db_key(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+}
+
+/// Return an error naming `FUZZYGRAM_TDLIB_DB_KEY` if the session dir already holds
+/// a Telegram database. A TDLib database can live in a `tdlib` directory (slot 0),
+/// behind an `accounts.json` registry, or behind an `accounts/` directory holding
+/// per-account slots (each of which carries its own `tdlib` database).
+fn ensure_no_existing_db(session_dir: &Path) -> Result<(), String> {
+    let has_tdlib_db = session_dir.join("tdlib").is_dir();
+    let has_accounts_json = session_dir.join("accounts.json").is_file();
+    let has_accounts_dir = session_dir.join("accounts").is_dir();
+    if has_tdlib_db || has_accounts_json || has_accounts_dir {
+        return Err(
+            "a Telegram database already exists in the session dir; set FUZZYGRAM_TDLIB_DB_KEY \
+             to the key it was created with (no tdlib_db_key file found)"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Resolve the TDLib local DB encryption key. `FUZZYGRAM_TDLIB_DB_KEY` wins, else
+/// the `<session_dir>/tdlib_db_key` file (trimmed, non-empty), else - if the
+/// session dir already holds a Telegram database (an `accounts.json` registry, a
+/// `tdlib` directory, or an `accounts/` per-account directory) - an error telling
+/// the user to set `FUZZYGRAM_TDLIB_DB_KEY`, else a freshly generated random key
+/// that is written back to that file. Never logs the key.
+///
+/// A key file that exists but cannot be read (permission denied) or that is not
+/// valid UTF-8 is never overwritten; the error points at the file and at
+/// `FUZZYGRAM_TDLIB_DB_KEY`. Only a present-but-empty/whitespace file is replaced
+/// (and only when no database already exists).
+fn resolve_db_key(env_key: Option<&str>, session_dir: &Path) -> Result<String, String> {
+    if let Some(k) = env_key {
+        let t = k.trim();
+        if !t.is_empty() {
+            return Ok(t.to_string());
+        }
+    }
+    let key_path = session_dir.join("tdlib_db_key");
+    match std::fs::read_to_string(&key_path) {
+        Ok(contents) => {
+            let t = contents.trim();
+            if !t.is_empty() {
+                return Ok(t.to_string());
+            }
+            // A present-but-empty/whitespace file: replace it, but only when no
+            // database already exists (otherwise the key is unknown and needed).
+            ensure_no_existing_db(session_dir)?;
+            let key = generated_db_key()?;
+            overwrite_db_key(&key_path, &key)?;
+            Ok(key)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            ensure_no_existing_db(session_dir)?;
+            let key = generated_db_key()?;
+            create_db_key(&key_path, &key)?;
+            Ok(key)
+        }
+        Err(e) => Err(format!(
+            "could not read the DB key file '{}' ({e}); set FUZZYGRAM_TDLIB_DB_KEY to the key \
+             the database was created with",
+            key_path.display()
+        )),
+    }
 }
 
 fn run_telegram(tdlib: Option<PathBuf>, session_dir: Option<PathBuf>) {
-    let tdlib = match resolve_required_path(tdlib, "FUZZYGRAM_TDLIB", "--tdlib") {
+    let tdlib = match resolve_tdlib(tdlib) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("{e}");
@@ -6119,34 +6360,48 @@ fn run_telegram(tdlib: Option<PathBuf>, session_dir: Option<PathBuf>) {
         eprintln!("tdjson library not found at '{}'", tdlib.display());
         std::process::exit(1);
     }
-    let session_dir =
-        match resolve_required_path(session_dir, "FUZZYGRAM_SESSION_DIR", "--session-dir") {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("{e}");
-                std::process::exit(1);
-            }
-        };
-
-    let Some(api_id) = std::env::var("FUZZYGRAM_API_ID")
-        .ok()
-        .and_then(|s| s.parse::<i32>().ok())
-        .filter(|&id| id > 0)
-    else {
-        eprintln!("FUZZYGRAM_API_ID is required (int32): set it in your environment.");
-        std::process::exit(1);
+    let session_dir = match resolve_session_dir(session_dir) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
     };
-    let api_hash = match std::env::var("FUZZYGRAM_API_HASH") {
-        Ok(h) if !h.trim().is_empty() => h,
-        _ => {
+    if let Err(e) = create_dir_all_private(&session_dir) {
+        eprintln!(
+            "could not create session dir '{}': {e}",
+            session_dir.display()
+        );
+        std::process::exit(1);
+    }
+
+    let api_id = match pick_api_id(
+        std::env::var("FUZZYGRAM_API_ID").ok().as_deref(),
+        option_env!("FUZZYGRAM_BUILD_API_ID"),
+    ) {
+        Some(id) => id,
+        None => {
+            eprintln!("FUZZYGRAM_API_ID is required (int32): set it in your environment.");
+            std::process::exit(1);
+        }
+    };
+    let api_hash = match pick_api_hash(
+        std::env::var("FUZZYGRAM_API_HASH").ok().as_deref(),
+        option_env!("FUZZYGRAM_BUILD_API_HASH"),
+    ) {
+        Some(h) => h,
+        None => {
             eprintln!("FUZZYGRAM_API_HASH is required: set it in your environment.");
             std::process::exit(1);
         }
     };
-    let db_key = match std::env::var("FUZZYGRAM_TDLIB_DB_KEY") {
-        Ok(k) if !k.trim().is_empty() => k,
-        _ => {
-            eprintln!("FUZZYGRAM_TDLIB_DB_KEY is required (nonempty): set it in your environment.");
+    let db_key = match resolve_db_key(
+        std::env::var("FUZZYGRAM_TDLIB_DB_KEY").ok().as_deref(),
+        &session_dir,
+    ) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("{e}");
             std::process::exit(1);
         }
     };
@@ -6427,7 +6682,13 @@ mod tests {
             panic!("expected Db mode");
         };
         assert_eq!(path, PathBuf::from("x.sqlite"));
-        assert_eq!(parse_args(&[]).unwrap(), Mode::Help);
+        assert_eq!(
+            parse_args(&[]).unwrap(),
+            Mode::Telegram {
+                tdlib: None,
+                session_dir: None
+            }
+        );
         assert!(parse_args(&["--demo".to_string(), "--db".to_string(), "x".to_string()]).is_err());
         assert!(parse_args(&["--unknown".to_string()]).is_err());
     }
@@ -6446,6 +6707,137 @@ mod tests {
         };
         assert_eq!(tdlib, Some(PathBuf::from("/tmp/libtdjson.so")));
         assert_eq!(session_dir, Some(PathBuf::from("/tmp/fz-session")));
+    }
+
+    #[test]
+    fn parse_args_no_args_is_telegram() {
+        let Mode::Telegram { tdlib, session_dir } = parse_args(&[]).unwrap() else {
+            panic!("no arguments should launch Telegram mode");
+        };
+        assert_eq!(tdlib, None);
+        assert_eq!(session_dir, None);
+    }
+
+    #[test]
+    fn parse_args_help_still_prints_usage() {
+        assert_eq!(parse_args(&["--help".to_string()]).unwrap(), Mode::Help);
+        assert_eq!(parse_args(&["-h".to_string()]).unwrap(), Mode::Help);
+    }
+
+    #[test]
+    fn api_id_env_wins_over_baked() {
+        assert_eq!(pick_api_id(Some("123456"), Some("99")), Some(123456));
+    }
+
+    #[test]
+    fn api_id_falls_back_to_baked() {
+        assert_eq!(pick_api_id(None, Some("99")), Some(99));
+        // An empty runtime value is invalid and falls back to the baked value.
+        assert_eq!(pick_api_id(Some(""), Some("99")), Some(99));
+    }
+
+    #[test]
+    fn api_id_invalid_rejected() {
+        assert_eq!(pick_api_id(Some("abc"), None), None);
+        assert_eq!(pick_api_id(Some("0"), None), None);
+    }
+
+    #[test]
+    fn db_key_generated_once_and_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let key1 = resolve_db_key(None, dir.path()).unwrap();
+        let key2 = resolve_db_key(None, dir.path()).unwrap();
+        assert_eq!(key1, key2);
+        assert_eq!(key1.len(), 64);
+        assert!(key1.chars().all(|c| c.is_ascii_hexdigit()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let md = std::fs::metadata(dir.path().join("tdlib_db_key")).unwrap();
+            assert_eq!(md.permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn db_key_not_generated_for_existing_database() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("accounts.json"), b"{}").unwrap();
+        let err = resolve_db_key(None, dir.path()).unwrap_err();
+        assert!(
+            err.contains("FUZZYGRAM_TDLIB_DB_KEY"),
+            "unexpected error: {err}"
+        );
+        assert!(!dir.path().join("tdlib_db_key").exists());
+    }
+
+    #[test]
+    fn db_key_env_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = resolve_db_key(Some("env-db-key"), dir.path()).unwrap();
+        assert_eq!(key, "env-db-key");
+        assert!(!dir.path().join("tdlib_db_key").exists());
+    }
+
+    #[test]
+    fn db_key_unreadable_file_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("tdlib_db_key");
+        std::fs::write(&key_path, "saved-key").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Strip all permission bits so a normal user cannot read the file.
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            // A privileged process (e.g. root) can still read a `0o000` file, so the
+            // unreadable branch is not exercisable there; skip the assertions.
+            if std::fs::read_to_string(&key_path).is_ok() {
+                std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644))
+                    .unwrap();
+                return;
+            }
+            let err = resolve_db_key(None, dir.path()).unwrap_err();
+            assert!(
+                err.contains("FUZZYGRAM_TDLIB_DB_KEY"),
+                "error should name the env var: {err}"
+            );
+            assert!(
+                err.contains("tdlib_db_key"),
+                "error should name the key file: {err}"
+            );
+            // Restore permissions, then verify the saved key was never overwritten.
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(std::fs::read_to_string(&key_path).unwrap(), "saved-key");
+        }
+        #[cfg(not(unix))]
+        {
+            // No permission bits to strip; the file reads normally and is reused.
+            assert_eq!(resolve_db_key(None, dir.path()).unwrap(), "saved-key");
+        }
+    }
+
+    #[test]
+    fn db_key_empty_file_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("tdlib_db_key");
+        // A present-but-empty file may be overwritten with a fresh key (no DB here).
+        std::fs::write(&key_path, "").unwrap();
+        let key = resolve_db_key(None, dir.path()).unwrap();
+        assert_eq!(key.len(), 64);
+        assert!(key.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(std::fs::read_to_string(&key_path).unwrap(), key);
+    }
+
+    #[test]
+    fn db_key_not_generated_for_accounts_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("accounts")).unwrap();
+        std::fs::create_dir(dir.path().join("accounts/1")).unwrap();
+        let err = resolve_db_key(None, dir.path()).unwrap_err();
+        assert!(
+            err.contains("FUZZYGRAM_TDLIB_DB_KEY"),
+            "unexpected error: {err}"
+        );
+        assert!(!dir.path().join("tdlib_db_key").exists());
     }
 
     fn base_config(root: &std::path::Path) -> TdConfig {

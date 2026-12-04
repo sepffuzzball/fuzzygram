@@ -120,21 +120,69 @@ pub fn ffmpeg_path() -> PathBuf {
             return PathBuf::from(p);
         }
     }
+    if let Some(bundled) = crate::telegram::app_paths::bundled_ffmpeg() {
+        return bundled;
+    }
     PathBuf::from(DEFAULT_FFMPEG)
 }
 
-/// The trusted `ffprobe` path for verification: an explicit `FUZZYGRAM_FFPROBE` override
-/// wins, otherwise the sibling of [`ffmpeg_path`] is used (ffprobe ships with ffmpeg).
-/// Returns `None` when neither is usable.
-pub fn ffprobe_path() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("FUZZYGRAM_FFPROBE") {
-        let p = p.trim();
-        if !p.is_empty() {
-            return Some(PathBuf::from(p));
+/// Read an environment variable as a path, trimmed. Returns `None` when the
+/// variable is unset, is not UTF-8, or is blank after trimming.
+fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var(name)
+        .ok()
+        .map(|s| PathBuf::from(s.trim()))
+        .filter(|p| !p.as_os_str().is_empty())
+}
+
+/// Choose the `ffprobe` binary by precedence; the first hit wins:
+/// 1. An explicit `FUZZYGRAM_FFPROBE` override.
+/// 2. The sibling `ffprobe` of an env-set `FUZZYGRAM_FFMPEG`, when that sibling is a file.
+/// 3. A bundled `ffprobe` next to the executable.
+/// 4. The sibling `ffprobe` of the resolved [`ffmpeg_path`], when it is a file.
+///
+/// Pure: no environment is read, so it can be unit-tested with explicit inputs. A
+/// user-chosen `ffmpeg` is never paired with a different `ffprobe`: its sibling is
+/// preferred over any bundled `ffprobe`.
+pub fn pick_ffprobe(
+    ffprobe_env: Option<&Path>,
+    ffmpeg_env: Option<&Path>,
+    bundled_ffprobe: Option<&Path>,
+    resolved_ffmpeg: &Path,
+) -> Option<PathBuf> {
+    if let Some(p) = ffprobe_env {
+        return Some(p.to_path_buf());
+    }
+    if let Some(ffmpeg) = ffmpeg_env {
+        let probe = ffmpeg.with_file_name("ffprobe");
+        if probe.is_file() {
+            return Some(probe);
         }
     }
-    let probe = ffmpeg_path().with_file_name("ffprobe");
+    if let Some(bundled) = bundled_ffprobe
+        && bundled.is_file()
+    {
+        return Some(bundled.to_path_buf());
+    }
+    let probe = resolved_ffmpeg.with_file_name("ffprobe");
     probe.is_file().then_some(probe)
+}
+
+/// The trusted `ffprobe` path for verification, by precedence: `FUZZYGRAM_FFPROBE`,
+/// else the sibling `ffprobe` of an env-set `FUZZYGRAM_FFMPEG`, else a bundled
+/// `ffprobe`, else the sibling of [`ffmpeg_path`]. Returns `None` when none of the
+/// candidates is a usable file.
+pub fn ffprobe_path() -> Option<PathBuf> {
+    let ffprobe = env_path("FUZZYGRAM_FFPROBE");
+    let ffmpeg = env_path("FUZZYGRAM_FFMPEG");
+    let bundled = crate::telegram::app_paths::bundled_ffprobe();
+    let resolved = ffmpeg_path();
+    pick_ffprobe(
+        ffprobe.as_deref(),
+        ffmpeg.as_deref(),
+        bundled.as_deref(),
+        &resolved,
+    )
 }
 
 // ---------------------------------------------------------------- temp dir
@@ -1042,5 +1090,35 @@ mod tests {
             .expect_err("sub-second recording must be discarded");
         assert!(matches!(err, RecordError::TooShort));
         assert!(!short_path.exists(), "TooShort must remove the temp dir");
+    }
+
+    #[test]
+    fn ffprobe_prefers_env_ffmpeg_sibling_over_bundled() {
+        // A user-chosen `FUZZYGRAM_FFMPEG` must be paired with its own sibling
+        // `ffprobe`, never with a bundled one.
+        let dir = tempfile::tempdir().unwrap();
+        let ffmpeg = dir.path().join("ffmpeg");
+        std::fs::write(&ffmpeg, b"#! /bin/sh").unwrap();
+        let probe = dir.path().join("ffprobe");
+        std::fs::write(&probe, b"#! /bin/sh").unwrap();
+        let picked = pick_ffprobe(
+            None,
+            Some(ffmpeg.as_path()),
+            Some(std::path::Path::new("/no/such/bundled/ffprobe")),
+            std::path::Path::new("/usr/bin/ffmpeg"),
+        );
+        assert_eq!(picked, Some(probe));
+    }
+
+    #[test]
+    fn ffprobe_env_wins() {
+        // An explicit `FUZZYGRAM_FFPROBE` beats every other candidate.
+        let picked = pick_ffprobe(
+            Some(std::path::Path::new("/env/ffprobe")),
+            Some(std::path::Path::new("/env/ffmpeg")),
+            Some(std::path::Path::new("/no/such/bundled/ffprobe")),
+            std::path::Path::new("/usr/bin/ffmpeg"),
+        );
+        assert_eq!(picked, Some(std::path::PathBuf::from("/env/ffprobe")));
     }
 }

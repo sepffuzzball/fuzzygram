@@ -1182,14 +1182,19 @@ impl Drop for Ntgcalls {
     }
 }
 
-/// Resolve the `libntgcalls.so` path: `FUZZYGRAM_NTGCALLS` wins, otherwise the
-/// documented default. The result is only ever logged when it is wrong, so the
+/// Resolve the `libntgcalls.so` path: `FUZZYGRAM_NTGCALLS` wins (and must be
+/// absolute), otherwise a bundled `libntgcalls` next to the executable, otherwise
+/// the documented default. The result is only ever logged when it is wrong, so the
 /// helper returns an error rather than panicking; callers decide what to show.
 pub fn resolve_library_path() -> Result<PathBuf, String> {
-    resolve_from(
-        std::env::var_os("FUZZYGRAM_NTGCALLS").as_deref(),
-        Path::new(DEFAULT_NTGCALLS_PATH),
-    )
+    let env = std::env::var_os("FUZZYGRAM_NTGCALLS");
+    if env.is_some() {
+        return resolve_from(env.as_deref(), Path::new(DEFAULT_NTGCALLS_PATH));
+    }
+    if let Some(bundled) = crate::telegram::app_paths::bundled_ntgcalls() {
+        return Ok(bundled);
+    }
+    resolve_from(None, Path::new(DEFAULT_NTGCALLS_PATH))
 }
 
 /// Pure resolver used by [`resolve_library_path`] and by unit tests. An env path

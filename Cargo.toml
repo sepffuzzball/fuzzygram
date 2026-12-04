@@ -30,6 +30,7 @@ desktop = [
     "dep:ab_glyph",
     "dep:zbus",
     "dep:rfd",
+    "dep:getrandom",
 ]
 
 [[bin]]
@@ -112,6 +113,28 @@ qrcode = { version = "0.15", optional = true, default-features = false, features
 # logs once and drops further requests).
 zbus = { version = "5", optional = true, default-features = false, features = ["blocking-api", "async-io"] }
 
+# OS randomness for the local TDLib DB key, generated on first run only when neither
+# FUZZYGRAM_TDLIB_DB_KEY nor a `tdlib_db_key` file is present. `getrandom` 0.4.3 is
+# already in the tree transitively (it is a dependency of several crates already in
+# Cargo.lock), so this direct optional dependency only adds the root dependency
+# edge; the lockfile package list is unchanged. Optional and gated by the `desktop`
+# feature (the binary is the only consumer).
+getrandom = { version = "0.4", optional = true }
+
+# Native file dialogs for the own-profile photo picker. The Linux backend is the
+# XDG Desktop Portal: we disable default features (which would pull the Wayland
+# windowing stack and GTK) and enable only the portal backend, whose blocking
+# call runs on our own worker thread via `FileDialog::pick_file()`. On Windows and
+# macOS the native dialog backend is compiled regardless of these Linux-only
+# features, so a single all-target declaration under the `desktop` feature serves
+# every platform without changing the Linux configuration. The portal backend
+# drives its own pollster runtime and talks D-Bus directly, so it adds no
+# tokio/async-std/zbus runtime and no new zbus version. Optional and gated by the
+# `desktop` feature; user-facing failure text never leaks a path. A desktop
+# environment without a compliant portal fails the dialog cleanly (the photo flow
+# reports it as a failure status).
+rfd = { version = "0.18", optional = true, default-features = false, features = ["xdg-portal"] }
+
 # Linux system tray (StatusNotifierItem over D-Bus). ksni 0.3.x requires one of
 # its `tokio`/`async-io` runtime features; the default is tokio, so we opt into
 # the lighter `async-io` runtime and `blocking` (no async runtime on the main
@@ -119,19 +142,6 @@ zbus = { version = "5", optional = true, default-features = false, features = ["
 # Linux-only, gated by the `desktop` feature.
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = { version = "0.3.8", optional = true, default-features = false, features = ["blocking", "async-io"] }
-
-# Native file dialogs for the own-profile photo picker: rfd's XDG Desktop Portal
-# backend. We disable default features (which would pull the Wayland windowing
-# stack and GTK) and enable only the portal backend, whose blocking call runs on
-# our own worker thread via `FileDialog::pick_file()`. The portal backend drives
-# its own pollster runtime and talks D-Bus directly, so it adds no tokio/async-
-# std/zbus runtime and no new zbus version. The new lockfile crates are `rfd`
-# itself, its tiny `pollster` shim, and `objc2-uniform-type-identifiers` 0.3,
-# which rfd pulls in only on macOS targets. Optional and Linux-
-# only, gated by the `desktop` feature; user-facing failure text never leaks a
-# path. A desktop environment without a compliant portal fails the dialog cleanly
-# (the photo flow reports it as a failure status).
-rfd = { version = "0.18", optional = true, default-features = false, features = ["xdg-portal"] }
 
 [profile.test]
 # SQLite source is compiled as part of the bundled feature; opt-level=0 keeps

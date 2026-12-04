@@ -410,11 +410,27 @@ struct ProbeMeta {
     duration: i32,
 }
 
-/// The ffprobe binary: `FUZZYGRAM_FFPROBE` if set, else `/usr/bin/ffprobe`.
+/// The ffprobe binary, chosen by precedence: `FUZZYGRAM_FFPROBE`, else the sibling
+/// `ffprobe` of an env-set `FUZZYGRAM_FFMPEG` (when that sibling is a file), else a
+/// bundled `ffprobe` next to the executable, else the sibling of
+/// [`super::voice_record::ffmpeg_path`], else `/usr/bin/ffprobe`. A user-chosen
+/// `ffmpeg` is never paired with a different `ffprobe`.
 fn ffprobe_path() -> PathBuf {
-    std::env::var_os("FUZZYGRAM_FFPROBE")
+    let ffprobe_env = std::env::var_os("FUZZYGRAM_FFPROBE")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/usr/bin/ffprobe"))
+        .filter(|p| !p.as_os_str().is_empty());
+    let ffmpeg_env = std::env::var_os("FUZZYGRAM_FFMPEG")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty());
+    let bundled = crate::telegram::app_paths::bundled_ffprobe();
+    let resolved = super::voice_record::ffmpeg_path();
+    super::voice_record::pick_ffprobe(
+        ffprobe_env.as_deref(),
+        ffmpeg_env.as_deref(),
+        bundled.as_deref(),
+        &resolved,
+    )
+    .unwrap_or_else(|| PathBuf::from("/usr/bin/ffprobe"))
 }
 
 /// Maximum bytes we read from ffprobe's stdout. ffprobe metadata is a few hundred bytes for a

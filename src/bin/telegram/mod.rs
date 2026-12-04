@@ -12,6 +12,7 @@ pub mod accounts;
 pub mod actions;
 /// Active sessions (devices) list: terminate one / all others, toggles, inactive TTL.
 pub mod active_sessions;
+pub mod app_paths;
 mod archive;
 pub mod attachment_send;
 /// Bounded audio input (cpal) for voice-note recording.

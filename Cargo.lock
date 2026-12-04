@@ -1133,6 +1133,7 @@ dependencies = [
  "cpal",
  "eframe",
  "flate2",
+ "getrandom",
  "image",
  "ksni",
  "kurbo",

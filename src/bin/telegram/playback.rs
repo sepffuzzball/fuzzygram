@@ -275,6 +275,9 @@ fn default_ffmpeg() -> PathBuf {
             return PathBuf::from(p);
         }
     }
+    if let Some(bundled) = crate::telegram::app_paths::bundled_ffmpeg() {
+        return bundled;
+    }
     PathBuf::from(DEFAULT_FFMPEG)
 }
 
@@ -288,6 +291,9 @@ fn default_ffprobe() -> PathBuf {
         if !p.is_empty() {
             return PathBuf::from(p);
         }
+    }
+    if let Some(bundled) = crate::telegram::app_paths::bundled_ffprobe() {
+        return bundled;
     }
     PathBuf::from(DEFAULT_FFPROBE)
 }
