@@ -19,12 +19,16 @@ use std::sync::mpsc;
 
 use serde::{Deserialize, Serialize};
 
-/// Tray-related user preferences. All fields default to `false`.
+/// Tray-related user preferences.
 ///
 /// Serialized with `#[serde(default)]` and `deny_unknown_fields`, so an unknown
-/// key is rejected and missing keys fall back to the defaults. [`Self::from_json`]
-/// fails *closed*: any parse error yields [`Default`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// key is rejected and missing keys fall back to [`TrayPrefs::default`]. Note
+/// that the **unread badge defaults to enabled** (`true`), so a pre-existing
+/// stored prefs blob that lacks the field keeps the badge on rather than
+/// silently hiding the title/taskbar/tray count. All other fields default to
+/// `false`. [`Self::from_json`] fails *closed*: any parse error yields
+/// [`Default`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct TrayPrefs {
     /// Whether the tray icon is enabled at all.
@@ -35,6 +39,23 @@ pub struct TrayPrefs {
     pub close_to_tray: bool,
     /// Whether the window should start hidden (minimized to tray) on launch.
     pub start_minimized: bool,
+    /// Whether to show the unread count in the window title, taskbar/dock badge
+    /// and tray icon. Defaults to **enabled** so existing installs keep the badge
+    /// when the field is missing from stored JSON. The tray icon itself is still
+    /// governed by [`TrayPrefs::enabled`].
+    pub unread_badge: bool,
+}
+
+impl Default for TrayPrefs {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            minimize_to_tray: false,
+            close_to_tray: false,
+            start_minimized: false,
+            unread_badge: true,
+        }
+    }
 }
 
 impl TrayPrefs {
@@ -393,6 +414,7 @@ mod tests {
             minimize_to_tray: true,
             close_to_tray: false,
             start_minimized: true,
+            unread_badge: true,
         };
         let json = prefs.to_json();
         assert_eq!(TrayPrefs::from_json(&json), prefs);
@@ -420,8 +442,23 @@ mod tests {
             minimize_to_tray: true,
             close_to_tray: true,
             start_minimized: true,
+            unread_badge: true,
         };
         assert_eq!(TrayPrefs::from_json(&prefs.to_json()), prefs);
+    }
+
+    #[test]
+    fn prefs_unread_badge_defaults_true_when_missing() {
+        // The unread badge is opt-OUT: a stored prefs blob that predates the field
+        // (or omits it) must keep the badge enabled, not silently hide it.
+        assert!(TrayPrefs::default().unread_badge);
+        let parsed = TrayPrefs::from_json(r#"{"enabled":true}"#);
+        assert!(parsed.unread_badge);
+        assert!(parsed.enabled);
+        // An explicit false is honored.
+        let off = TrayPrefs::from_json(r#"{"unread_badge":false}"#);
+        assert!(!off.unread_badge);
+        assert!(!off.enabled, "other fields still default to false");
     }
 
     #[test]

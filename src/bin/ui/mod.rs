@@ -18,6 +18,8 @@ pub mod appearance;
 pub mod emoji;
 /// System font discovery and font installation.
 pub mod fonts;
+/// Linux Unity LauncherEntry taskbar/dock unread badge (D-Bus signal).
+pub mod launcher_badge;
 pub mod media_folders;
 pub mod theme;
 pub mod toolbar;

@@ -47,6 +47,7 @@ use telegram::startup::{self, LastOpened, StartupPrefs, StartupTarget};
 use telegram::td_hub::TdHub;
 use ui::appearance::{AppearancePrefs, BubbleShape, Density};
 use ui::fonts::{self, FontFamilyEntry, FontPickerState};
+use ui::launcher_badge::LauncherBadge;
 use ui::theme::Theme;
 use ui::tray::{self, CloseAction, Tray, TrayEvent, TrayPrefs};
 use ui::wallpaper::{self, GradientPreset, PatternPreset, SolidPreset, Wallpaper};
@@ -1698,6 +1699,12 @@ struct TelegramApp {
     tray_attempted: bool,
     /// Whether the one-shot start-minimized window state has been applied.
     tray_visibility_applied: bool,
+    /// The last published unread badge `(count, enabled)`, used only for change
+    /// detection so the title/tray/launcher sinks are touched only when the value
+    /// actually changes. `None` until the first frame publishes.
+    last_badge: Option<(u32, bool)>,
+    /// The Unity LauncherEntry D-Bus badge (Linux); a no-op stub elsewhere.
+    launcher: LauncherBadge,
     /// Startup preferences (open-on-start and remember-last-chat).
     startup_prefs: StartupPrefs,
     /// The last folder/chat per account slot, used only when `remember_last_chat`.
@@ -1992,6 +1999,8 @@ impl TelegramApp {
                     was_minimized: false,
                     tray_attempted: false,
                     tray_visibility_applied: false,
+                    last_badge: None,
+                    launcher: LauncherBadge::default(),
                     startup_prefs: StartupPrefs::default(),
                     last_opened_per_slot: BTreeMap::new(),
                     startup_applied: HashSet::new(),
@@ -2101,6 +2110,8 @@ impl TelegramApp {
             was_minimized: false,
             tray_attempted: false,
             tray_visibility_applied: false,
+            last_badge: None,
+            launcher: LauncherBadge::default(),
             startup_prefs: StartupPrefs::default(),
             last_opened_per_slot: BTreeMap::new(),
             startup_applied: HashSet::new(),
@@ -2873,6 +2884,8 @@ impl TelegramApp {
             was_minimized: false,
             tray_attempted: false,
             tray_visibility_applied: false,
+            last_badge: None,
+            launcher: LauncherBadge::default(),
             startup_prefs: StartupPrefs::default(),
             last_opened_per_slot: BTreeMap::new(),
             startup_applied: HashSet::new(),
@@ -3559,6 +3572,12 @@ impl TelegramApp {
                 "Start minimized to tray",
             );
         }
+        if self.settings_nav.entry_visible("tray_unread_badge") {
+            ui.checkbox(
+                &mut self.tray_prefs.unread_badge,
+                "Show unread count (title, taskbar, tray)",
+            );
+        }
     }
 
     /// Startup behaviour (open-on-start and remember-last-chat) plus a one-line
@@ -3907,36 +3926,40 @@ impl TelegramApp {
                                     session.request_scope_exceptions(scope);
                                 }
                             }
-                            telegram::notify_scope::ExceptionList::Loaded(ids)
-                                if ids.is_empty() =>
-                            {
-                                ui.weak("No exceptions");
-                                if !in_flight && ui.small_button("Refresh").clicked() {
-                                    session.request_scope_exceptions(scope);
-                                }
-                            }
                             telegram::notify_scope::ExceptionList::Loaded(_) => {
-                                // While a mute/reset request is in flight, a further
-                                // action would supersede it (latest wins), so disable
-                                // the per-row Reset buttons.
-                                let busy = session.chat_mute_in_flight();
-                                let rows = session.exception_rows(scope);
-                                for row in rows {
-                                    ui.horizontal(|ui| {
-                                        ui.label(&row.title);
-                                        if !row.summary.is_empty() {
-                                            ui.weak(&row.summary);
-                                        }
-                                        if ui
-                                            .add_enabled(!busy, egui::Button::new("Reset"))
-                                            .clicked()
-                                        {
-                                            session.reset_exception_chat(row.chat_id);
-                                        }
-                                    });
-                                }
-                                if !in_flight && ui.small_button("Refresh").clicked() {
-                                    session.request_scope_exceptions(scope);
+                                // A scope can list chats that have all returned to
+                                // defaults; those rows are filtered, so the list may
+                                // be empty even when the id vector is non-empty. Treat
+                                // that exactly like the empty-ids case: "No exceptions"
+                                // plus a Refresh control.
+                                if session.exceptions_list_empty(scope) {
+                                    ui.weak("No exceptions");
+                                    if !in_flight && ui.small_button("Refresh").clicked() {
+                                        session.request_scope_exceptions(scope);
+                                    }
+                                } else {
+                                    // While a mute/reset request is in flight, a further
+                                    // action would supersede it (latest wins), so disable
+                                    // the per-row Reset buttons.
+                                    let busy = session.chat_mute_in_flight();
+                                    let rows = session.exception_rows(scope);
+                                    for row in rows {
+                                        ui.horizontal(|ui| {
+                                            ui.label(&row.title);
+                                            if !row.summary.is_empty() {
+                                                ui.weak(&row.summary);
+                                            }
+                                            if ui
+                                                .add_enabled(!busy, egui::Button::new("Reset"))
+                                                .clicked()
+                                            {
+                                                session.reset_exception_chat(row.chat_id);
+                                            }
+                                        });
+                                    }
+                                    if !in_flight && ui.small_button("Refresh").clicked() {
+                                        session.request_scope_exceptions(scope);
+                                    }
                                 }
                             }
                         }
@@ -5368,12 +5391,10 @@ impl TelegramApp {
                 Err(err) => self.prefs_notice = Some(err),
             }
         }
-        let unread = self.all_unread();
         let events: Vec<TrayEvent> = {
             let Some(tray) = self.tray.as_mut() else {
                 return;
             };
-            tray.set_unread(unread);
             let mut collected = Vec::new();
             while let Some(event) = tray.try_recv() {
                 collected.push(event);
@@ -5402,14 +5423,48 @@ impl TelegramApp {
         }
     }
 
-    /// The total unread across every live session (the tray badge), clamped to a
-    /// non-negative `u32`.
-    fn all_unread(&self) -> u32 {
-        self.sessions
-            .values()
-            .map(TelegramSession::total_unread)
-            .sum::<i64>()
-            .clamp(0, u32::MAX as i64) as u32
+    /// The unread count for the window/taskbar/tray badge, summed over every live
+    /// session whose account is not muted in the registry (`notify_muted`),
+    /// clamped to a non-negative `u32`. Each session contributes only the chats
+    /// that are not effectively muted (see [`TelegramSession::badge_unread`]); a
+    /// muted account contributes nothing. Never logs counts.
+    fn badge_unread_total(&self) -> u32 {
+        let mut total: i64 = 0;
+        for slot in self.registry.slots() {
+            if slot.notify_muted {
+                continue;
+            }
+            if let Some(session) = self.sessions.get(&slot.id) {
+                total += session.badge_unread();
+            }
+        }
+        total.clamp(0, u32::MAX as i64) as u32
+    }
+
+    /// Publish the unread badge to the window title, tray and launcher sinks. The
+    /// count is forced to 0 when the badge feature is disabled (the title shows
+    /// plainly, the tray/launcher clear their badge). The title and launcher are
+    /// touched only when the (count, enabled) pair actually changes; the **tray**
+    /// is refreshed on every frame (see [`publish_badge_and_tray`]) so a tray
+    /// created after the last change still receives the current count.
+    fn publish_unread_badge(&mut self, ctx: &egui::Context) {
+        let enabled = self.tray_prefs.unread_badge;
+        let count = if enabled {
+            self.badge_unread_total()
+        } else {
+            0
+        };
+        let mut sinks = RealBadgeSinks {
+            ctx,
+            launcher: &mut self.launcher,
+        };
+        publish_badge_and_tray(
+            self.tray.as_mut(),
+            &mut self.last_badge,
+            &mut sinks,
+            count,
+            enabled,
+        );
     }
 
     /// Whether hiding to the tray is safe right now. This is the single fail-closed
@@ -5581,6 +5636,9 @@ impl eframe::App for TelegramApp {
         self.record_last_opened();
         self.sync_local_chats();
         self.handle_tray(ctx);
+        // Publish the unread badge (window title, tray, launcher) right after the
+        // tray is serviced so a same-frame tray/title/launcher change is consistent.
+        self.publish_unread_badge(ctx);
         self.handle_window_commands(ctx);
         // Drain background toast-action requests (open chat / reply) next to the
         // window commands so a toast click can restore and steer the window even
@@ -5842,6 +5900,109 @@ fn chat_list_label(list: &ChatListId) -> String {
     }
 }
 
+/// The window title for the app, reflecting the unread badge. A count of 0 (or a
+/// disabled badge) yields the plain app name; a count above 99 is capped to
+/// "99+" exactly like the chat-list badge, so a huge count never spans the title.
+#[must_use]
+fn unread_title(count: u32) -> String {
+    if count == 0 {
+        "fuzzygram".to_string()
+    } else {
+        let shown = if count > 99 {
+            "99+".to_string()
+        } else {
+            count.to_string()
+        };
+        format!("({shown}) fuzzygram")
+    }
+}
+
+/// The two change-detected sinks an unread-badge change is pushed to. Kept as a
+/// trait so the publishing logic is testable without any live launcher or
+/// viewport. The **tray** is deliberately excluded: it is refreshed every frame
+/// (see [`TelegramApp::publish_unread_badge`]), so it is not part of the
+/// change-detected path.
+trait BadgeSinks {
+    fn set_title(&mut self, title: String);
+    fn set_launcher(&mut self, count: u32);
+}
+
+/// The live change-detected sinks wired to the window title
+/// (`ViewportCommand::Title`) and the Unity LauncherEntry badge.
+struct RealBadgeSinks<'a> {
+    ctx: &'a egui::Context,
+    launcher: &'a mut LauncherBadge,
+}
+
+impl BadgeSinks for RealBadgeSinks<'_> {
+    fn set_title(&mut self, title: String) {
+        self.ctx
+            .send_viewport_cmd(egui::ViewportCommand::Title(title));
+    }
+
+    fn set_launcher(&mut self, count: u32) {
+        self.launcher.set(count);
+    }
+}
+
+/// Push a `(count, enabled)` badge state into `sinks`, updating `last` only when
+/// the pair actually changes. Returns whether anything was published. The caller
+/// must pass the count it wants surfaced (0 when the badge is disabled); this
+/// function is what forces the cap and the title text, and it never touches a
+/// sink unless the *pair* changed, so a frame where nothing moved is a no-op.
+/// The tray is updated separately by the caller on every frame.
+fn publish_badge(
+    last: &mut Option<(u32, bool)>,
+    sinks: &mut impl BadgeSinks,
+    count: u32,
+    enabled: bool,
+) -> bool {
+    let key = (count, enabled);
+    if *last == Some(key) {
+        return false;
+    }
+    *last = Some(key);
+    sinks.set_title(unread_title(count));
+    sinks.set_launcher(count);
+    true
+}
+
+/// The tray portion of the unread badge. Separated from [`BadgeSinks`] because
+/// the tray is **not** part of the change-detected path: it is refreshed on every
+/// frame, so a tray created lazily in `handle_tray`, recreated after
+/// `TrayEvent::Lost`, or enabled mid-session still receives the current count
+/// rather than waiting for the count to change. [`Tray`] already dedupes
+/// identical values, so refreshing every frame is cheap.
+trait BadgeTray {
+    fn set_unread(&mut self, count: u32);
+}
+
+impl BadgeTray for Tray {
+    fn set_unread(&mut self, count: u32) {
+        Tray::set_unread(self, count);
+    }
+}
+
+/// Publish an unread badge state. The change-detected sinks (title + launcher)
+/// are touched only when the `(count, enabled)` pair changes; the tray is
+/// refreshed unconditionally on every call so a tray surfaced after the last
+/// change still receives the current count. The tray is passed as a generic sink
+/// so a test can inject a recorder; the app passes `self.tray`. Returns whether
+/// the change-detected sinks were published.
+fn publish_badge_and_tray<T: BadgeTray>(
+    tray: Option<&mut T>,
+    last: &mut Option<(u32, bool)>,
+    sinks: &mut impl BadgeSinks,
+    count: u32,
+    enabled: bool,
+) -> bool {
+    let changed = publish_badge(last, sinks, count, enabled);
+    if let Some(tray) = tray {
+        tray.set_unread(count);
+    }
+    changed
+}
+
 /// Resolve a required path from the CLI or environment, and require it absolute
 /// (TDLib needs an explicit absolute tdjson path and a dedicated session dir).
 fn resolve_required_path(
@@ -5915,7 +6076,7 @@ fn run_telegram(tdlib: Option<PathBuf>, session_dir: Option<PathBuf>) {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_app_id("fuzzygram-telegram")
+            .with_app_id(ui::launcher_badge::with_app_id())
             .with_inner_size([1100.0, 700.0])
             .with_icon(ui::app_icon::egui_icon_data(32)),
         ..Default::default()
@@ -7555,6 +7716,7 @@ mod tests {
             minimize_to_tray: true,
             close_to_tray: true,
             start_minimized: false,
+            unread_badge: true,
         };
         app.startup_prefs = StartupPrefs {
             open_on_start: StartupTarget::Folder(ChatListId::Archive),
@@ -8035,5 +8197,209 @@ mod tests {
             crate::telegram::notify_service::pop_ui_request(&app.notify_shared),
             None
         );
+    }
+
+    /// Push a full-chat update into a session through its fake client and poll,
+    /// so the badge-unread count can be driven from the host test module (the
+    /// session's `apply` is private; `poll` is the public ingest path).
+    fn seed_chat(
+        session: &mut TelegramSession,
+        client: &super::test_client::FakeClient,
+        id: i64,
+        unread_count: i64,
+        kind: ChatKind,
+        settings: Option<ChatNotificationSettings>,
+    ) {
+        client.push(TgEvent::Chat(ChatUpdate::Full(ChatInfo {
+            id,
+            title: "Chat".to_string(),
+            unread_count,
+            unread_mention_count: 0,
+            unread_reaction_count: 0,
+            last_message: None,
+            order: Some(1),
+            positions: Vec::new(),
+            kind,
+            user_id: None,
+            supergroup_id: None,
+            avatar: None,
+            permissions: ChatPermissions::default(),
+            message_auto_delete_time: None,
+            notification_settings: settings,
+            video_chat: None,
+        })));
+        session.poll();
+    }
+
+    /// A recording [`BadgeSinks`] that never touches a launcher, D-Bus or
+    /// viewport, so the change-detected publishing logic (title + launcher) can be
+    /// asserted exactly. The tray is asserted separately via [`RecTray`].
+    struct RecBadgeSinks {
+        title: Vec<String>,
+        launcher: Vec<u32>,
+    }
+
+    impl RecBadgeSinks {
+        fn new() -> Self {
+            Self {
+                title: Vec::new(),
+                launcher: Vec::new(),
+            }
+        }
+    }
+
+    impl BadgeSinks for RecBadgeSinks {
+        fn set_title(&mut self, title: String) {
+            self.title.push(title);
+        }
+        fn set_launcher(&mut self, count: u32) {
+            self.launcher.push(count);
+        }
+    }
+
+    /// A recording [`BadgeTray`] that captures every count handed to it, so the
+    /// always-refresh tray path can be asserted without a live D-Bus tray.
+    #[derive(Default)]
+    struct RecTray {
+        calls: Vec<u32>,
+    }
+
+    impl BadgeTray for RecTray {
+        fn set_unread(&mut self, count: u32) {
+            self.calls.push(count);
+        }
+    }
+
+    #[test]
+    fn unread_title_formats_zero_count_and_cap() {
+        // A zero count (or disabled badge) yields the plain app name.
+        assert_eq!(super::unread_title(0), "fuzzygram");
+        // A non-zero count is shown in parentheses.
+        assert_eq!(super::unread_title(1), "(1) fuzzygram");
+        assert_eq!(super::unread_title(99), "(99) fuzzygram");
+        // Anything above 99 is capped exactly like the chat-list badge.
+        assert_eq!(super::unread_title(100), "(99+) fuzzygram");
+        assert_eq!(super::unread_title(12345), "(99+) fuzzygram");
+    }
+
+    #[test]
+    fn badge_total_sums_accounts_and_skips_muted_account() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, handles) = test_app_with_slots(&temp, 2); // slots 0, 1, 2
+        // Slot 0: an unmuted account with a live chat that has 5 unread.
+        {
+            let session = app.sessions.get_mut(&0).unwrap();
+            seed_chat(
+                session,
+                &handles[&0],
+                -1001234567890,
+                5,
+                ChatKind::Supergroup { is_channel: false },
+                None,
+            );
+        }
+        // Slot 1: an account muted at the registry level; its chats never count.
+        app.registry.set_notify_muted(1, true).unwrap();
+        {
+            let session = app.sessions.get_mut(&1).unwrap();
+            seed_chat(
+                session,
+                &handles[&1],
+                -1009876543210,
+                7,
+                ChatKind::Supergroup { is_channel: true },
+                None,
+            );
+        }
+        // Slot 2: an unmuted account with a private chat that has 3 unread.
+        {
+            let session = app.sessions.get_mut(&2).unwrap();
+            seed_chat(session, &handles[&2], 777000123, 3, ChatKind::Private, None);
+        }
+        assert_eq!(app.badge_unread_total(), 5 + 3);
+        // Flipping slot 1 unmuted brings its 7 unread into the total.
+        app.registry.set_notify_muted(1, false).unwrap();
+        assert_eq!(app.badge_unread_total(), 5 + 7 + 3);
+    }
+
+    #[test]
+    fn publish_unread_badge_sends_title_only_on_change() {
+        let mut last: Option<(u32, bool)> = None;
+        let mut sinks = RecBadgeSinks::new();
+        // First publish: the change-detected sinks (title + launcher) are hit
+        // exactly once with the new value.
+        assert!(super::publish_badge(&mut last, &mut sinks, 3, true));
+        assert_eq!(sinks.title, vec!["(3) fuzzygram".to_string()]);
+        assert_eq!(sinks.launcher, vec![3]);
+        // The same (count, enabled) pair is a no-op: no change-detected sink is
+        // touched again.
+        assert!(!super::publish_badge(&mut last, &mut sinks, 3, true));
+        assert_eq!(sinks.title.len(), 1);
+        assert_eq!(sinks.launcher.len(), 1);
+        // A changed count publishes once.
+        assert!(super::publish_badge(&mut last, &mut sinks, 5, true));
+        assert_eq!(
+            sinks.title,
+            vec!["(3) fuzzygram".to_string(), "(5) fuzzygram".to_string()]
+        );
+        assert_eq!(sinks.launcher, vec![3, 5]);
+        // Toggling the badge off forces a zero count and clears each sink.
+        assert!(super::publish_badge(&mut last, &mut sinks, 0, false));
+        assert_eq!(sinks.title.last().unwrap(), "fuzzygram");
+        assert_eq!(sinks.launcher.last(), Some(&0));
+        // A repeat of (0, false) publishes nothing new.
+        assert!(!super::publish_badge(&mut last, &mut sinks, 0, false));
+    }
+
+    #[test]
+    fn tray_created_after_publish_receives_current_count() {
+        let mut last: Option<(u32, bool)> = None;
+        let mut sinks = RecBadgeSinks::new();
+        let mut tray = RecTray::default();
+        // First frame: the count changes, but the tray does not exist yet.
+        assert!(super::publish_badge_and_tray(
+            None::<&mut RecTray>,
+            &mut last,
+            &mut sinks,
+            3,
+            true,
+        ));
+        assert!(tray.calls.is_empty());
+        // The count then stays at 3, and a tray is created on a later frame. Even
+        // though the (count, enabled) pair has not changed, the new tray must
+        // still receive the current count on its first frame.
+        assert!(!super::publish_badge_and_tray(
+            Some(&mut tray),
+            &mut last,
+            &mut sinks,
+            3,
+            true,
+        ));
+        assert_eq!(tray.calls, vec![3]);
+        // It keeps receiving the current count on subsequent frames (the tray's
+        // own dedup makes identical values cheap).
+        super::publish_badge_and_tray(Some(&mut tray), &mut last, &mut sinks, 3, true);
+        assert_eq!(tray.calls, vec![3, 3]);
+    }
+
+    #[test]
+    fn badge_disabled_publishes_zero() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, handles) = test_app_with_slots(&temp, 0);
+        // An unmuted live chat with 9 unread, so the enabled total is non-zero.
+        {
+            let session = app.sessions.get_mut(&0).unwrap();
+            seed_chat(session, &handles[&0], 777000123, 9, ChatKind::Private, None);
+        }
+        assert_eq!(app.badge_unread_total(), 9);
+        // With the badge disabled, publishing forces a zero count, not the real total.
+        app.tray_prefs.unread_badge = false;
+        let ctx = egui::Context::default();
+        app.publish_unread_badge(&ctx);
+        assert_eq!(app.last_badge, Some((0, false)));
+        // Re-enabling restores the real count on the next publish.
+        app.tray_prefs.unread_badge = true;
+        app.publish_unread_badge(&ctx);
+        assert_eq!(app.last_badge, Some((9, true)));
     }
 }

@@ -4940,6 +4940,30 @@ impl TelegramSession {
             .map(|chat| chat.unread_count.max(0))
             .sum()
     }
+    /// The unread count for the window/taskbar badge: the sum of `unread_count`
+    /// over chats that are **not** effectively muted (either by an explicit
+    /// per-chat override or by inheriting a muted account scope). Archived chats
+    /// count when unmuted; a chat merely marked as unread with `unread_count` 0
+    /// adds nothing. The pending notify-service badge is deliberately not added
+    /// (the service badge is a per-account overlay, so adding it would double
+    /// count). Never logs counts.
+    #[must_use]
+    pub fn badge_unread(&self) -> i64 {
+        let scope_muted = self.scope_settings.scope_muted();
+        self.state
+            .chats
+            .values()
+            .filter(|chat| {
+                let scope = super::notify_scope::NotifyScope::from_chat_kind(&chat.kind);
+                !super::notify_scope::effective_chat_muted(
+                    chat.notification_settings.as_ref(),
+                    scope,
+                    scope_muted,
+                )
+            })
+            .map(|chat| chat.unread_count.max(0))
+            .sum()
+    }
     /// Arm the sign-in controller's log-out and immediately issue the correlated
     /// `logOut` request (falling back to a bare `logOut` if a request is already in
     /// flight so removal never stalls). Removal still finalizes only on the
@@ -5228,6 +5252,23 @@ impl TelegramSession {
                 })
             })
             .collect()
+    }
+
+    /// Whether `scope`'s exception list renders as empty (the UI should show a
+    /// static "No exceptions" label rather than rows). This is true only when the
+    /// list is `Loaded` **and** [`Self::exception_rows`] (which filters out any
+    /// chat that has returned to its all-default settings) is empty. It is false
+    /// for `Loading` / `Failed`, which have their own placeholders, so the caller
+    /// can branch exactly as it does for the other states.
+    #[must_use]
+    pub fn exceptions_list_empty(&self, scope: super::notify_scope::NotifyScope) -> bool {
+        if !matches!(
+            self.scope_settings.exceptions(scope),
+            super::notify_scope::ExceptionList::Loaded(_)
+        ) {
+            return false;
+        }
+        self.exception_rows(scope).is_empty()
     }
 
     /// Reset a single exception chat back to its scope defaults, routed through the
@@ -34700,24 +34741,68 @@ mod tests {
     /// A group-kind chat (non-channel supergroup), so `NotifyScope::from_chat_kind`
     /// maps it to the group scope.
     fn group_chat_event(id: i64) -> TgEvent {
+        chat_event(
+            id,
+            0,
+            ChatKind::Supergroup { is_channel: false },
+            None,
+            "Rust Guild",
+        )
+    }
+
+    /// A chat event with a controllable unread count, kind and notification
+    /// settings, so the badge-unread count can be exercised directly.
+    fn chat_event(
+        id: i64,
+        unread_count: i64,
+        kind: ChatKind,
+        settings: Option<crate::telegram::chat_mute::ChatNotificationSettings>,
+        title: &str,
+    ) -> TgEvent {
         TgEvent::Chat(ChatUpdate::Full(ChatInfo {
             id,
-            title: "Rust Guild".to_string(),
-            unread_count: 0,
+            title: title.to_string(),
+            unread_count,
             unread_mention_count: 0,
             unread_reaction_count: 0,
             last_message: None,
             order: Some(100),
-            kind: ChatKind::Supergroup { is_channel: false },
+            kind,
             supergroup_id: None,
             user_id: None,
             avatar: None,
             permissions: ChatPermissions::default(),
             message_auto_delete_time: None,
-            notification_settings: None,
+            notification_settings: settings,
             video_chat: None,
             positions: Vec::new(),
         }))
+    }
+
+    /// A per-chat settings block with just the mute field controlled; every other
+    /// flag is at its default (each `use_default_*` true).
+    fn chat_settings(
+        mute_for: i32,
+        use_default_mute_for: bool,
+    ) -> crate::telegram::chat_mute::ChatNotificationSettings {
+        crate::telegram::chat_mute::ChatNotificationSettings {
+            use_default_mute_for,
+            mute_for,
+            use_default_sound: true,
+            sound_id: 0,
+            use_default_show_preview: true,
+            show_preview: true,
+            use_default_mute_stories: true,
+            mute_stories: false,
+            use_default_story_sound: true,
+            story_sound_id: 0,
+            use_default_show_story_poster: true,
+            show_story_poster: true,
+            use_default_disable_pinned_message_notifications: true,
+            disable_pinned_message_notifications: false,
+            use_default_disable_mention_notifications: true,
+            disable_mention_notifications: false,
+        }
     }
 
     #[test]
@@ -34881,6 +34966,121 @@ mod tests {
                 .exception_rows(crate::telegram::notify_scope::NotifyScope::Group)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn exceptions_all_filtered_shows_no_exceptions() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        establish_identity(&mut session, &handle);
+        let chat_id = -1001234567890;
+        session.request_scope_exceptions(crate::telegram::notify_scope::NotifyScope::Group);
+        let extra = handle
+            .last_extra_of_type("getChatNotificationSettingsExceptions")
+            .expect("exceptions @extra");
+        session.apply(group_chat_event(chat_id));
+        apply_raw(
+            &mut session,
+            &format!(r#"{{"@type":"chats","@extra":"{extra}","chat_ids":[{chat_id}]}}"#),
+        );
+        // The list is loaded and the chat is not at defaults, so it is NOT empty.
+        assert!(!session.exceptions_list_empty(crate::telegram::notify_scope::NotifyScope::Group));
+        // An explicit non-default override is listed (still not empty).
+        apply_raw(
+            &mut session,
+            &format!(
+                r#"{{"@type":"updateChatNotificationSettings","chat_id":{chat_id},"notification_settings":{{"@type":"chatNotificationSettings","use_default_mute_for":false,"mute_for":5,"use_default_sound":true,"sound_id":0,"use_default_show_preview":true,"show_preview":true,"use_default_mute_stories":true,"mute_stories":false,"use_default_story_sound":true,"story_sound_id":0,"use_default_show_story_poster":true,"show_story_poster":true,"use_default_disable_pinned_message_notifications":true,"disable_pinned_message_notifications":false,"use_default_disable_mention_notifications":true,"disable_mention_notifications":false}}}}"#,
+            ),
+        );
+        assert!(!session.exceptions_list_empty(crate::telegram::notify_scope::NotifyScope::Group));
+        // The chat returns to every default: the ids list still holds the chat but
+        // every row is filtered, so `exceptions_list_empty` flips to true (the UI
+        // must show "No exceptions" rather than an empty-looking header).
+        apply_raw(&mut session, &default_chat_update(chat_id));
+        assert!(session.exceptions_list_empty(crate::telegram::notify_scope::NotifyScope::Group));
+        // The ids vector itself is non-empty (proving the filtering, not a dropped list).
+        match session.scope_exceptions_snapshot(crate::telegram::notify_scope::NotifyScope::Group) {
+            crate::telegram::notify_scope::ExceptionList::Loaded(ids) => {
+                assert_eq!(ids, &vec![chat_id]);
+            }
+            other => panic!("expected a loaded exception list, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn badge_unread_skips_explicitly_muted_chat() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        establish_identity(&mut session, &handle);
+        // A chat explicitly muted by the server (`use_default_mute_for` false,
+        // `mute_for` 300) is skipped even with unread messages.
+        session.apply(chat_event(
+            -1001234567890,
+            5,
+            ChatKind::Supergroup { is_channel: false },
+            Some(chat_settings(300, false)),
+            "Rust Guild",
+        ));
+        assert_eq!(session.badge_unread(), 0);
+    }
+
+    #[test]
+    fn badge_unread_skips_chat_in_muted_scope() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        establish_identity(&mut session, &handle);
+        // Mute the group scope default.
+        apply_raw(
+            &mut session,
+            &group_scope_update(crate::telegram::chat_mute::FOREVER_MUTE_FOR),
+        );
+        // A chat that inherits the default (`use_default_mute_for` true) is muted
+        // by its group scope, so its unread messages do not count.
+        session.apply(chat_event(
+            -1001234567890,
+            4,
+            ChatKind::Supergroup { is_channel: false },
+            Some(chat_settings(0, true)),
+            "Rust Guild",
+        ));
+        assert_eq!(session.badge_unread(), 0);
+    }
+
+    #[test]
+    fn badge_unread_counts_explicit_unmute_in_muted_scope() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        establish_identity(&mut session, &handle);
+        // The group scope is muted...
+        apply_raw(
+            &mut session,
+            &group_scope_update(crate::telegram::chat_mute::FOREVER_MUTE_FOR),
+        );
+        // ...but a chat that explicitly opts out (`use_default_mute_for` false,
+        // `mute_for` 0) counts its unread messages.
+        session.apply(chat_event(
+            -1001234567890,
+            7,
+            ChatKind::Supergroup { is_channel: false },
+            Some(chat_settings(0, false)),
+            "Rust Guild",
+        ));
+        assert_eq!(session.badge_unread(), 7);
+    }
+
+    #[test]
+    fn badge_unread_ignores_marked_as_unread_without_count() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        establish_identity(&mut session, &handle);
+        // A chat marked as unread with `unread_count` 0 adds nothing, even unmuted.
+        session.apply(chat_event(777000123, 0, ChatKind::Private, None, "Alice"));
+        assert_eq!(session.badge_unread(), 0);
     }
 
     #[test]

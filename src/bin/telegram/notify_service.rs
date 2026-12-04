@@ -717,16 +717,11 @@ fn decide_new_message(
         friendly_label(text)
     };
     let scope = chat.map(|c| c.scope).unwrap_or(NotifyScope::Private);
-    let chat_muted = chat
-        .and_then(|c| c.notification_settings.as_ref())
-        .map(|s| {
-            if s.use_default_mute_for {
-                prefs.scope_muted.r#for(scope)
-            } else {
-                s.mute_for > 0
-            }
-        })
-        .unwrap_or(false);
+    let chat_muted = crate::telegram::notify_scope::effective_chat_muted(
+        chat.and_then(|c| c.notification_settings.as_ref()),
+        scope,
+        prefs.scope_muted,
+    );
     let chat_hidden_locally = prefs.hidden_chats.contains(&chat_id);
     let filter = if is_outgoing {
         FilterVerdict::Show

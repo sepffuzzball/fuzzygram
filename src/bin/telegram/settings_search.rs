@@ -148,6 +148,9 @@ const KW_TRAY_ENABLED: &[&str] = &["tray", "icon", "notification area", "system 
 const KW_TRAY_MINIMIZE: &[&str] = &["tray", "minimize", "hide", "systray"];
 const KW_TRAY_CLOSE: &[&str] = &["tray", "close", "exit", "hide"];
 const KW_TRAY_START_MINIMIZED: &[&str] = &["tray", "start minimized", "launch", "hidden"];
+const KW_TRAY_UNREAD_BADGE: &[&str] = &[
+    "unread", "badge", "count", "taskbar", "dock", "title", "launcher", "tray",
+];
 const KW_STARTUP_OPEN: &[&str] = &["startup", "open on start", "folder", "launch"];
 const KW_STARTUP_REMEMBER: &[&str] = &["startup", "remember", "last chat", "restore"];
 const KW_HIDDEN_CHATS: &[&str] = &["hidden chats", "hidden", "archived"];
@@ -269,7 +272,7 @@ const KW_MESSAGE_MENU: &[&str] = &[
 ///
 /// The host renders each row by `id`; nothing here depends on how the row is
 /// actually implemented.
-pub static ENTRIES: [SettingEntry; 57] = [
+pub static ENTRIES: [SettingEntry; 58] = [
     // ------------------------------------------------------------- Appearance
     SettingEntry {
         id: "theme",
@@ -582,6 +585,12 @@ pub static ENTRIES: [SettingEntry; 57] = [
         section: SettingsSection::Tray,
         title: "Start minimized",
         keywords: KW_TRAY_START_MINIMIZED,
+    },
+    SettingEntry {
+        id: "tray_unread_badge",
+        section: SettingsSection::Tray,
+        title: "Show unread count",
+        keywords: KW_TRAY_UNREAD_BADGE,
     },
     // -------------------------------------------------------------- Startup
     SettingEntry {
@@ -965,7 +974,7 @@ mod tests {
         // The Media section is part of the canonical set and the catalog grew by 5.
         assert!(SettingsSection::ALL.contains(&SettingsSection::Media));
         assert_eq!(SettingsSection::ALL.len(), 9);
-        assert_eq!(ENTRIES.len(), 57);
+        assert_eq!(ENTRIES.len(), 58);
     }
 
     #[test]

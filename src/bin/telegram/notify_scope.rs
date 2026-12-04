@@ -49,6 +49,7 @@ use std::collections::HashMap;
 
 use serde_json::{Map, Value, json};
 
+use crate::telegram::chat_mute::ChatNotificationSettings;
 use crate::telegram::chat_mute::FOREVER_MUTE_FOR;
 use crate::telegram::model::ChatKind;
 
@@ -269,6 +270,35 @@ impl ScopeMute {
             NotifyScope::Group => self.group,
             NotifyScope::Channel => self.channel,
         }
+    }
+}
+
+/// The effective mute decision for a chat, given its per-chat notification
+/// settings (if known), the scope it belongs to, and the account-level
+/// scope-mute triple.
+///
+/// * A chat with no settings yet (`None`) is treated as *not muted* (fail open to
+///   the visible default: an unknown chat should not be silently silenced).
+/// * When `use_default_mute_for` is set, the chat inherits the scope's default
+///   mute for `scope` (from `scope_muted`).
+/// * Otherwise the chat's explicit `mute_for` decides: any positive value mutes.
+///
+/// This is the single source of truth for "is this chat muted" so the toast
+/// policy (`decide_new_message`) and the unread badge count (`badge_unread`)
+/// can never disagree about the same chat.
+#[must_use]
+pub fn effective_chat_muted(
+    settings: Option<&ChatNotificationSettings>,
+    scope: NotifyScope,
+    scope_muted: ScopeMute,
+) -> bool {
+    let Some(s) = settings else {
+        return false;
+    };
+    if s.use_default_mute_for {
+        scope_muted.r#for(scope)
+    } else {
+        s.mute_for > 0
     }
 }
 
@@ -740,5 +770,92 @@ mod tests {
         state.store_settings(NotifyScope::Group, settings);
         let mute = state.scope_muted();
         assert!(!mute.r#for(NotifyScope::Group));
+    }
+
+    /// A fully-populated, explicit (non-default) per-chat settings block. Use
+    /// default flags are toggled per test so the mute decision is observable.
+    fn chat_settings(mute_for: i32, use_default_mute_for: bool) -> ChatNotificationSettings {
+        ChatNotificationSettings {
+            use_default_mute_for,
+            mute_for,
+            use_default_sound: true,
+            sound_id: 0,
+            use_default_show_preview: true,
+            show_preview: true,
+            use_default_mute_stories: true,
+            mute_stories: false,
+            use_default_story_sound: true,
+            story_sound_id: 0,
+            use_default_show_story_poster: true,
+            show_story_poster: true,
+            use_default_disable_pinned_message_notifications: true,
+            disable_pinned_message_notifications: false,
+            use_default_disable_mention_notifications: true,
+            disable_mention_notifications: false,
+        }
+    }
+
+    #[test]
+    fn effective_chat_muted_none_is_unmuted() {
+        // A chat with no settings yet is never muted (fail open).
+        let mute = ScopeMute {
+            private: false,
+            group: true,
+            channel: true,
+        };
+        assert!(!effective_chat_muted(None, NotifyScope::Group, mute));
+    }
+
+    #[test]
+    fn effective_chat_muted_uses_scope_when_default() {
+        let mute = ScopeMute {
+            private: false,
+            group: true,
+            channel: false,
+        };
+        // The chat inherits the account default: the scope's mute flag decides.
+        let s = chat_settings(0, true);
+        assert!(effective_chat_muted(Some(&s), NotifyScope::Group, mute));
+        assert!(!effective_chat_muted(Some(&s), NotifyScope::Private, mute));
+        // A muted scope mutes even a chat whose own mute_for is 0.
+        let mute_off = ScopeMute {
+            private: true,
+            group: false,
+            channel: true,
+        };
+        assert!(!effective_chat_muted(
+            Some(&s),
+            NotifyScope::Group,
+            mute_off
+        ));
+    }
+
+    #[test]
+    fn effective_chat_muted_explicit_overrides_scope() {
+        // An explicit mute_for overrides the scope default either way.
+        let mute = ScopeMute {
+            private: false,
+            group: false,
+            channel: false,
+        };
+        // Explicitly muted (use_default_mute_for false, mute_for > 0) stays muted
+        // even though the scope is unmuted.
+        assert!(effective_chat_muted(
+            Some(&chat_settings(300, false)),
+            NotifyScope::Group,
+            mute
+        ));
+        // Explicitly unmuted (use_default_mute_for false, mute_for 0) stays unmuted
+        // even though the scope is muted.
+        let group_muted = ScopeMute {
+            private: false,
+            group: true,
+            channel: false,
+        };
+        assert!(!effective_chat_muted(
+            Some(&chat_settings(0, false)),
+            NotifyScope::Group,
+            group_muted
+        ));
     }
 }
