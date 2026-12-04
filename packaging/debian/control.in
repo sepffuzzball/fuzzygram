@@ -1,0 +1,15 @@
+Package: fuzzygram
+Version: @VERSION@
+Architecture: amd64
+Maintainer: Fuzzygram contributors <noreply@github.com>
+Installed-Size: @INSTALLED_SIZE@
+Section: net
+Priority: optional
+Depends: ffmpeg, libgl1, libegl1, libxkbcommon0, libwayland-client0, libx11-6, libasound2, libssl3, zlib1g, curl, ca-certificates
+Recommends: opencc, xdg-desktop-portal
+Description: Fuzzygram
+ A native, fast Telegram client for the desktop.
+ .
+ Fuzzygram is a Telegram client built with egui. It bundles the TDLib and
+ NTgCalls shared libraries so voice and video calls work out of the box. The
+ system ffmpeg binary is used for media and is pulled in as a dependency.

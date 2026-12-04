@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Fuzzygram
+Comment=Telegram client for the desktop
+Exec=fuzzygram
+Icon=fuzzygram-telegram
+Terminal=false
+Categories=Network;InstantMessaging;
+StartupWMClass=fuzzygram-telegram

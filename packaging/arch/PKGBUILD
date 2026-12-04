@@ -1,0 +1,16 @@
+# Maintainer: Fuzzygram contributors <noreply@github.com>
+pkgname=fuzzygram
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc="A native Telegram client for the desktop"
+arch=('x86_64')
+url="https://github.com/sepffuzzball/fuzzygram"
+license=('MIT OR Apache-2.0')
+depends=('ffmpeg' 'libglvnd' 'libxkbcommon' 'wayland' 'libx11' 'alsa-lib' 'openssl' 'zlib' 'curl' 'ca-certificates' 'hicolor-icon-theme')
+optdepends=('opencc: Chinese conversion' 'xdg-desktop-portal: file dialogs')
+source=("fuzzygram-${pkgver}.tar.gz")
+sha256sums=('@SHA256@')
+
+package() {
+    cp -a "${srcdir}/fuzzygram-${pkgver}/." "${pkgdir}/"
+}
