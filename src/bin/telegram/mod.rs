@@ -328,6 +328,10 @@ pub mod transfers;
 /// resolution, the per-session bounded translation cache, and the `fztr` request
 /// lane (`translateMessageText`) helpers. Side-effect free; the session wires it.
 pub mod translate;
+/// In-app update check against GitHub Releases via the system `curl`: pinned arg
+/// vector, pure release parse + numeric version compare, the daily schedule gate,
+/// and a bounded worker service that runs the child off the UI thread.
+pub mod update_check;
 /// XDG Downloads directory resolver (no shell evaluation) and its pure parser.
 mod user_dirs;
 /// Round video-note recording, encoding and send dispatch (square H.264/AAC MP4 via an

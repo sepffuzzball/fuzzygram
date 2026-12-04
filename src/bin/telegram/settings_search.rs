@@ -151,6 +151,7 @@ const KW_NETWORK_STATS: &[&str] = &["stats", "bandwidth", "data", "usage", "down
 const KW_EXPORT_SETTINGS: &[&str] = &["backup", "save", "json", "export"];
 const KW_IMPORT_SETTINGS: &[&str] = &["restore", "load", "json", "import"];
 const KW_PRESETS: &[&str] = &["preset", "quick", "default", "compact", "theme preset"];
+const KW_UPDATE_CHECK: &[&str] = &["update", "updates", "check", "new version", "release"];
 const KW_DENSITY: &[&str] = &[
     "density",
     "compact",
@@ -293,7 +294,7 @@ const KW_MESSAGE_MENU: &[&str] = &[
 ///
 /// The host renders each row by `id`; nothing here depends on how the row is
 /// actually implemented.
-pub static ENTRIES: [SettingEntry; 61] = [
+pub static ENTRIES: [SettingEntry; 62] = [
     // ------------------------------------------------------------- Appearance
     SettingEntry {
         id: "theme",
@@ -670,6 +671,12 @@ pub static ENTRIES: [SettingEntry; 61] = [
         title: "Presets",
         keywords: KW_PRESETS,
     },
+    SettingEntry {
+        id: "check_updates",
+        section: SettingsSection::Advanced,
+        title: "Check for updates",
+        keywords: KW_UPDATE_CHECK,
+    },
 ];
 
 /// Best score for `token` against `entry`, or `None` if the token does not match
@@ -1014,7 +1021,7 @@ mod tests {
         // The Media section is part of the canonical set and the catalog grew by 5.
         assert!(SettingsSection::ALL.contains(&SettingsSection::Media));
         assert_eq!(SettingsSection::ALL.len(), 10);
-        assert_eq!(ENTRIES.len(), 61);
+        assert_eq!(ENTRIES.len(), 62);
     }
 
     #[test]

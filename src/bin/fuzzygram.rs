@@ -47,6 +47,9 @@ use telegram::shortcuts::{self, ShortcutAction};
 use telegram::startup::{self, LastOpened, StartupPrefs, StartupTarget};
 use telegram::td_hub::TdHub;
 use telegram::translate::LanguagePrefs;
+use telegram::update_check::{
+    UpdateCheckService, UpdateOutcome, UpdatePrefs, check_due, current_version, env_check_disabled,
+};
 use ui::appearance::{AppearancePrefs, BubbleShape, Density};
 use ui::fonts::{self, FontFamilyEntry, FontPickerState};
 use ui::launcher_badge::LauncherBadge;
@@ -1740,6 +1743,28 @@ struct TelegramApp {
     local_chats_path: PathBuf,
     /// A path-free notice from a failing-closed preference/settings load.
     prefs_notice: Option<String>,
+    /// Persisted update-check preferences (enabled, last check, dismissed version).
+    update_prefs: UpdatePrefs,
+    /// The bounded off-UI-thread update-check service.
+    update_service: UpdateCheckService,
+    /// The latest completed check outcome (`None` until the first check lands).
+    update_result: Option<UpdateOutcome>,
+    /// When a failed check should be retried (1h backoff). Not persisted.
+    update_backoff_until: Option<Instant>,
+    /// Test-only override for the `FUZZYGRAM_DISABLE_UPDATE_CHECK` env value, so a
+    /// test can inject a value without mutating the process environment. Always
+    /// `None` in production, where the real env is read.
+    update_env_override: Option<String>,
+    /// Geometry of the notice "Dismiss" button, captured for tests so a click can
+    /// be simulated at the exact position.
+    #[cfg(test)]
+    update_notice_dismiss_rect: Option<egui::Rect>,
+    /// Geometry of the notice "Download" button, captured for tests.
+    #[cfg(test)]
+    update_notice_download_rect: Option<egui::Rect>,
+    /// Geometry of the Settings "Check now" button, captured for tests.
+    #[cfg(test)]
+    update_check_now_rect: Option<egui::Rect>,
 }
 
 /// Whether a staged "copy packs to another account" `target` slot may be used as the
@@ -1911,6 +1936,7 @@ impl TelegramApp {
     const STARTUP_KEY: &str = "telegram_startup";
     const LANGUAGE_KEY: &str = "telegram_language";
     const LAST_OPENED_KEY: &str = "telegram_last_opened";
+    const UPDATE_KEY: &str = "telegram_updates";
     const SCALE_RANGE: std::ops::RangeInclusive<u16> = 75..=200;
 
     fn parse_scale(saved: &str) -> Option<u16> {
@@ -2029,6 +2055,17 @@ impl TelegramApp {
                     local_chats: LocalChatsStore::default(),
                     local_chats_path: config.session_dir.join("local_chats.json"),
                     prefs_notice: None,
+                    update_prefs: UpdatePrefs::default(),
+                    update_service: UpdateCheckService::new(),
+                    update_result: None,
+                    update_backoff_until: None,
+                    update_env_override: None,
+                    #[cfg(test)]
+                    update_notice_dismiss_rect: None,
+                    #[cfg(test)]
+                    update_notice_download_rect: None,
+                    #[cfg(test)]
+                    update_check_now_rect: None,
                     base_config: config,
                 }
             }
@@ -2141,6 +2178,17 @@ impl TelegramApp {
             local_chats: LocalChatsStore::default(),
             local_chats_path: config.session_dir.join("local_chats.json"),
             prefs_notice: None,
+            update_prefs: UpdatePrefs::default(),
+            update_service: UpdateCheckService::new(),
+            update_result: None,
+            update_backoff_until: None,
+            update_env_override: None,
+            #[cfg(test)]
+            update_notice_dismiss_rect: None,
+            #[cfg(test)]
+            update_notice_download_rect: None,
+            #[cfg(test)]
+            update_check_now_rect: None,
             base_config: config.clone(),
         })
     }
@@ -2189,6 +2237,66 @@ impl TelegramApp {
         // Likewise advance any in-flight log-out (not removal): recreate the session
         // once Closed, keeping the slot registered.
         self.tick_logout();
+    }
+
+    /// Whether an explicit `FUZZYGRAM_DISABLE_UPDATE_CHECK` env (non-empty) turns off
+    /// automatic checks and hides the Settings rows. The env is read here (not
+    /// per-use) so the gate, the Settings rows and the notice behave consistently;
+    /// tests inject a value through [`TelegramApp::update_env_override`] instead of
+    /// mutating the process environment.
+    fn update_check_disabled(&self) -> bool {
+        let value = self
+            .update_env_override
+            .clone()
+            .or_else(|| std::env::var("FUZZYGRAM_DISABLE_UPDATE_CHECK").ok());
+        env_check_disabled(value.as_deref())
+    }
+
+    /// Run the per-frame update gate: drain any completed result, then (unless
+    /// disabled by env) submit one check when it is due, not in flight, and not in
+    /// the 1h failure backoff. Never requests a repaint itself; the worker wakes
+    /// the UI only when a result lands.
+    fn tick_update_check(&mut self) {
+        while let Some(outcome) = self.update_service.try_recv() {
+            self.apply_update_outcome(outcome);
+        }
+        if self.update_check_disabled() {
+            return;
+        }
+        let now_unix = unix_secs();
+        let due = check_due(
+            self.update_prefs.enabled,
+            self.update_prefs.last_checked_unix,
+            now_unix,
+        );
+        let backoff_ok = self
+            .update_backoff_until
+            .is_none_or(|till| Instant::now() >= till);
+        if due && backoff_ok && !self.update_service.is_busy() {
+            self.start_update_check();
+        }
+    }
+
+    /// Record a completed check outcome. Success (up to date or available) records
+    /// the check time so the daily gate is not re-armed; a failure arms the 1h
+    /// backoff instead. Persistence happens through the normal save path.
+    fn apply_update_outcome(&mut self, outcome: UpdateOutcome) {
+        match &outcome {
+            UpdateOutcome::UpToDate | UpdateOutcome::Available { .. } => {
+                self.update_prefs.last_checked_unix = unix_secs();
+                self.update_backoff_until = None;
+            }
+            UpdateOutcome::Failed => {
+                self.update_backoff_until = Some(Instant::now() + Duration::from_secs(3600));
+            }
+        }
+        self.update_result = Some(outcome);
+    }
+
+    /// Submit one check, ignoring the daily schedule but never while one is in
+    /// flight. Used by the "Check now" button and the auto gate.
+    fn start_update_check(&mut self) {
+        let _ = self.update_service.submit();
     }
 
     /// Build a session for `config`. In production this creates a real client on
@@ -2649,6 +2757,13 @@ impl TelegramApp {
             }
             self.language_prefs = Arc::new(prefs);
         }
+        if let Some(json) = storage.and_then(|s| s.get_string(Self::UPDATE_KEY)) {
+            let (prefs, err) = UpdatePrefs::from_json(&json);
+            if let Some(err) = err {
+                self.prefs_notice = Some(err);
+            }
+            self.update_prefs = prefs;
+        }
         // Never echo a stored wallpaper path into the text field (host paths must not
         // appear in the UI); the "Choose image…" field always starts empty. A set
         // custom-image state is indicated by the "Custom image set" label instead.
@@ -2681,6 +2796,7 @@ impl TelegramApp {
         storage.set_string(Self::MEDIA_KEY, self.media.to_json());
         storage.set_string(Self::MESSAGES_KEY, self.message_prefs.to_json());
         storage.set_string(Self::LANGUAGE_KEY, self.language_prefs.to_json());
+        storage.set_string(Self::UPDATE_KEY, self.update_prefs.to_json());
         storage.set_string(Self::TRAY_KEY, self.tray_prefs.to_json());
         storage.set_string(
             Self::STARTUP_KEY,
@@ -2874,6 +2990,16 @@ impl TelegramApp {
         let local_chats_path = session_dir.join("local_chats.json");
         let noop_wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
         let (notify_shared, notify_tx) = start_fznotify(noop_wake);
+        // A default inert update runner: it always reports the running version (up
+        // to date), so no network is touched and no check can spuriously fail until
+        // an individual test swaps it via `set_runner`.
+        let default_update_body = format!(
+            r#"{{"tag_name":"v{}","html_url":"https://github.com/sepffuzzball/fuzzygram/releases/tag/v{}","draft":false,"prerelease":false}}"#,
+            current_version(),
+            current_version()
+        );
+        let update_service =
+            UpdateCheckService::with_runner(Box::new(move || Ok(default_update_body.clone())));
         let mut app = Self {
             hub: None,
             registry,
@@ -2924,6 +3050,17 @@ impl TelegramApp {
             local_chats: LocalChatsStore::default(),
             local_chats_path,
             prefs_notice: None,
+            update_prefs: UpdatePrefs::default(),
+            update_service,
+            update_result: None,
+            update_backoff_until: None,
+            update_env_override: None,
+            #[cfg(test)]
+            update_notice_dismiss_rect: None,
+            #[cfg(test)]
+            update_notice_download_rect: None,
+            #[cfg(test)]
+            update_check_now_rect: None,
             base_config,
         };
         // Load the local-chats store (and any defaults) from the session dir. No
@@ -5248,6 +5385,98 @@ impl TelegramApp {
             self.staged_preview_ui(ui);
             ui.add_space(6.0);
         }
+        self.update_settings_rows_ui(ui);
+    }
+
+    /// The update-check Settings rows (Advanced section), hidden entirely when the
+    /// `FUZZYGRAM_DISABLE_UPDATE_CHECK` env is set.
+    fn update_settings_rows_ui(&mut self, ui: &mut egui::Ui) {
+        if self.update_check_disabled() {
+            return;
+        }
+        if !self.settings_nav.entry_visible("check_updates") {
+            return;
+        }
+        ui.label(egui::RichText::new(format!("Fuzzygram {}", current_version())).strong());
+        ui.weak("Check GitHub Releases for a newer version once a day.");
+        ui.checkbox(
+            &mut self.update_prefs.enabled,
+            "Check for updates automatically",
+        );
+        ui.horizontal(|ui| {
+            let mut busy = self.update_service.is_busy();
+            let resp = ui.add_enabled(!busy, egui::Button::new("Check now"));
+            if resp.clicked() {
+                self.start_update_check();
+                busy = self.update_service.is_busy();
+            }
+            #[cfg(test)]
+            {
+                self.update_check_now_rect = Some(resp.rect);
+            }
+            if busy {
+                ui.weak("Checking...");
+            } else {
+                match &self.update_result {
+                    Some(UpdateOutcome::UpToDate) => {
+                        ui.weak("Up to date");
+                    }
+                    Some(UpdateOutcome::Available { version, url }) => {
+                        ui.weak(format!("Update available: {version}"));
+                        if ui.link("Download").clicked() {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(url.clone()));
+                        }
+                    }
+                    Some(UpdateOutcome::Failed) => {
+                        ui.weak("Update check failed");
+                    }
+                    None => {}
+                }
+            }
+        });
+        ui.add_space(6.0);
+    }
+
+    /// The one small dismissible "update available" banner, shown only when the
+    /// latest check found a newer release that has not been dismissed. Reuses the
+    /// one-line weak label + small "Download"/"Dismiss" button pattern.
+    fn update_notice_ui(&mut self, ctx: &egui::Context) {
+        if self.update_check_disabled() {
+            return;
+        }
+        let (version, url) = match &self.update_result {
+            Some(UpdateOutcome::Available { version, url }) => (version.clone(), url.clone()),
+            _ => return,
+        };
+        if self.update_prefs.dismissed_version.as_deref() == Some(version.as_str()) {
+            return;
+        }
+        let mut download = false;
+        let mut dismiss = false;
+        egui::TopBottomPanel::top("update_available_notice").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("Fuzzygram {version} is available"))
+                        .weak()
+                        .size(12.0),
+                );
+                let d = ui.small_button("Download");
+                download = d.clicked();
+                let dis = ui.small_button("Dismiss");
+                dismiss = dis.clicked();
+                #[cfg(test)]
+                {
+                    self.update_notice_download_rect = Some(d.rect);
+                    self.update_notice_dismiss_rect = Some(dis.rect);
+                }
+            });
+        });
+        if download {
+            ctx.open_url(egui::OpenUrl::new_tab(url));
+        }
+        if dismiss {
+            self.update_prefs.dismissed_version = Some(version);
+        }
     }
 
     /// The diff preview + confirm/cancel for a staged snapshot (import or preset).
@@ -5718,6 +5947,12 @@ impl eframe::App for TelegramApp {
         for session in self.sessions.values_mut() {
             session.set_opencc_wake(ctx.clone());
         }
+        // Install the egui context on the update-check service so a background
+        // check can wake the UI once its result lands (results must appear without
+        // input).
+        self.update_service.set_wake(ctx.clone());
+        // Advance the daily update gate and drain any completed check result.
+        self.tick_update_check();
         // Advance proxy auto-switch and surface proxy settings if a proxy/socks
         // link was just staged.
         self.tick_proxy_all();
@@ -5765,6 +6000,10 @@ impl eframe::App for TelegramApp {
             self.composer_ui.shortcut_capture = None;
             self.composer_ui.shortcut_error = None;
         }
+
+        // The one small dismissible update-available banner (only when a newer
+        // release is found and not dismissed). Rendered above the toolbar.
+        self.update_notice_ui(ctx);
 
         // Ctrl/Cmd+1..3 account switching. Skipped while a text field is focused (or
         // when the app wants keyboard input) so typing is never stolen, and while a
@@ -5988,6 +6227,16 @@ impl eframe::App for TelegramApp {
         // template add/delete), adopting them into the shared prefs so they persist.
         self.sync_message_prefs_edits();
     }
+}
+
+/// Current Unix time in seconds, from the system clock. Used only for the
+/// not-persisted daily gate and the recorded check time; the user-facing label
+/// never needs it.
+fn unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// A short, path-free human label for a chat list (used by the startup picker).
@@ -8941,5 +9190,396 @@ mod tests {
         app.tray_prefs.unread_badge = true;
         app.publish_unread_badge(&ctx);
         assert_eq!(app.last_badge, Some((9, true)));
+    }
+
+    // --------------------------------------------------------- update check
+
+    /// A GitHub-releases `latest` body for a given tag and URL, never a draft or prerelease.
+    fn update_body(version: &str, url: &str) -> String {
+        format!(r#"{{"tag_name":"{version}","html_url":"{url}","draft":false,"prerelease":false}}"#)
+    }
+
+    /// Run one frame of an egui app against a single (reused) context, invoking
+    /// `render`; returns every text string the frame emitted.
+    fn run_app_frame(
+        app: &mut TelegramApp,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        mut render: impl FnMut(&mut TelegramApp, &egui::Context) -> String,
+    ) -> String {
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 800.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                render(app, ctx);
+            },
+        );
+        collect_text(&output.shapes)
+    }
+
+    fn collect_text(shapes: &[egui::epaint::ClippedShape]) -> String {
+        fn walk(shape: &egui::epaint::Shape, out: &mut String) {
+            match shape {
+                egui::epaint::Shape::Text(ts) if !ts.galley.job.text.is_empty() => {
+                    out.push_str(&ts.galley.job.text);
+                    out.push('\n');
+                }
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = String::new();
+        for clipped in shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    /// Spin the per-frame gate (draining any completed result and re-arming the
+    /// gate) until `cond` holds, without being racy against the worker thread.
+    fn wait_update(app: &mut TelegramApp, mut cond: impl FnMut(&TelegramApp) -> bool) {
+        for _ in 0..600 {
+            app.tick_update_check();
+            if cond(app) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(cond(app), "update check did not settle");
+    }
+
+    /// Render the Settings update rows once (into a fresh context) and return their text.
+    fn update_rows_text(app: &mut TelegramApp) -> String {
+        let ctx = egui::Context::default();
+        run_app_frame(app, &ctx, vec![], |a, ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| a.update_settings_rows_ui(ui));
+            String::new()
+        })
+    }
+
+    #[test]
+    fn update_prefs_missing_defaults_enabled() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 0);
+        let storage = MemStorage::default();
+        // No `telegram_updates` key: defaults must apply, enabled on.
+        app.load_persisted_prefs(Some(&storage));
+        assert!(
+            app.update_prefs.enabled,
+            "missing prefs must default to enabled"
+        );
+        assert_eq!(app.update_prefs.last_checked_unix, 0);
+        assert_eq!(app.update_prefs.dismissed_version, None);
+    }
+
+    #[test]
+    fn update_prefs_invalid_falls_back() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("local_chats.json"), b"{}").unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 0);
+        let mut storage = MemStorage::default();
+        storage.set_string(TelegramApp::UPDATE_KEY, "not json".to_string());
+        app.load_persisted_prefs(Some(&storage));
+        assert!(
+            app.update_prefs.enabled,
+            "invalid update prefs must fall back to the default (enabled)"
+        );
+        assert_eq!(app.update_prefs.last_checked_unix, 0);
+        let notice = app
+            .prefs_notice
+            .as_deref()
+            .expect("invalid update prefs must surface a notice");
+        assert!(
+            notice.contains("invalid update settings"),
+            "the notice must not leak a path: {notice}"
+        );
+    }
+
+    #[test]
+    fn update_check_runs_once_when_due() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 0);
+        app.update_env_override = Some(String::new());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rc = calls.clone();
+        let body = update_body(
+            "v0.2.0",
+            "https://github.com/sepffuzzball/fuzzygram/releases/tag/v0.2.0",
+        );
+        let bodyc = body.clone();
+        app.update_service.set_runner(Box::new(move || {
+            rc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(bodyc.clone())
+        }));
+        // Never checked: due now.
+        assert!(check_due(
+            app.update_prefs.enabled,
+            app.update_prefs.last_checked_unix,
+            unix_secs(),
+        ));
+        wait_update(&mut app, |a| a.update_result.is_some());
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "exactly one check must be submitted when due"
+        );
+        assert!(
+            app.update_prefs.last_checked_unix != 0,
+            "a successful check must record the check time"
+        );
+        assert_eq!(
+            app.update_result,
+            Some(UpdateOutcome::Available {
+                version: "v0.2.0".to_string(),
+                url: "https://github.com/sepffuzzball/fuzzygram/releases/tag/v0.2.0".to_string(),
+            })
+        );
+        // The recorded time must survive the save/load path.
+        let mut storage = MemStorage::default();
+        app.persist_prefs_into(&mut storage);
+        let (mut app2, _) = test_app_with_slots(&temp, 0);
+        app2.load_persisted_prefs(Some(&storage));
+        assert_eq!(
+            app2.update_prefs.last_checked_unix,
+            app.update_prefs.last_checked_unix
+        );
+    }
+
+    #[test]
+    fn update_check_failure_backs_off() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 0);
+        app.update_env_override = Some(String::new());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rc = calls.clone();
+        app.update_service.set_runner(Box::new(move || {
+            rc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err("boom".to_string())
+        }));
+        wait_update(&mut app, |a| a.update_result.is_some());
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a failure must not be retried in the same frame"
+        );
+        assert_eq!(app.update_result, Some(UpdateOutcome::Failed));
+        assert!(
+            app.update_backoff_until.is_some(),
+            "a failed check must arm the 1h backoff"
+        );
+        assert_eq!(
+            app.update_prefs.last_checked_unix, 0,
+            "a failed check must not record a check time"
+        );
+    }
+
+    #[test]
+    fn update_notice_dismiss_hides_version() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 0);
+        app.update_env_override = Some(String::new());
+        let version = "v0.2.0".to_string();
+        let url = "https://github.com/sepffuzzball/fuzzygram/releases/tag/v0.2.0".to_string();
+        app.update_result = Some(UpdateOutcome::Available {
+            version: version.clone(),
+            url: url.clone(),
+        });
+        assert_eq!(app.update_prefs.dismissed_version, None);
+
+        let ctx = egui::Context::default();
+        // First render captures the Dismiss button geometry; the notice appears.
+        let first = run_app_frame(&mut app, &ctx, vec![], |a, c| {
+            a.update_notice_ui(c);
+            String::new()
+        });
+        assert!(
+            first.contains(&format!("Fuzzygram {version} is available")),
+            "the update notice must render: {first}"
+        );
+        let rect = app
+            .update_notice_dismiss_rect
+            .expect("the Dismiss button must render");
+        let pos = rect.center();
+        // Click the Dismiss button across frames (pointer move, press, release).
+        run_app_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(pos)],
+            |a, c| {
+                a.update_notice_ui(c);
+                String::new()
+            },
+        );
+        run_app_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            |a, c| {
+                a.update_notice_ui(c);
+                String::new()
+            },
+        );
+        run_app_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            |a, c| {
+                a.update_notice_ui(c);
+                String::new()
+            },
+        );
+        assert_eq!(
+            app.update_prefs.dismissed_version.as_deref(),
+            Some(version.as_str()),
+            "Dismiss must record the dismissed version"
+        );
+        // The notice must now be hidden.
+        let after = run_app_frame(&mut app, &ctx, vec![], |a, c| {
+            a.update_notice_ui(c);
+            String::new()
+        });
+        assert!(
+            !after.contains(&format!("Fuzzygram {version} is available")),
+            "a dismissed update must hide the notice: {after}"
+        );
+    }
+
+    #[test]
+    fn update_check_now_button_submits() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 0);
+        app.update_env_override = Some(String::new());
+        // Just checked now: not due for the automatic daily gate.
+        let now = unix_secs();
+        app.update_prefs.last_checked_unix = now;
+        assert!(!check_due(
+            app.update_prefs.enabled,
+            app.update_prefs.last_checked_unix,
+            unix_secs(),
+        ));
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rc = calls.clone();
+        let body = update_body(
+            "v0.2.0",
+            "https://github.com/sepffuzzball/fuzzygram/releases/tag/v0.2.0",
+        );
+        let bodyc = body.clone();
+        app.update_service.set_runner(Box::new(move || {
+            rc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(bodyc.clone())
+        }));
+
+        // Not due, so no automatic submission on a bare frame.
+        app.tick_update_check();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Render the rows to capture the "Check now" button geometry.
+        let ctx = egui::Context::default();
+        let _ = run_app_frame(&mut app, &ctx, vec![], |a, c| {
+            egui::CentralPanel::default().show(c, |ui| a.update_settings_rows_ui(ui));
+            String::new()
+        });
+        let rect = app
+            .update_check_now_rect
+            .expect("the Check now button must render");
+        let pos = rect.center();
+        // Click "Check now": it must submit even though the daily gate is not due.
+        run_app_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(pos)],
+            |a, c| {
+                egui::CentralPanel::default().show(c, |ui| a.update_settings_rows_ui(ui));
+                String::new()
+            },
+        );
+        run_app_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            |a, c| {
+                egui::CentralPanel::default().show(c, |ui| a.update_settings_rows_ui(ui));
+                String::new()
+            },
+        );
+        run_app_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            |a, c| {
+                egui::CentralPanel::default().show(c, |ui| a.update_settings_rows_ui(ui));
+                String::new()
+            },
+        );
+        wait_update(&mut app, |a| a.update_result.is_some());
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "Check now must submit even when the daily gate is not due"
+        );
+        assert!(matches!(
+            app.update_result,
+            Some(UpdateOutcome::Available { .. })
+        ));
+    }
+
+    #[test]
+    fn update_rows_hidden_when_disabled_by_env() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 0);
+        // Disabled by an injected env value: the rows must not render.
+        app.update_env_override = Some("1".to_string());
+        let text = update_rows_text(&mut app);
+        assert!(
+            !text.contains("Check for updates automatically"),
+            "rows must be hidden when env disables the check: {text}"
+        );
+        // And the pure predicate rejects the value / accepts empty/unset.
+        assert!(env_check_disabled(Some("1")));
+        assert!(!env_check_disabled(Some("")));
+        assert!(!env_check_disabled(None));
+    }
+
+    #[test]
+    fn update_rows_render_when_enabled() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 0);
+        app.update_env_override = Some(String::new());
+        let text = update_rows_text(&mut app);
+        assert!(
+            text.contains("Check for updates automatically"),
+            "rows must render when the check is enabled: {text}"
+        );
     }
 }
