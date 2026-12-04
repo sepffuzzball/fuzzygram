@@ -99,6 +99,27 @@ const KW_ACCOUNT_ORDER: &[&str] = &["order", "reorder", "sort", "swap", "up", "d
 const KW_ACCOUNT_SHORTCUTS: &[&str] = &["ctrl", "hotkey", "keyboard", "switch", "1", "2", "3"];
 const KW_NOTIFICATIONS_MUTE: &[&str] = &["mute", "quiet", "do not disturb", "notify"];
 const KW_NOTIFICATION_SOUND: &[&str] = &["sound", "ring", "tone", "bell"];
+const KW_NOTIFICATION_SCOPE_PRIVATE: &[&str] = &[
+    "scope",
+    "default",
+    "private",
+    "direct",
+    "one-to-one",
+    "preview",
+];
+const KW_NOTIFICATION_SCOPE_GROUP: &[&str] = &[
+    "scope",
+    "default",
+    "group",
+    "basic group",
+    "supergroup",
+    "preview",
+];
+const KW_NOTIFICATION_SCOPE_CHANNEL: &[&str] =
+    &["scope", "default", "channel", "broadcast", "preview"];
+const KW_NOTIFICATION_EXCEPTIONS: &[&str] =
+    &["exception", "override", "per-chat", "chat exceptions"];
+const KW_NOTIFICATION_RESET_ALL: &[&str] = &["reset", "restore defaults", "reset all"];
 const KW_LOG_OUT: &[&str] = &["sign out", "logout", "session", "exit"];
 const KW_ACTIVE_SESSIONS: &[&str] = &["devices", "session", "terminate", "other devices"];
 const KW_PROXY_LIST: &[&str] = &["proxy", "server", "socks", "http", "mtproto", "add"];
@@ -248,7 +269,7 @@ const KW_MESSAGE_MENU: &[&str] = &[
 ///
 /// The host renders each row by `id`; nothing here depends on how the row is
 /// actually implemented.
-pub static ENTRIES: [SettingEntry; 52] = [
+pub static ENTRIES: [SettingEntry; 57] = [
     // ------------------------------------------------------------- Appearance
     SettingEntry {
         id: "theme",
@@ -420,6 +441,36 @@ pub static ENTRIES: [SettingEntry; 52] = [
         section: SettingsSection::Notifications,
         title: "Notification sound",
         keywords: KW_NOTIFICATION_SOUND,
+    },
+    SettingEntry {
+        id: "notification_scope_private",
+        section: SettingsSection::Notifications,
+        title: "Private chat defaults",
+        keywords: KW_NOTIFICATION_SCOPE_PRIVATE,
+    },
+    SettingEntry {
+        id: "notification_scope_group",
+        section: SettingsSection::Notifications,
+        title: "Group chat defaults",
+        keywords: KW_NOTIFICATION_SCOPE_GROUP,
+    },
+    SettingEntry {
+        id: "notification_scope_channel",
+        section: SettingsSection::Notifications,
+        title: "Channel defaults",
+        keywords: KW_NOTIFICATION_SCOPE_CHANNEL,
+    },
+    SettingEntry {
+        id: "notification_exceptions",
+        section: SettingsSection::Notifications,
+        title: "Notification exceptions",
+        keywords: KW_NOTIFICATION_EXCEPTIONS,
+    },
+    SettingEntry {
+        id: "notification_reset_all",
+        section: SettingsSection::Notifications,
+        title: "Reset all notification settings",
+        keywords: KW_NOTIFICATION_RESET_ALL,
     },
     // --------------------------------------------------- Privacy & security
     SettingEntry {
@@ -914,7 +965,7 @@ mod tests {
         // The Media section is part of the canonical set and the catalog grew by 5.
         assert!(SettingsSection::ALL.contains(&SettingsSection::Media));
         assert_eq!(SettingsSection::ALL.len(), 9);
-        assert_eq!(ENTRIES.len(), 52);
+        assert_eq!(ENTRIES.len(), 57);
     }
 
     #[test]

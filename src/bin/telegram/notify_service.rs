@@ -48,6 +48,7 @@ use crate::telegram::model::{
     NotificationItem, TgEvent,
 };
 use crate::telegram::notifications::{NotificationPolicy, Notifier, SoundPlayer};
+use crate::telegram::notify_scope::{NotifyScope, ScopeMute};
 use crate::telegram::privacy_prefs::PrivacyPrefs;
 use crate::telegram::rich_text::{TextEntity, mask_spoiler_spans};
 use crate::telegram::session::friendly_label;
@@ -136,6 +137,9 @@ pub enum NotifyInput {
         user_id: Option<i64>,
         is_group: bool,
         notification_settings: Option<ChatNotificationSettings>,
+        /// The account-level notification scope the chat belongs to (private /
+        /// group / channel), used only when the chat inherits the scope default.
+        scope: NotifyScope,
     },
     /// A chat title changed (`updateChatTitle`).
     ChatTitleChanged { chat_id: i64, title: String },
@@ -209,6 +213,7 @@ pub fn notify_input(ev: &TgEvent) -> Option<NotifyInput> {
                     ChatKind::BasicGroup | ChatKind::Supergroup { is_channel: false }
                 ),
                 notification_settings: c.notification_settings.clone(),
+                scope: NotifyScope::from_chat_kind(&c.kind),
             }),
             ChatUpdate::Title { chat_id, title } => Some(NotifyInput::ChatTitleChanged {
                 chat_id: *chat_id,
@@ -317,8 +322,10 @@ pub struct NotifyPrefs {
     pub compiled_alerts: CompiledAlerts,
     /// The locally-hidden chat ids.
     pub hidden_chats: HashSet<i64>,
-    /// Whether the account's default notification mute is on.
-    pub default_notification_muted: bool,
+    /// The account-level notification mute triple per scope, used only when a chat
+    /// inherits the account default (`use_default_mute_for`). Each scope reads as
+    /// muted only when the corresponding `scopeNotificationSettings.mute_for > 0`.
+    pub scope_muted: ScopeMute,
 }
 
 /// Shared state written by the UI and read by the notification service. Each
@@ -525,6 +532,10 @@ pub struct ChatEntry {
     pub user_id: Option<i64>,
     pub is_group: bool,
     pub notification_settings: Option<ChatNotificationSettings>,
+    /// The account-level notification scope the chat belongs to. Used only when the
+    /// chat inherits the scope default mute (`use_default_mute_for`), so the
+    /// per-scope default decides whether it is muted.
+    pub scope: NotifyScope,
 }
 
 impl ChatEntry {
@@ -535,6 +546,7 @@ impl ChatEntry {
             user_id: None,
             is_group: false,
             notification_settings: None,
+            scope: NotifyScope::Private,
         }
     }
 }
@@ -704,11 +716,12 @@ fn decide_new_message(
     } else {
         friendly_label(text)
     };
+    let scope = chat.map(|c| c.scope).unwrap_or(NotifyScope::Private);
     let chat_muted = chat
         .and_then(|c| c.notification_settings.as_ref())
         .map(|s| {
             if s.use_default_mute_for {
-                prefs.default_notification_muted
+                prefs.scope_muted.r#for(scope)
             } else {
                 s.mute_for > 0
             }
@@ -1009,7 +1022,11 @@ fn default_prefs(slot: &str) -> NotifyPrefs {
         compiled_filters: CompiledFilters::from_prefs(&privacy),
         compiled_alerts: CompiledAlerts::from_prefs(&privacy),
         hidden_chats: HashSet::new(),
-        default_notification_muted: false,
+        scope_muted: ScopeMute {
+            private: false,
+            group: false,
+            channel: false,
+        },
     }
 }
 
@@ -1368,6 +1385,7 @@ fn service_loop(
                 user_id,
                 is_group,
                 notification_settings,
+                scope,
             } => {
                 let slot_cache = cache.entry(slot).or_default();
                 slot_cache.chats.insert(
@@ -1377,6 +1395,7 @@ fn service_loop(
                         user_id: *user_id,
                         is_group: *is_group,
                         notification_settings: notification_settings.clone(),
+                        scope: *scope,
                     },
                 );
             }
@@ -1532,16 +1551,20 @@ mod tests {
             compiled_filters: CompiledFilters::from_prefs(&p),
             compiled_alerts: CompiledAlerts::from_prefs(&p),
             hidden_chats: HashSet::new(),
-            default_notification_muted: false,
+            scope_muted: ScopeMute {
+                private: false,
+                group: false,
+                channel: false,
+            },
         }
     }
 
-    /// A [`NotifyPrefs`] for slot "0" with explicit aliases and a default-mute
-    /// flag; used to test alias resolution and the default-mute path in
+    /// A [`NotifyPrefs`] for slot "0" with explicit aliases and a per-scope mute
+    /// triple; used to test alias resolution and the default-mute path in
     /// [`decide`].
     fn prefs_aliased(
         aliases: BTreeMap<String, String>,
-        default_notification_muted: bool,
+        scope_muted: ScopeMute,
         alerts: Vec<KeywordAlert>,
     ) -> NotifyPrefs {
         let p = PrivacyPrefs {
@@ -1554,7 +1577,7 @@ mod tests {
             compiled_filters: CompiledFilters::from_prefs(&p),
             compiled_alerts: CompiledAlerts::from_prefs(&p),
             hidden_chats: HashSet::new(),
-            default_notification_muted,
+            scope_muted,
         }
     }
 
@@ -1583,14 +1606,25 @@ mod tests {
         title: &str,
         settings: Option<ChatNotificationSettings>,
     ) -> SlotCache {
+        cache_with_chat_scope(chat_id, title, settings, NotifyScope::Private)
+    }
+
+    /// A chat entry with the given title, mute settings and notification scope.
+    fn cache_with_chat_scope(
+        chat_id: i64,
+        title: &str,
+        settings: Option<ChatNotificationSettings>,
+        scope: NotifyScope,
+    ) -> SlotCache {
         let mut cache = SlotCache::default();
         cache.chats.insert(
             chat_id,
             ChatEntry {
                 title: title.to_string(),
                 user_id: None,
-                is_group: false,
+                is_group: !matches!(scope, NotifyScope::Private),
                 notification_settings: settings,
+                scope,
             },
         );
         cache
@@ -1815,6 +1849,108 @@ mod tests {
     }
 
     #[test]
+    fn new_message_default_mute_uses_group_scope() {
+        let mut prefs = prefs_with(Vec::new(), Vec::new());
+        prefs.scope_muted.group = true;
+        // The chat inherits the account default mute; the group scope is muted, so the
+        // chat must be treated as muted (badge, no toast/sound).
+        let cache = cache_with_chat_scope(
+            10,
+            "Rust Guild",
+            Some(default_mute_child_settings()),
+            NotifyScope::Group,
+        );
+        let slot = NotifySlot {
+            slot: 0,
+            notify_muted: false,
+            sound: Some("chime".to_string()),
+        };
+        let decision = decide(
+            &new_message(10, "hi"),
+            &cache,
+            &prefs,
+            &unfocused(),
+            slot,
+            &privacy(true),
+            Instant::now(),
+        );
+        assert!(decision.badge, "a scope-muted chat must still badge");
+        assert!(
+            decision.toast.is_none(),
+            "a group-scope-muted chat must not toast"
+        );
+        assert!(decision.sound.is_none());
+    }
+
+    #[test]
+    fn new_message_default_mute_uses_channel_scope() {
+        let mut prefs = prefs_with(Vec::new(), Vec::new());
+        prefs.scope_muted.channel = true;
+        let cache = cache_with_chat_scope(
+            10,
+            "Announcements",
+            Some(default_mute_child_settings()),
+            NotifyScope::Channel,
+        );
+        let slot = NotifySlot {
+            slot: 0,
+            notify_muted: false,
+            sound: Some("chime".to_string()),
+        };
+        let decision = decide(
+            &new_message(10, "hi"),
+            &cache,
+            &prefs,
+            &unfocused(),
+            slot,
+            &privacy(true),
+            Instant::now(),
+        );
+        assert!(
+            decision.badge,
+            "a channel-scope-muted chat must still badge"
+        );
+        assert!(
+            decision.toast.is_none(),
+            "a channel-scope-muted chat must not toast"
+        );
+    }
+
+    #[test]
+    fn new_message_explicit_unmute_overrides_muted_scope() {
+        let mut prefs = prefs_with(Vec::new(), Vec::new());
+        prefs.scope_muted.group = true;
+        // The chat explicitly unmutes (`use_default_mute_for` false, `mute_for` 0), so
+        // even though the group scope is muted the chat is never treated as muted.
+        let cache = cache_with_chat_scope(
+            10,
+            "Rust Guild",
+            Some(unmuted_child_settings()),
+            NotifyScope::Group,
+        );
+        let slot = NotifySlot {
+            slot: 0,
+            notify_muted: false,
+            sound: Some("chime".to_string()),
+        };
+        let decision = decide(
+            &new_message(10, "hi"),
+            &cache,
+            &prefs,
+            &unfocused(),
+            slot,
+            &privacy(true),
+            Instant::now(),
+        );
+        assert!(
+            !decision.badge,
+            "an explicitly unmuted chat must not be treated as muted by a muted scope"
+        );
+        assert!(decision.sound.is_none());
+        assert!(decision.toast.is_none());
+    }
+
+    #[test]
     fn decide_masks_spoiler_text_in_toast_body() {
         let prefs = prefs_with(Vec::new(), Vec::new());
         let cache = SlotCache::default();
@@ -1975,6 +2111,7 @@ mod tests {
                 user_id: None,
                 is_group: false,
                 notification_settings: None,
+                scope: NotifyScope::Private,
             },
         ))
         .unwrap();
@@ -2048,6 +2185,11 @@ mod tests {
             user_id,
             is_group,
             notification_settings: None,
+            scope: if is_group {
+                NotifyScope::Group
+            } else {
+                NotifyScope::Private
+            },
         }
     }
 
@@ -2097,6 +2239,7 @@ mod tests {
                 user_id: Some(10),
                 is_group: false,
                 notification_settings: Some(unmuted_child_settings()),
+                scope: NotifyScope::Private,
             })
         );
         // An explicit notification-settings change is its own mapped input.
@@ -2120,7 +2263,11 @@ mod tests {
                 ("0:10".to_string(), "Sis".to_string()),
                 ("0:99".to_string(), "Bobby".to_string()),
             ]),
-            false,
+            ScopeMute {
+                private: false,
+                group: false,
+                channel: false,
+            },
             Vec::new(),
         );
         let mut cache = SlotCache::default();
@@ -2217,6 +2364,7 @@ mod tests {
                 user_id: None,
                 is_group: false,
                 notification_settings: Some(unmuted_child_settings()),
+                scope: NotifyScope::Private,
             },
         ))
         .unwrap();
@@ -2268,7 +2416,11 @@ mod tests {
                 compiled_filters: CompiledFilters::from_prefs(&p),
                 compiled_alerts: CompiledAlerts::from_prefs(&p),
                 hidden_chats: HashSet::new(),
-                default_notification_muted: true,
+                scope_muted: ScopeMute {
+                    private: true,
+                    group: true,
+                    channel: true,
+                },
             }),
         );
         tx.send((0, new_message(10, "hi"))).unwrap();
@@ -2401,6 +2553,7 @@ mod tests {
                 user_id: None,
                 is_group: false,
                 notification_settings: None,
+                scope: NotifyScope::Private,
             },
         ))
         .unwrap();
@@ -2428,6 +2581,7 @@ mod tests {
                 user_id: None,
                 is_group: false,
                 notification_settings: None,
+                scope: NotifyScope::Private,
             },
         ))
         .unwrap();
@@ -2454,6 +2608,7 @@ mod tests {
             user_id: None,
             is_group: false,
             notification_settings: None,
+            scope: NotifyScope::Private,
         };
         // Populate the cache, then AuthClosed clears it: the next message cannot
         // resolve the old chat title.
@@ -3267,6 +3422,7 @@ mod tests {
                 user_id: None,
                 is_group: false,
                 notification_settings: Some(muted_child_settings()),
+                scope: NotifyScope::Private,
             },
         ))
         .unwrap();
@@ -3655,5 +3811,32 @@ mod tests {
             "the toast must route to the message id, not the notification id"
         );
         assert_eq!(target.chat_id, -1_001_234_567_890);
+    }
+
+    #[test]
+    fn scope_mute_change_republishes_notify_prefs() {
+        use std::sync::Arc;
+        let shared = SharedState::new();
+        // Publish a prefs snapshot whose scope-mute triple has a group mute.
+        let mut first = prefs_with(Vec::new(), Vec::new());
+        first.scope_muted = ScopeMute {
+            private: false,
+            group: true,
+            channel: false,
+        };
+        publish_prefs(&shared, 7, Arc::new(first));
+        let stored = { lock(&shared.prefs).get(&7).cloned() }.expect("first prefs stored");
+        assert!(stored.scope_muted.group);
+        // A change that alters ONLY the scope-mute triple must still republish: the
+        // `NotifyPrefs` PartialEq compares `scope_muted`, so publish_prefs detects the
+        // change and replaces the stored Arc (it is not a no-op).
+        let mut second = stored.as_ref().clone();
+        second.scope_muted.group = false;
+        second.scope_muted.private = true;
+        assert_ne!(stored.scope_muted, second.scope_muted);
+        publish_prefs(&shared, 7, Arc::new(second));
+        let after = { lock(&shared.prefs).get(&7).cloned() }.expect("prefs republished");
+        assert!(after.scope_muted.private);
+        assert!(!after.scope_muted.group);
     }
 }

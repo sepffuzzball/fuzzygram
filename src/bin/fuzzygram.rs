@@ -1642,6 +1642,9 @@ struct TelegramApp {
     /// state (which could carry a stale proxy form, active-session selection, or
     /// half-typed sign-in input).
     incarnation: u64,
+    /// Whether the "Reset all notification settings" destructive confirmation is
+    /// armed (the user clicked the button and has not yet confirmed or cancelled).
+    scope_reset_confirm: bool,
     /// A transient, human-readable account-management note (auto-cleared).
     account_notice: Option<(String, Instant)>,
     /// The base CLI config. Copied per-slot (only `session_dir` differs) so new
@@ -1746,6 +1749,64 @@ fn captured_key_press(ui: &egui::Ui) -> Option<(egui::Modifiers, egui::Key)> {
             _ => None,
         })
     })
+}
+
+/// Render the per-scope default toggle rows (mute / preview / sound / mentions /
+/// pinned) for `scope`, dispatching each change through the session's exact
+/// [`Session::toggle_scope`] snapshot rewrite. Rows are only shown once the scope's
+/// defaults have been received; a "Loading..." placeholder is shown otherwise.
+fn scope_settings_toggles(
+    ui: &mut egui::Ui,
+    session: &mut TelegramSession,
+    scope: telegram::notify_scope::NotifyScope,
+) {
+    let Some(settings) = session.scope_settings_snapshot(scope).cloned() else {
+        ui.weak("Loading...");
+        return;
+    };
+    // "Notify" is the state of the checkbox, checked when the scope is NOT muted
+    // (muting suppresses notifications entirely, so "Muted (no sound)" was wrong).
+    let mut notify = !settings.is_muted();
+    if ui.checkbox(&mut notify, "Notify").changed() {
+        session.toggle_scope(
+            scope,
+            telegram::notify_scope::ScopeChange::Muted { muted: !notify },
+        );
+    }
+    let mut preview = settings.show_preview;
+    if ui.checkbox(&mut preview, "Message preview").changed() {
+        session.toggle_scope(
+            scope,
+            telegram::notify_scope::ScopeChange::Preview { show: preview },
+        );
+    }
+    let mut sound_on = settings.sound_id != 0;
+    if ui.checkbox(&mut sound_on, "Sound").changed() {
+        session.toggle_scope(
+            scope,
+            telegram::notify_scope::ScopeChange::Sound { silent: !sound_on },
+        );
+    }
+    // Mentions and pinned-message rows apply only to group/channel scopes.
+    if scope != telegram::notify_scope::NotifyScope::Private {
+        let mut mentions = !settings.disable_mention_notifications;
+        if ui.checkbox(&mut mentions, "Notify for mentions").changed() {
+            session.toggle_scope(
+                scope,
+                telegram::notify_scope::ScopeChange::Mentions { notify: mentions },
+            );
+        }
+        let mut pinned = !settings.disable_pinned_message_notifications;
+        if ui
+            .checkbox(&mut pinned, "Notify for pinned messages")
+            .changed()
+        {
+            session.toggle_scope(
+                scope,
+                telegram::notify_scope::ScopeChange::Pinned { notify: pinned },
+            );
+        }
+    }
 }
 
 /// The account-switch digit (`1..=3`) whose effective binding was just pressed, if any.
@@ -1912,6 +1973,7 @@ impl TelegramApp {
                     removing: None,
                     logout: None,
                     incarnation: 0,
+                    scope_reset_confirm: false,
                     account_notice: None,
                     notify_shared,
                     notify_tx,
@@ -2020,6 +2082,7 @@ impl TelegramApp {
             removing: None,
             logout: None,
             incarnation: 0,
+            scope_reset_confirm: false,
             account_notice,
             notify_shared,
             notify_tx,
@@ -2791,6 +2854,7 @@ impl TelegramApp {
             removing: None,
             logout: None,
             incarnation: 0,
+            scope_reset_confirm: false,
             account_notice: None,
             notify_shared,
             notify_tx,
@@ -3770,6 +3834,142 @@ impl TelegramApp {
             }
             ui.add_space(6.0);
         }
+        // Account-level notification scope defaults, per-scope exceptions and the
+        // global reset. Each section is gated independently by `entry_visible`.
+        self.notification_scope_rows_ui(ui);
+    }
+
+    /// Notification scope (account-level default) sections: per-scope preview / sound /
+    /// mentions / pinned toggles, the per-scope exceptions list, and the global reset.
+    /// Each section is gated independently by `entry_visible` so the search filter can
+    /// never show a row the user filtered out. The per-scope sections show "Loading..."
+    /// until the scope defaults are received; the exceptions section loads lazily when
+    /// opened (at most one request per scope in flight); the global reset is a
+    /// two-step destructive confirmation.
+    fn notification_scope_rows_ui(&mut self, ui: &mut egui::Ui) {
+        let active = self.registry.active();
+        let Some(session) = self.sessions.get_mut(&active) else {
+            ui.weak("No live session for this account.");
+            return;
+        };
+        // The scope defaults / exceptions / reset block is meaningless (and would show
+        // "Loading..." forever) while the account is not authorized. Same readiness gate
+        // the rest of the settings UI uses here: `state.auth.is_ready()`.
+        if !session.state.auth.is_ready() {
+            return;
+        }
+        let scopes = [
+            (
+                "notification_scope_private",
+                "Private chats",
+                telegram::notify_scope::NotifyScope::Private,
+            ),
+            (
+                "notification_scope_group",
+                "Groups",
+                telegram::notify_scope::NotifyScope::Group,
+            ),
+            (
+                "notification_scope_channel",
+                "Channels",
+                telegram::notify_scope::NotifyScope::Channel,
+            ),
+        ];
+        for (key, title, scope) in scopes {
+            if !self.settings_nav.entry_visible(key) {
+                continue;
+            }
+            ui.add_space(4.0);
+            egui::CollapsingHeader::new(title)
+                .default_open(false)
+                .show(ui, |ui| {
+                    scope_settings_toggles(ui, session, scope);
+                });
+        }
+        // Per-scope exception list. Opened lazily: the lists are requested on the first
+        // frame the body is shown (each scope is throttled to one in-flight request).
+        if self.settings_nav.entry_visible("notification_exceptions") {
+            ui.add_space(4.0);
+            egui::CollapsingHeader::new("Notification exceptions")
+                .default_open(false)
+                .show(ui, |ui| {
+                    for (_, title, scope) in scopes {
+                        ui.label(egui::RichText::new(title).strong());
+                        let in_flight = session.scope_exceptions_in_flight(scope);
+                        match session.scope_exceptions_snapshot(scope) {
+                            telegram::notify_scope::ExceptionList::Loading => {
+                                session.request_scope_exceptions(scope);
+                                ui.weak("Loading...");
+                            }
+                            telegram::notify_scope::ExceptionList::Failed => {
+                                ui.weak("Couldn't load exceptions");
+                                if !in_flight && ui.small_button("Refresh").clicked() {
+                                    session.request_scope_exceptions(scope);
+                                }
+                            }
+                            telegram::notify_scope::ExceptionList::Loaded(ids)
+                                if ids.is_empty() =>
+                            {
+                                ui.weak("No exceptions");
+                                if !in_flight && ui.small_button("Refresh").clicked() {
+                                    session.request_scope_exceptions(scope);
+                                }
+                            }
+                            telegram::notify_scope::ExceptionList::Loaded(_) => {
+                                // While a mute/reset request is in flight, a further
+                                // action would supersede it (latest wins), so disable
+                                // the per-row Reset buttons.
+                                let busy = session.chat_mute_in_flight();
+                                let rows = session.exception_rows(scope);
+                                for row in rows {
+                                    ui.horizontal(|ui| {
+                                        ui.label(&row.title);
+                                        if !row.summary.is_empty() {
+                                            ui.weak(&row.summary);
+                                        }
+                                        if ui
+                                            .add_enabled(!busy, egui::Button::new("Reset"))
+                                            .clicked()
+                                        {
+                                            session.reset_exception_chat(row.chat_id);
+                                        }
+                                    });
+                                }
+                                if !in_flight && ui.small_button("Refresh").clicked() {
+                                    session.request_scope_exceptions(scope);
+                                }
+                            }
+                        }
+                    }
+                });
+        }
+        // Global reset: a two-step destructive confirmation.
+        if self.settings_nav.entry_visible("notification_reset_all") {
+            ui.add_space(4.0);
+            if !self.scope_reset_confirm {
+                if ui
+                    .button("Reset all notification settings")
+                    .on_hover_text(
+                        "Restore every per-scope default and every per-chat setting to the server defaults.",
+                    )
+                    .clicked()
+                {
+                    self.scope_reset_confirm = true;
+                }
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label("Reset everything?");
+                    if ui.button("Reset all").clicked() {
+                        session.reset_all_notification_settings();
+                        self.scope_reset_confirm = false;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.scope_reset_confirm = false;
+                    }
+                });
+            }
+        }
+        ui.add_space(6.0);
     }
 
     /// Media: per-format autoplay switches, the autoplay size cap and the media/sticker

@@ -4,6 +4,7 @@ use crate::telegram::chat_folders::{ChatListId, FolderSet};
 use crate::telegram::chat_mute::ChatNotificationSettings;
 use crate::telegram::document::DocumentMeta;
 use crate::telegram::media::StickerFormat;
+use crate::telegram::notify_scope::{NotifyScope, ScopeSettings};
 use crate::telegram::ntgcalls::VideoSourceGroup;
 use crate::telegram::playback_source::InlineSource;
 use crate::telegram::polls;
@@ -1437,6 +1438,24 @@ pub enum TgEvent {
     ActiveNotifications {
         groups: Vec<(i32, i64, Vec<i32>)>,
     },
+    /// The account-level defaults for a notification scope changed
+    /// (`updateScopeNotificationSettings`). The scope is always known here (the
+    /// update carries it), so the event is typed; the session stores it and
+    /// republishes the resulting mute triple to the notification service.
+    ScopeNotificationSettings {
+        scope: NotifyScope,
+        settings: ScopeSettings,
+    },
+    /// A correlated `fzno`-prefixed scope-settings reply (a `getScopeNotificationSettings`
+    /// result, or an `ok`/`error` for a `setScopeNotificationSettings` /
+    /// `resetAllNotificationSettings`). Raw JSON is retained so the session can
+    /// exact-correlate by `@extra` (via its pending map) and only store a genuine
+    /// `scopeNotificationSettings` object; an `ok`/`error` is dropped silently.
+    ScopeReply(String),
+    /// A correlated `fzne`-prefixed exceptions reply (`getChatNotificationSettingsExceptions`
+    /// `chats`, or an `ok`/`error`). Raw JSON is retained so the session can
+    /// exact-correlate by `@extra` and only store a genuine `chats` list.
+    ExceptionsReply(String),
 }
 impl TgEvent {
     /// Build an [`TgEvent::Auth`] event from a typed state, reconstructing a minimal
@@ -1790,6 +1809,13 @@ impl fmt::Debug for TgEvent {
             TgEvent::ActiveNotifications { groups } => {
                 f.debug_tuple("ActiveNotifications").field(groups).finish()
             }
+            TgEvent::ScopeNotificationSettings { scope, settings } => f
+                .debug_struct("ScopeNotificationSettings")
+                .field("scope", scope)
+                .field("settings", settings)
+                .finish(),
+            TgEvent::ScopeReply(_) => f.write_str("ScopeReply(<redacted>)"),
+            TgEvent::ExceptionsReply(_) => f.write_str("ExceptionsReply(<redacted>)"),
         }
     }
 }

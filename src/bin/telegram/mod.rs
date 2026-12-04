@@ -184,6 +184,12 @@ pub mod msg_time;
 pub mod network_stats;
 /// Per-account desktop notifications: mute and sound.
 pub mod notifications;
+/// Account-level notification *scope* settings (per-scope defaults) and the
+/// per-scope exceptions list, backed by `getScopeNotificationSettings`,
+/// `setScopeNotificationSettings`, `getChatNotificationSettingsExceptions` and
+/// `resetAllNotificationSettings` under the exact `fzno` / `fzne` lanes. Pure
+/// model + correlated request builders; the session wires it in.
+pub mod notify_scope;
 /// Background notification service (`fznotify`) that decides and dispatches
 /// notifications off the UI thread.
 pub mod notify_service;

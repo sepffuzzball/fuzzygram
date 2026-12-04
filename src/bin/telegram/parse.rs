@@ -432,6 +432,29 @@ pub fn parse_update(raw: &str) -> Option<TgEvent> {
     {
         return Some(TgEvent::NetworkStats(raw.to_string()));
     }
+    // `fzno`-prefixed replies belong to the notification-scope settings lane
+    // (`getScopeNotificationSettings` -> `scopeNotificationSettings`, or an `ok`/`error`
+    // for `setScopeNotificationSettings` / `resetAllNotificationSettings`). Raw JSON is
+    // retained so the session can exact-correlate by `@extra` and only store a genuine
+    // `scopeNotificationSettings` object; an `ok`/`error` is dropped silently.
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(super::notify_scope::is_scope_settings_extra)
+    {
+        return Some(TgEvent::ScopeReply(raw.to_string()));
+    }
+    // `fzne`-prefixed replies belong to the notification exceptions lane
+    // (`getChatNotificationSettingsExceptions` -> `chats`, or a correlated `error`).
+    // Raw JSON is retained so the session can exact-correlate by `@extra` and only
+    // store a genuine `chats` list; an `error` is surfaced as an exceptions-load failure.
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(super::notify_scope::is_exception_extra)
+    {
+        return Some(TgEvent::ExceptionsReply(raw.to_string()));
+    }
     // `fzmo`-prefixed replies belong to the moderation coordinator (multi-select bulk
     // delete/forward, sender cleanup, restrict presets, slow mode). Raw JSON is retained.
     if !kind.starts_with("update")
@@ -944,6 +967,16 @@ pub fn parse_update(raw: &str) -> Option<TgEvent> {
                 chat_id,
                 settings,
             }))
+        }
+        "updateScopeNotificationSettings" => {
+            // An authoritative change to an account-level scope's defaults. An unknown
+            // scope or a malformed settings object is dropped (fail closed), never
+            // guessed. The scope is always present in the update, so the event is typed.
+            let scope = crate::telegram::notify_scope::scope_from_value(v.get("scope")?)?;
+            let settings = crate::telegram::notify_scope::ScopeSettings::parse(
+                v.get("notification_settings")?,
+            )?;
+            Some(TgEvent::ScopeNotificationSettings { scope, settings })
         }
         "updateChatVideoChat" => {
             let chat_id = i64_at(&v, "chat_id")?;
@@ -4932,6 +4965,8 @@ mod tests {
         "fzmx",
         "fzmo",
         "fzns",
+        "fzno",
+        "fzne",
         "fzjr",
         "fzmb",
         "fzib",
@@ -5797,5 +5832,138 @@ mod tests {
             }
             other => panic!("expected active notifications, got {other:?}"),
         }
+    }
+
+    // ------------------------------------------------------------ notify scope
+
+    /// A valid `scopeNotificationSettings` object used by the parse tests.
+    fn sample_scope_settings_value() -> serde_json::Value {
+        serde_json::json!({
+            "@type": "scopeNotificationSettings",
+            "mute_for": 5,
+            "sound_id": 77,
+            "show_preview": true,
+            "use_default_mute_stories": true,
+            "mute_stories": false,
+            "story_sound_id": 1234,
+            "show_story_poster": true,
+            "disable_pinned_message_notifications": false,
+            "disable_mention_notifications": true,
+        })
+    }
+
+    #[test]
+    fn parse_update_scope_notification_settings_each_scope() {
+        for (tl, scope) in [
+            (
+                "notificationSettingsScopePrivateChats",
+                crate::telegram::notify_scope::NotifyScope::Private,
+            ),
+            (
+                "notificationSettingsScopeGroupChats",
+                crate::telegram::notify_scope::NotifyScope::Group,
+            ),
+            (
+                "notificationSettingsScopeChannelChats",
+                crate::telegram::notify_scope::NotifyScope::Channel,
+            ),
+        ] {
+            let raw = serde_json::json!({
+                "@type": "updateScopeNotificationSettings",
+                "scope": { "@type": tl },
+                "notification_settings": sample_scope_settings_value(),
+            })
+            .to_string();
+            match super::parse_update(&raw).expect("scope update must parse") {
+                super::TgEvent::ScopeNotificationSettings {
+                    scope: parsed_scope,
+                    settings,
+                } => {
+                    assert_eq!(parsed_scope, scope);
+                    assert_eq!(settings.mute_for, 5);
+                    assert!(settings.show_preview);
+                    assert!(settings.disable_mention_notifications);
+                }
+                other => panic!("expected a scope settings update, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn parse_update_scope_notification_settings_unknown_scope_dropped() {
+        let raw = serde_json::json!({
+            "@type": "updateScopeNotificationSettings",
+            "scope": { "@type": "notificationSettingsScopeUnknown" },
+            "notification_settings": sample_scope_settings_value(),
+        })
+        .to_string();
+        assert!(super::parse_update(&raw).is_none());
+    }
+
+    #[test]
+    fn parse_scope_settings_reply_routes_by_extra() {
+        let mut settings = sample_scope_settings_value();
+        settings["@extra"] = serde_json::json!("fzno0");
+        let raw = settings.to_string();
+        match super::parse_update(&raw).expect("scope reply must route") {
+            super::TgEvent::ScopeReply(r) => assert_eq!(r, raw),
+            other => panic!("expected a ScopeReply, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_exceptions_reply_routes_by_extra() {
+        let raw = serde_json::json!({
+            "@type": "chats",
+            "@extra": "fzne0",
+            "chat_ids": [7i64, -1001234567890i64],
+        })
+        .to_string();
+        match super::parse_update(&raw).expect("exceptions reply must route") {
+            super::TgEvent::ExceptionsReply(r) => assert_eq!(r, raw),
+            other => panic!("expected an ExceptionsReply, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn scope_and_exception_extras_never_claim_other_lanes() {
+        // The `fzno` / `fzne` lanes must never be a prefix of, nor prefixed by, any
+        // other lane token, so a scope/exceptions reply is never mis-claimed by a
+        // sibling lane and never steals a sibling's reply. Both are members of
+        // `KNOWN_PREFIXES`, so self-comparisons are excluded.
+        for known in KNOWN_PREFIXES {
+            if *known == "fzno" || *known == "fzne" {
+                continue;
+            }
+            let no_prefix_of_known = known.starts_with("fzno");
+            let known_prefix_of_no = "fzno".starts_with(known);
+            let ne_prefix_of_known = known.starts_with("fzne");
+            let known_prefix_of_ne = "fzne".starts_with(known);
+            assert!(
+                !no_prefix_of_known && !known_prefix_of_no,
+                "fzno and {known:?} are not prefix-disjoint"
+            );
+            assert!(
+                !ne_prefix_of_known && !known_prefix_of_ne,
+                "fzne and {known:?} are not prefix-disjoint"
+            );
+        }
+        // The network-stats lane keeps its own `fzns<hex>` tags; a scope/exceptions
+        // reply is never claimed by it, and vice versa.
+        assert!(crate::telegram::network_stats::is_network_stats_extra(
+            "fzns7"
+        ));
+        assert!(!crate::telegram::notify_scope::is_scope_settings_extra(
+            "fzns7"
+        ));
+        assert!(!crate::telegram::notify_scope::is_exception_extra("fzns7"));
+        assert!(crate::telegram::notify_scope::is_scope_settings_extra(
+            "fzno7"
+        ));
+        assert!(crate::telegram::notify_scope::is_exception_extra("fzne7"));
+        assert!(!crate::telegram::notify_scope::is_scope_settings_extra(
+            "fzne7"
+        ));
+        assert!(!crate::telegram::notify_scope::is_exception_extra("fzno7"));
     }
 }

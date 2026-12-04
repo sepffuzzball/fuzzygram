@@ -3096,10 +3096,11 @@ pub struct TelegramSession {
     discovery: super::chat_discovery::ChatDiscovery,
     discovery_requested: HashSet<i64>,
     chat_mute: super::chat_mute::ChatMuteCoordinator,
-    /// The account-level default mute, used only when a chat inherits the default
-    /// (`use_default_mute_for`). `false` while unknown (a chat that falls back to the
-    /// account default is not reported as muted unless the default is known to be muted).
-    default_notification_muted: bool,
+    /// Account-level notification *scope* state: the per-scope defaults received from
+    /// `getScopeNotificationSettings`, the per-scope exception chat lists, and the
+    /// bounded in-flight correlation maps. Cleared on auth loss; read as scope-accurate
+    /// (never globally guessed) when a chat inherits the account default.
+    scope_settings: super::notify_scope::NotifyScopeState,
     chat_flags: super::chat_flags::FlagsCoordinator,
     participation: super::participation::Participation,
     membership: Option<super::participation::MembershipRequest>,
@@ -3770,6 +3771,18 @@ pub struct TelegramSession {
     /// nothing. Cleared whenever the group call ends.
     group_extras: Vec<String>,
 }
+
+/// One row of the per-scope notification exceptions list: the chat id, its resolved
+/// display title ("Unknown chat" until the chat record is known), and a one-line
+/// summary of the settings that differ from the scope default. Never logs ids or
+/// titles; the host renders them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExceptionRow {
+    pub chat_id: i64,
+    pub title: String,
+    pub summary: String,
+}
+
 /// Whether the session can currently accept media into the composer drop target
 /// (authenticated + a writable chat is selected).
 impl TelegramSession {
@@ -3943,7 +3956,7 @@ impl TelegramSession {
             discovery: super::chat_discovery::ChatDiscovery::new(),
             discovery_requested: HashSet::new(),
             chat_mute: super::chat_mute::ChatMuteCoordinator::default(),
-            default_notification_muted: false,
+            scope_settings: super::notify_scope::NotifyScopeState::new(),
             chat_flags: super::chat_flags::FlagsCoordinator::new(),
             participation: Default::default(),
             membership: None,
@@ -5118,9 +5131,155 @@ impl TelegramSession {
             compiled_filters: self.compiled_filters.clone(),
             compiled_alerts: self.compiled_alerts.clone(),
             hidden_chats: self.local_chats.hidden_ids().iter().copied().collect(),
-            default_notification_muted: self.default_notification_muted,
+            scope_muted: self.scope_settings.scope_muted(),
         }
     }
+
+    /// Request the three account-level scope defaults. Called exactly once per Ready
+    /// entry; each scope gets its own correlated `fzno<digits>` token so the matching
+    /// `scopeNotificationSettings` can be routed back and stored. A chat that falls
+    /// back to the account default stays at `false` (not muted) until its scope's
+    /// settings arrive.
+    fn request_scope_settings(&mut self) {
+        for scope in super::notify_scope::NotifyScope::ALL {
+            let extra = self.scope_settings.begin_settings(scope);
+            let request = super::notify_scope::get_scope_settings_json(scope, &extra);
+            self.client.send(request);
+        }
+    }
+
+    /// Toggle a single field of a scope's defaults, sending a full
+    /// [`super::notify_scope::ScopeSettings`] snapshot with only the toggled field
+    /// changed (an exact rewrite, never a partial merge). The request is correlated
+    /// by a fresh `fzno<digits>` token; the reply (`ok`) is dropped because there is
+    /// no optimistic mutation to roll back - the UI refreshes only when TDLib confirms
+    /// via `updateScopeNotificationSettings`. No-op when the scope's defaults have not
+    /// been received yet (the UI is still "Loading...").
+    pub fn toggle_scope(
+        &mut self,
+        scope: super::notify_scope::NotifyScope,
+        change: super::notify_scope::ScopeChange,
+    ) {
+        let Some(current) = self.scope_settings.settings(scope).cloned() else {
+            return;
+        };
+        let extra = self.scope_settings.next_settings_extra();
+        let request =
+            super::notify_scope::set_scope_settings_change_json(scope, &current, change, &extra);
+        self.client.send(request);
+    }
+
+    /// Request the exception chat list for `scope`, throttled to at most one in-flight
+    /// request per scope. The current list is set to the "Loading..." state; the reply is
+    /// correlated by a fresh `fzne<digits>` token. No-op when a request is already in
+    /// flight for that scope.
+    pub fn request_scope_exceptions(&mut self, scope: super::notify_scope::NotifyScope) {
+        if let Some(extra) = self.scope_settings.begin_exceptions(scope) {
+            let request = super::notify_scope::get_exceptions_json(scope, true, &extra);
+            self.client.send(request);
+        }
+    }
+
+    /// Reset every notification setting in this account back to its defaults: send
+    /// `resetAllNotificationSettings` and clear every cached exception list (after a
+    /// global reset no chat is an exception). The request is correlated by a fresh
+    /// `fzno<digits>` token; its `ok` reply is dropped (there is no optimistic state
+    /// to roll back).
+    pub fn reset_all_notification_settings(&mut self) {
+        self.scope_settings.clear_exceptions();
+        let extra = self.scope_settings.next_settings_extra();
+        let request = super::notify_scope::reset_all_json(&extra);
+        self.client.send(request);
+    }
+
+    /// The resolved exception rows for `scope`: the chat id, its display title
+    /// ("Unknown chat" until the chat record is known), and a one-line summary of the
+    /// settings that differ from the scope default. A chat whose current
+    /// `notification_settings` are all-default is no longer an exception and is
+    /// filtered out, so the list updates live as `updateChatNotificationSettings`
+    /// arrives. Never logs ids or titles.
+    pub fn exception_rows(&self, scope: super::notify_scope::NotifyScope) -> Vec<ExceptionRow> {
+        let super::notify_scope::ExceptionList::Loaded(ids) = self.scope_settings.exceptions(scope)
+        else {
+            return Vec::new();
+        };
+        ids.iter()
+            .filter_map(|id| {
+                let chat = self.state.chats.get(id);
+                // A chat that has explicitly returned to its scope defaults is no
+                // longer an exception, even if the server still lists it.
+                if let Some(settings) = chat.and_then(|c| c.notification_settings.as_ref())
+                    && super::chat_mute::is_all_default(settings)
+                {
+                    return None;
+                }
+                let title = chat
+                    .map(|c| c.title.clone())
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| "Unknown chat".to_string());
+                let summary = chat
+                    .and_then(|c| c.notification_settings.as_ref())
+                    .map(super::chat_mute::exception_summary)
+                    .unwrap_or_default();
+                Some(ExceptionRow {
+                    chat_id: *id,
+                    title,
+                    summary,
+                })
+            })
+            .collect()
+    }
+
+    /// Reset a single exception chat back to its scope defaults, routed through the
+    /// per-chat mute coordinator (so the chat's own settings are fetched, then reset
+    /// to the scope defaults, exactly as the per-chat "Reset to defaults" row does).
+    /// The row is **not** removed optimistically: it stays listed (the coordinator is
+    /// in flight) until TDLib confirms via `updateChatNotificationSettings`, at which
+    /// point [`Self::exception_rows`] filters it out live.
+    pub fn reset_exception_chat(&mut self, chat_id: i64) {
+        use super::chat_mute::MuteChange;
+        if let Some(super::chat_mute::Cmd::Send(request)) =
+            self.chat_mute
+                .begin(chat_id, MuteChange::ResetAll, self.epoch, Instant::now())
+        {
+            self.client.send(request);
+        }
+    }
+
+    /// The current defaults for `scope`, if they have been received yet. `None` while
+    /// the account is not ready or the `getScopeNotificationSettings` reply has not
+    /// arrived (the settings UI shows a "Loading..." placeholder).
+    #[must_use]
+    pub fn scope_settings_snapshot(
+        &self,
+        scope: super::notify_scope::NotifyScope,
+    ) -> Option<&super::notify_scope::ScopeSettings> {
+        self.scope_settings.settings(scope)
+    }
+
+    /// The current exception-list status for `scope` (Loading / Loaded(ids) / Failed).
+    #[must_use]
+    pub fn scope_exceptions_snapshot(
+        &self,
+        scope: super::notify_scope::NotifyScope,
+    ) -> &super::notify_scope::ExceptionList {
+        self.scope_settings.exceptions(scope)
+    }
+
+    /// Whether an exceptions request is currently in flight for `scope`.
+    #[must_use]
+    pub fn scope_exceptions_in_flight(&self, scope: super::notify_scope::NotifyScope) -> bool {
+        self.scope_settings.exceptions_in_flight(scope)
+    }
+
+    /// Whether the per-chat mute coordinator has a correlated request in flight. A
+    /// further mute/reset action would supersede it (the latest action wins), so the
+    /// exception-list "Reset" buttons are disabled while this is true.
+    #[must_use]
+    pub fn chat_mute_in_flight(&self) -> bool {
+        self.chat_mute.status().is_in_flight()
+    }
+
     /// Advance the proxy auto-switch logic at `now` and send any command it emits. The
     /// underlying [`proxy::ProxySettings::tick`] no-ops unless auto-switch is enabled.
     pub fn tick_proxy(&mut self, now: Instant) {
@@ -10065,6 +10224,10 @@ impl TelegramSession {
                     self.close_discovery();
                     self.chat_mute.cancel();
                     self.chat_mute.reset_status();
+                    // Account-level notification scope state belongs to the lost session:
+                    // drop every stored scope default, exception list and in-flight
+                    // correlation so nothing leaks into the next epoch.
+                    self.scope_settings.reset();
                     self.contact_profile = None;
                     self.profile_editor = None;
                     self.clear_profile_photo_flow();
@@ -10236,6 +10399,11 @@ impl TelegramSession {
                         // fresh epoch so a stale reply from a prior session can never leak.
                         let cmds = self.network_stats.set_auth_ready();
                         self.dispatch_network_stats_commands(cmds);
+                        // Notification scope settings are account-scoped: request the three
+                        // scope defaults exactly once per Ready entry. Each request is
+                        // correlated by a fresh `fzno<digits>` token so the matching
+                        // `scopeNotificationSettings` can be routed back and stored.
+                        self.request_scope_settings();
                         // The chat-scoped moderation/join-request/bulk coordinators are
                         // re-based to the current epoch (a stale reply from the prior
                         // session is rejected by their epoch guard).
@@ -10456,6 +10624,14 @@ impl TelegramSession {
                 {
                     self.client.send(request);
                 }
+            }
+            TgEvent::ScopeReply(raw) => self.apply_scope_reply(&raw),
+            TgEvent::ExceptionsReply(raw) => self.apply_exceptions_reply(&raw),
+            TgEvent::ScopeNotificationSettings { scope, settings } => {
+                // An authoritative account-level scope default change. Store it and
+                // republish the (possibly changed) scope-mute triple to the notification
+                // service on the next prefs rebuild.
+                self.scope_settings.store_settings(scope, settings);
             }
             TgEvent::Sponsored(raw) => self.apply_sponsored(raw),
             TgEvent::ForumTopics(raw) => self.apply_forum_topics(raw),
@@ -27766,20 +27942,91 @@ impl TelegramSession {
         }
         close
     }
-    /// The Notifications tab: the per-chat mute control, dispatched through the
-    /// correlated `chat_mute.begin` request exactly as before.
+    /// A correlated `fzno` scope-settings reply (`getScopeNotificationSettings` result,
+    /// or an `ok`/`error` for a `setScopeNotificationSettings` / `resetAllNotificationSettings`).
+    /// Only a genuine `scopeNotificationSettings` object for an outstanding scope is
+    /// stored; an `ok`/`error` or a foreign/stale token is dropped (fail closed). There is
+    /// no optimistic mutation to roll back, so scope toggles only take effect when TDLib
+    /// confirms via `updateScopeNotificationSettings`.
+    fn apply_scope_reply(&mut self, raw: &str) {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
+            return;
+        };
+        let extra = v
+            .get("@extra")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let Some(scope) = self.scope_settings.take_settings(&extra) else {
+            return;
+        };
+        if let Some(settings) = super::notify_scope::ScopeSettings::parse(&v) {
+            self.scope_settings.store_settings(scope, settings);
+        }
+    }
+
+    /// A correlated `fzne` exceptions reply (`getChatNotificationSettingsExceptions`).
+    /// A genuine `chats` list is stored for the unresolved scope; an `error` or a
+    /// malformed reply marks the scope's exception list as failed (the UI shows a
+    /// static "Couldn't load exceptions").
+    fn apply_exceptions_reply(&mut self, raw: &str) {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
+            return;
+        };
+        let extra = v
+            .get("@extra")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let Some(scope) = self.scope_settings.take_exceptions(&extra) else {
+            return;
+        };
+        match super::notify_scope::parse_exception_chat_ids(&v) {
+            Some(ids) => self.scope_settings.store_exceptions(scope, ids),
+            None => self.scope_settings.fail_exceptions(scope),
+        }
+    }
+
+    /// The Notifications tab: the per-chat mute control plus the preview / sound /
+    /// mentions / pinned rows, all dispatched through the correlated `chat_mute.begin`
+    /// snapshot -> rewrite path so unrelated settings are preserved.
     fn chat_settings_notifications_ui(&mut self, ui: &mut egui::Ui, chat_id: i64) {
         use super::chat_mute::{Cmd, MuteChange, MuteUiAction};
         let outcome = super::chat_mute::chat_mute_ui(ui, self.chat_mute.status());
-        let change = match outcome.action {
-            MuteUiAction::None => return,
-            MuteUiAction::Mute(duration) => MuteChange::Mute(duration),
-            MuteUiAction::Unmute => MuteChange::Unmute,
-            MuteUiAction::RestoreDefault => MuteChange::RestoreDefault,
+        let mut change = match outcome.action {
+            MuteUiAction::None => None,
+            MuteUiAction::Mute(duration) => Some(MuteChange::Mute(duration)),
+            MuteUiAction::Unmute => Some(MuteChange::Unmute),
+            MuteUiAction::RestoreDefault => Some(MuteChange::RestoreDefault),
         };
-        if let Some(Cmd::Send(request)) =
-            self.chat_mute
-                .begin(chat_id, change, self.epoch, Instant::now())
+        // The extra per-chat rows need the chat's current settings, its scope, the
+        // scope default (to show the effective value when the chat follows the default),
+        // and whether the chat is a group/channel (mentions + pinned rows).
+        let (current, scope, scope_default) = {
+            let info = self.state.chats.get(&chat_id);
+            let scope = info.map(|c| super::notify_scope::NotifyScope::from_chat_kind(&c.kind));
+            let current = info.and_then(|c| c.notification_settings.clone());
+            let scope_default = scope.and_then(|s| self.scope_settings.settings(s).cloned());
+            (current, scope, scope_default)
+        };
+        // Always draw the extra rows, even on a frame where a mute button was clicked
+        // (otherwise the rows vanish for one frame). If both a mute change and an extra
+        // row change happen, the mute change wins: it is assigned first and the extra
+        // row is only used when no change is pending.
+        if let Some(extra) = super::chat_mute::chat_notification_rows_ui(
+            ui,
+            self.chat_mute.status(),
+            current.as_ref(),
+            scope_default.as_ref(),
+            scope != Some(super::notify_scope::NotifyScope::Private),
+        ) && change.is_none()
+        {
+            change = Some(extra);
+        }
+        if let Some(change) = change
+            && let Some(Cmd::Send(request)) =
+                self.chat_mute
+                    .begin(chat_id, change, self.epoch, Instant::now())
         {
             self.client.send(request);
         }
@@ -34319,7 +34566,11 @@ mod tests {
             compiled_filters: CompiledFilters::from_prefs(&privacy),
             compiled_alerts: CompiledAlerts::from_prefs(&privacy),
             hidden_chats: HashSet::new(),
-            default_notification_muted: false,
+            scope_muted: crate::telegram::notify_scope::ScopeMute {
+                private: false,
+                group: false,
+                channel: false,
+            },
         };
         // The chat is TDLib-muted: only a keyword alert can bypass the mute.
         let mut cache = SlotCache::default();
@@ -34347,6 +34598,7 @@ mod tests {
                     use_default_disable_mention_notifications: true,
                     disable_mention_notifications: false,
                 }),
+                scope: crate::telegram::notify_scope::NotifyScope::Private,
             },
         );
         let slot = NotifySlot {
@@ -34425,6 +34677,349 @@ mod tests {
         );
         assert!(!decision.badge, "an outgoing message must not badge");
     }
+    // ------------------------------------------------------- notification scope
+
+    /// A `group`-scoped `updateScopeNotificationSettings` object with the given
+    /// `mute_for` and distinctive, non-default sibling values so preservation is
+    /// observable.
+    fn group_scope_update(mute_for: i32) -> String {
+        format!(
+            r#"{{"@type":"updateScopeNotificationSettings","scope":{{"@type":"notificationSettingsScopeGroupChats"}},"notification_settings":{{"@type":"scopeNotificationSettings","mute_for":{mute_for},"sound_id":77,"show_preview":true,"use_default_mute_stories":true,"mute_stories":false,"story_sound_id":1234,"show_story_poster":true,"disable_pinned_message_notifications":false,"disable_mention_notifications":true}}}}"#
+        )
+    }
+
+    /// An `updateChatNotificationSettings` that returns a chat to every scope default
+    /// (all `use_default_*` flags true). Routing this back makes `exception_rows`
+    /// filter the chat out, proving the list updates live.
+    fn default_chat_update(chat_id: i64) -> String {
+        format!(
+            r#"{{"@type":"updateChatNotificationSettings","chat_id":{chat_id},"notification_settings":{{"@type":"chatNotificationSettings","use_default_mute_for":true,"mute_for":0,"use_default_sound":true,"sound_id":0,"use_default_show_preview":true,"show_preview":true,"use_default_mute_stories":true,"mute_stories":false,"use_default_story_sound":true,"story_sound_id":0,"use_default_show_story_poster":true,"show_story_poster":true,"use_default_disable_pinned_message_notifications":true,"disable_pinned_message_notifications":false,"use_default_disable_mention_notifications":true,"disable_mention_notifications":false}}}}"#
+        )
+    }
+
+    /// A group-kind chat (non-channel supergroup), so `NotifyScope::from_chat_kind`
+    /// maps it to the group scope.
+    fn group_chat_event(id: i64) -> TgEvent {
+        TgEvent::Chat(ChatUpdate::Full(ChatInfo {
+            id,
+            title: "Rust Guild".to_string(),
+            unread_count: 0,
+            unread_mention_count: 0,
+            unread_reaction_count: 0,
+            last_message: None,
+            order: Some(100),
+            kind: ChatKind::Supergroup { is_channel: false },
+            supergroup_id: None,
+            user_id: None,
+            avatar: None,
+            permissions: ChatPermissions::default(),
+            message_auto_delete_time: None,
+            notification_settings: None,
+            video_chat: None,
+            positions: Vec::new(),
+        }))
+    }
+
+    #[test]
+    fn ready_account_requests_three_scope_settings() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        establish_identity(&mut session, &handle);
+        let bodies = handle.sent_bodies_of_type("getScopeNotificationSettings");
+        assert_eq!(
+            bodies.len(),
+            3,
+            "Ready must request all three scope defaults"
+        );
+        let mut scope_names: Vec<&str> = bodies
+            .iter()
+            .map(|b| b["scope"]["@type"].as_str().expect("scope type"))
+            .collect();
+        scope_names.sort_unstable();
+        assert_eq!(
+            scope_names,
+            vec![
+                "notificationSettingsScopeChannelChats",
+                "notificationSettingsScopeGroupChats",
+                "notificationSettingsScopePrivateChats",
+            ]
+        );
+        for b in &bodies {
+            assert!(
+                b["@extra"]
+                    .as_str()
+                    .expect("scope extra")
+                    .starts_with("fzno")
+            );
+        }
+    }
+
+    #[test]
+    fn scope_update_stored_and_published_in_notify_prefs() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        establish_identity(&mut session, &handle);
+        apply_raw(
+            &mut session,
+            &group_scope_update(crate::telegram::chat_mute::FOREVER_MUTE_FOR),
+        );
+        let settings = session
+            .scope_settings_snapshot(crate::telegram::notify_scope::NotifyScope::Group)
+            .expect("group defaults must be stored");
+        assert!(settings.is_muted());
+        assert_eq!(settings.sound_id, 77);
+        let prefs = session.notify_prefs("0");
+        assert!(
+            prefs.scope_muted.group,
+            "the group scope must publish muted"
+        );
+        assert!(
+            !prefs.scope_muted.private && !prefs.scope_muted.channel,
+            "untouched scopes stay unmuted"
+        );
+    }
+
+    #[test]
+    fn scope_settings_cleared_on_auth_reset() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        establish_identity(&mut session, &handle);
+        apply_raw(&mut session, &group_scope_update(5));
+        assert!(
+            session
+                .scope_settings_snapshot(crate::telegram::notify_scope::NotifyScope::Group)
+                .is_some()
+        );
+        // Signing out invalidates the account-scoped defaults.
+        session.apply(TgEvent::auth(AuthState::Closed));
+        assert!(
+            session
+                .scope_settings_snapshot(crate::telegram::notify_scope::NotifyScope::Group)
+                .is_none()
+        );
+        let prefs = session.notify_prefs("0");
+        assert!(!prefs.scope_muted.group);
+    }
+
+    #[test]
+    fn exceptions_request_one_in_flight_per_scope() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        establish_identity(&mut session, &handle);
+        let before = handle
+            .sent_bodies_of_type("getChatNotificationSettingsExceptions")
+            .len();
+        session.request_scope_exceptions(crate::telegram::notify_scope::NotifyScope::Group);
+        // A second request for the same scope is throttled (one in flight per scope).
+        session.request_scope_exceptions(crate::telegram::notify_scope::NotifyScope::Group);
+        let after = handle
+            .sent_bodies_of_type("getChatNotificationSettingsExceptions")
+            .len();
+        assert_eq!(after, before + 1);
+    }
+
+    #[test]
+    fn exceptions_reply_lists_resolved_chats() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        establish_identity(&mut session, &handle);
+        session.request_scope_exceptions(crate::telegram::notify_scope::NotifyScope::Group);
+        let extra = handle
+            .last_extra_of_type("getChatNotificationSettingsExceptions")
+            .expect("exceptions request must carry an @extra");
+        session.apply(group_chat_event(-1001234567890));
+        let raw = format!(r#"{{"@type":"chats","@extra":"{extra}","chat_ids":[-1001234567890]}}"#);
+        apply_raw(&mut session, &raw);
+        match session.scope_exceptions_snapshot(crate::telegram::notify_scope::NotifyScope::Group) {
+            crate::telegram::notify_scope::ExceptionList::Loaded(ids) => {
+                assert_eq!(ids, &vec![-1001234567890]);
+            }
+            other => panic!("expected a loaded exception list, got {other:?}"),
+        }
+        let rows = session.exception_rows(crate::telegram::notify_scope::NotifyScope::Group);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].chat_id, -1001234567890);
+        assert_eq!(rows[0].title, "Rust Guild");
+    }
+
+    #[test]
+    fn exception_rows_summarize_differences_and_filter_defaults() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        establish_identity(&mut session, &handle);
+        let chat_id = -1001234567890;
+        session.request_scope_exceptions(crate::telegram::notify_scope::NotifyScope::Group);
+        let extra = handle
+            .last_extra_of_type("getChatNotificationSettingsExceptions")
+            .expect("exceptions @extra");
+        session.apply(group_chat_event(chat_id));
+        apply_raw(
+            &mut session,
+            &format!(r#"{{"@type":"chats","@extra":"{extra}","chat_ids":[{chat_id}]}}"#),
+        );
+        // A non-default per-chat override: the row is listed and carries a summary.
+        apply_raw(
+            &mut session,
+            &format!(
+                r#"{{"@type":"updateChatNotificationSettings","chat_id":{chat_id},"notification_settings":{{"@type":"chatNotificationSettings","use_default_mute_for":false,"mute_for":5,"use_default_sound":true,"sound_id":0,"use_default_show_preview":false,"show_preview":false,"use_default_mute_stories":true,"mute_stories":false,"use_default_story_sound":true,"story_sound_id":0,"use_default_show_story_poster":true,"show_story_poster":true,"use_default_disable_pinned_message_notifications":true,"disable_pinned_message_notifications":false,"use_default_disable_mention_notifications":true,"disable_mention_notifications":false}}}}"#,
+            ),
+        );
+        let rows = session.exception_rows(crate::telegram::notify_scope::NotifyScope::Group);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].chat_id, chat_id);
+        assert_eq!(rows[0].summary, "muted, no preview");
+        // Returning to every default hides the row live.
+        apply_raw(&mut session, &default_chat_update(chat_id));
+        assert!(
+            session
+                .exception_rows(crate::telegram::notify_scope::NotifyScope::Group)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn exception_row_hidden_after_chat_returns_to_defaults() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        establish_identity(&mut session, &handle);
+        let chat_id = -1001234567890;
+        session.request_scope_exceptions(crate::telegram::notify_scope::NotifyScope::Group);
+        let extra = handle
+            .last_extra_of_type("getChatNotificationSettingsExceptions")
+            .expect("exceptions @extra");
+        session.apply(group_chat_event(chat_id));
+        apply_raw(
+            &mut session,
+            &format!(r#"{{"@type":"chats","@extra":"{extra}","chat_ids":[{chat_id}]}}"#),
+        );
+        match session.scope_exceptions_snapshot(crate::telegram::notify_scope::NotifyScope::Group) {
+            crate::telegram::notify_scope::ExceptionList::Loaded(ids) => {
+                assert!(ids.contains(&chat_id));
+            }
+            other => panic!("expected a loaded exception list, got {other:?}"),
+        }
+        // The row is listed: the chat's settings are not known to be at defaults.
+        assert_eq!(
+            session
+                .exception_rows(crate::telegram::notify_scope::NotifyScope::Group)
+                .len(),
+            1
+        );
+        // Resetting the chat routes through the per-chat mute coordinator (a correlated
+        // getChat snapshot) but does NOT remove the row: it stays listed until TDLib
+        // confirms the chat returned to defaults.
+        session.reset_exception_chat(chat_id);
+        assert_eq!(
+            session
+                .exception_rows(crate::telegram::notify_scope::NotifyScope::Group)
+                .len(),
+            1
+        );
+        let get_chats = handle.sent_bodies_of_type("getChat");
+        assert_eq!(get_chats.len(), 1);
+        assert_eq!(get_chats[0]["chat_id"], chat_id);
+        // TDLib confirms the reset: all use_default_* flags are true, so the chat is no
+        // longer an exception and the row disappears live.
+        apply_raw(&mut session, &default_chat_update(chat_id));
+        assert!(
+            session
+                .exception_rows(crate::telegram::notify_scope::NotifyScope::Group)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn reset_all_notification_settings_sends_request_and_clears_lists() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        establish_identity(&mut session, &handle);
+        session.request_scope_exceptions(crate::telegram::notify_scope::NotifyScope::Group);
+        let extra = handle
+            .last_extra_of_type("getChatNotificationSettingsExceptions")
+            .expect("exceptions @extra");
+        apply_raw(
+            &mut session,
+            &format!(r#"{{"@type":"chats","@extra":"{extra}","chat_ids":[7]}}"#),
+        );
+        assert!(
+            !session
+                .exception_rows(crate::telegram::notify_scope::NotifyScope::Group)
+                .is_empty()
+        );
+        session.reset_all_notification_settings();
+        assert!(
+            session
+                .exception_rows(crate::telegram::notify_scope::NotifyScope::Group)
+                .is_empty()
+        );
+        assert!(handle.sent_any("\"@type\":\"resetAllNotificationSettings\""));
+    }
+
+    #[test]
+    fn reset_all_drops_late_exceptions_reply() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        establish_identity(&mut session, &handle);
+        session.request_scope_exceptions(crate::telegram::notify_scope::NotifyScope::Group);
+        let extra = handle
+            .last_extra_of_type("getChatNotificationSettingsExceptions")
+            .expect("exceptions @extra");
+        // A reset clears every cached list AND every in-flight correlation, so a late
+        // reply for the abandoned request cannot repopulate stale ids.
+        session.reset_all_notification_settings();
+        assert!(
+            session
+                .exception_rows(crate::telegram::notify_scope::NotifyScope::Group)
+                .is_empty()
+        );
+        apply_raw(
+            &mut session,
+            &format!(r#"{{"@type":"chats","@extra":"{extra}","chat_ids":[-1001234567890]}}"#),
+        );
+        assert!(
+            session
+                .exception_rows(crate::telegram::notify_scope::NotifyScope::Group)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn scope_toggle_sends_full_scope_settings() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        establish_identity(&mut session, &handle);
+        apply_raw(&mut session, &group_scope_update(0));
+        session.toggle_scope(
+            crate::telegram::notify_scope::NotifyScope::Group,
+            crate::telegram::notify_scope::ScopeChange::Muted { muted: true },
+        );
+        let bodies = handle.sent_bodies_of_type("setScopeNotificationSettings");
+        assert_eq!(bodies.len(), 1);
+        let body = &bodies[0];
+        assert!(body["@extra"].as_str().expect("extra").starts_with("fzno"));
+        assert_eq!(
+            body["scope"]["@type"],
+            "notificationSettingsScopeGroupChats"
+        );
+        let ns = &body["notification_settings"];
+        // Only the toggled field changed to the mute-forever value; every sibling is
+        // preserved byte-for-byte.
+        assert_eq!(ns["mute_for"], crate::telegram::chat_mute::FOREVER_MUTE_FOR);
+        assert_eq!(ns["sound_id"], 77);
+        assert_eq!(ns["show_preview"], true);
+        assert_eq!(ns["disable_mention_notifications"], true);
+    }
+
     #[test]
     fn folder_load_error_404_marks_loaded_other_codes_backoff() {
         let (mut session, _handle) = folder_session();

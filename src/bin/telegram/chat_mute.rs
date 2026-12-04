@@ -159,7 +159,31 @@ impl MuteDuration {
     ];
 }
 
-/// A mute-related change the user requested for a chat.
+/// A three-way choice offered by the per-chat notification rows: follow the
+/// account/channel scope default, or explicitly turn the feature on/off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tri {
+    /// Follow the scope default (`use_default_*` = true; the concrete field is left
+    /// unchanged). The UI shows the effective scope value next to the choice.
+    Default,
+    /// Explicitly enable (`use_default_*` = false; the concrete field is set to on).
+    On,
+    /// Explicitly disable (`use_default_*` = false; the concrete field is set to off).
+    Off,
+}
+
+/// The two-way sound choice offered by the per-chat notification rows: follow the
+/// scope default, or mute the sound entirely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SoundChoice {
+    /// Follow the scope default sound (`use_default_sound` = true).
+    Default,
+    /// Silent (`use_default_sound` = false, `sound_id` = 0).
+    Silent,
+}
+
+/// A mute / notification-related change the user requested for a chat. Each
+/// variant touches exactly its own field(s); every sibling field is preserved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MuteChange {
     /// Mute for the given duration.
@@ -168,6 +192,18 @@ pub enum MuteChange {
     Unmute,
     /// Restore the account/channel default mute behaviour (`use_default_mute_for`).
     RestoreDefault,
+    /// Toggle whether the chat shows message previews.
+    ShowPreview(Tri),
+    /// Toggle whether the chat notifies for mentions.
+    Mentions(Tri),
+    /// Toggle whether the chat notifies for pinned messages.
+    Pinned(Tri),
+    /// Toggle whether the chat plays a sound.
+    Sound(SoundChoice),
+    /// Reset every `use_default_*` flag to true (every concrete value is left
+    /// unchanged so the scope defaults take over). Hidden by the UI when the chat
+    /// is already fully at defaults.
+    ResetAll,
 }
 
 impl MuteChange {
@@ -178,6 +214,18 @@ impl MuteChange {
             MuteChange::Mute(d) => format!("Mute for {}", d.label()),
             MuteChange::Unmute => "Unmute".to_string(),
             MuteChange::RestoreDefault => "Restore default".to_string(),
+            MuteChange::ShowPreview(Tri::Default) => "Use default preview".to_string(),
+            MuteChange::ShowPreview(Tri::On) => "Show message previews".to_string(),
+            MuteChange::ShowPreview(Tri::Off) => "Hide message previews".to_string(),
+            MuteChange::Mentions(Tri::Default) => "Use default mentions".to_string(),
+            MuteChange::Mentions(Tri::On) => "Notify for mentions".to_string(),
+            MuteChange::Mentions(Tri::Off) => "Mute mentions".to_string(),
+            MuteChange::Pinned(Tri::Default) => "Use default pinned".to_string(),
+            MuteChange::Pinned(Tri::On) => "Notify for pinned".to_string(),
+            MuteChange::Pinned(Tri::Off) => "Mute pinned".to_string(),
+            MuteChange::Sound(SoundChoice::Default) => "Use default sound".to_string(),
+            MuteChange::Sound(SoundChoice::Silent) => "Silent sound".to_string(),
+            MuteChange::ResetAll => "Reset to defaults".to_string(),
         }
     }
 }
@@ -276,7 +324,9 @@ pub fn parse_notification_settings(v: &Value) -> Option<ChatNotificationSettings
 }
 
 /// Apply a [`MuteChange`] to a snapshot, returning the new settings. **Only** the
-/// two mute fields change; every sibling field is copied verbatim from `settings`.
+/// field(s) the change targets change; every sibling field is copied verbatim from
+/// `settings`. The mute-duration / unmute / restore-default path is byte-for-byte
+/// unchanged from N3.
 #[must_use]
 pub fn apply_change(
     settings: &ChatNotificationSettings,
@@ -297,6 +347,58 @@ pub fn apply_change(
         MuteChange::RestoreDefault => {
             next.use_default_mute_for = true;
             next.mute_for = 0;
+        }
+        MuteChange::ShowPreview(Tri::Default) => {
+            next.use_default_show_preview = true;
+        }
+        MuteChange::ShowPreview(Tri::On) => {
+            next.use_default_show_preview = false;
+            next.show_preview = true;
+        }
+        MuteChange::ShowPreview(Tri::Off) => {
+            next.use_default_show_preview = false;
+            next.show_preview = false;
+        }
+        MuteChange::Mentions(Tri::Default) => {
+            next.use_default_disable_mention_notifications = true;
+        }
+        MuteChange::Mentions(Tri::On) => {
+            next.use_default_disable_mention_notifications = false;
+            next.disable_mention_notifications = false;
+        }
+        MuteChange::Mentions(Tri::Off) => {
+            next.use_default_disable_mention_notifications = false;
+            next.disable_mention_notifications = true;
+        }
+        MuteChange::Pinned(Tri::Default) => {
+            next.use_default_disable_pinned_message_notifications = true;
+        }
+        MuteChange::Pinned(Tri::On) => {
+            next.use_default_disable_pinned_message_notifications = false;
+            next.disable_pinned_message_notifications = false;
+        }
+        MuteChange::Pinned(Tri::Off) => {
+            next.use_default_disable_pinned_message_notifications = false;
+            next.disable_pinned_message_notifications = true;
+        }
+        MuteChange::Sound(SoundChoice::Default) => {
+            next.use_default_sound = true;
+        }
+        MuteChange::Sound(SoundChoice::Silent) => {
+            next.use_default_sound = false;
+            next.sound_id = 0;
+        }
+        // Reset every use_default_* flag to true so the scope defaults take over;
+        // every concrete value is left unchanged.
+        MuteChange::ResetAll => {
+            next.use_default_mute_for = true;
+            next.use_default_sound = true;
+            next.use_default_show_preview = true;
+            next.use_default_mute_stories = true;
+            next.use_default_story_sound = true;
+            next.use_default_show_story_poster = true;
+            next.use_default_disable_pinned_message_notifications = true;
+            next.use_default_disable_mention_notifications = true;
         }
     }
     next
@@ -802,6 +904,247 @@ pub fn chat_mute_ui(ui: &mut egui::Ui, status: &MuteStatus) -> MuteUiOutcome {
     outcome
 }
 
+// ------------------------------------------------------------------ extras UI
+
+/// Render the per-chat notification rows (message preview / sound / mentions /
+/// pinned) and the "Reset to defaults" button. Returns the [`MuteChange`] the user
+/// requested this frame, or `None`. Each row shows the effective scope value when
+/// the chat follows the scope default (so the user never guesses), and is disabled
+/// while a correlated request is in flight.
+///
+/// `mention_pinned` is false for private chats (no mentions/pinned rows). The rows
+/// are only rendered when the chat's settings are known (`current`); otherwise
+/// `None` is returned (the caller shows "Loading...").
+#[must_use]
+pub fn chat_notification_rows_ui(
+    ui: &mut egui::Ui,
+    status: &MuteStatus,
+    current: Option<&ChatNotificationSettings>,
+    scope_default: Option<&crate::telegram::notify_scope::ScopeSettings>,
+    mention_pinned: bool,
+) -> Option<MuteChange> {
+    let busy = status.is_in_flight();
+    let cur = current?;
+    let mut change = None;
+
+    let preview_tri = if cur.use_default_show_preview {
+        Tri::Default
+    } else if cur.show_preview {
+        Tri::On
+    } else {
+        Tri::Off
+    };
+    if let Some(t) = tri_segment(
+        ui,
+        "Message preview",
+        preview_tri,
+        busy,
+        scope_default.map(|s| s.show_preview),
+    ) {
+        change = Some(MuteChange::ShowPreview(t));
+    }
+
+    let sound_choice = if cur.use_default_sound {
+        Some(SoundChoice::Default)
+    } else if cur.sound_id != 0 {
+        // A custom sound is set elsewhere: neither Default nor Silent is accurate,
+        // but both buttons remain clickable to override it.
+        None
+    } else {
+        Some(SoundChoice::Silent)
+    };
+    if let Some(sc) = sound_segment(
+        ui,
+        "Sound",
+        sound_choice,
+        busy,
+        scope_default.map(|s| s.sound_id != 0),
+    ) {
+        change = Some(MuteChange::Sound(sc));
+    }
+
+    if mention_pinned {
+        let mentions_tri = if cur.use_default_disable_mention_notifications {
+            Tri::Default
+        } else if !cur.disable_mention_notifications {
+            Tri::On
+        } else {
+            Tri::Off
+        };
+        if let Some(t) = tri_segment(
+            ui,
+            "Mentions",
+            mentions_tri,
+            busy,
+            scope_default.map(|s| !s.disable_mention_notifications),
+        ) {
+            change = Some(MuteChange::Mentions(t));
+        }
+
+        let pinned_tri = if cur.use_default_disable_pinned_message_notifications {
+            Tri::Default
+        } else if !cur.disable_pinned_message_notifications {
+            Tri::On
+        } else {
+            Tri::Off
+        };
+        if let Some(t) = tri_segment(
+            ui,
+            "Pinned messages",
+            pinned_tri,
+            busy,
+            scope_default.map(|s| !s.disable_pinned_message_notifications),
+        ) {
+            change = Some(MuteChange::Pinned(t));
+        }
+    }
+
+    // A chat already at the scope defaults has nothing to reset; the row is hidden.
+    if !is_all_default(cur)
+        && ui
+            .add_enabled(!busy, egui::Button::new("Reset to defaults"))
+            .clicked()
+    {
+        change = Some(MuteChange::ResetAll);
+    }
+
+    change
+}
+
+/// Render a Default / On / Off segmented row. Returns the [`Tri`] the user selected
+/// when it differs from `current`.
+fn tri_segment(
+    ui: &mut egui::Ui,
+    label: &str,
+    current: Tri,
+    enabled: bool,
+    effective_scope: Option<bool>,
+) -> Option<Tri> {
+    let mut out = None;
+    ui.horizontal(|ui| {
+        ui.label(label);
+        for (val, text) in [
+            (Tri::Default, "Default"),
+            (Tri::On, "On"),
+            (Tri::Off, "Off"),
+        ] {
+            let selected = current == val;
+            if ui
+                .add_enabled(enabled, egui::Button::selectable(selected, text))
+                .clicked()
+                && current != val
+            {
+                out = Some(val);
+            }
+        }
+    });
+    if current == Tri::Default
+        && let Some(eff) = effective_scope
+    {
+        ui.weak(if eff {
+            "(effective: on)"
+        } else {
+            "(effective: off)"
+        });
+    }
+    out
+}
+
+/// Render a Default / Silent sound segmented row. Returns the [`SoundChoice`] the
+/// user selected when it differs from `current`. `None` selects neither button
+/// (a custom sound set elsewhere, so neither "Default" nor "Silent" is accurate);
+/// both buttons still work.
+fn sound_segment(
+    ui: &mut egui::Ui,
+    label: &str,
+    current: Option<SoundChoice>,
+    enabled: bool,
+    effective_scope: Option<bool>,
+) -> Option<SoundChoice> {
+    let mut out = None;
+    ui.horizontal(|ui| {
+        ui.label(label);
+        for (val, text) in [
+            (SoundChoice::Default, "Default"),
+            (SoundChoice::Silent, "Silent"),
+        ] {
+            let selected = current == Some(val);
+            if ui
+                .add_enabled(enabled, egui::Button::selectable(selected, text))
+                .clicked()
+                && current != Some(val)
+            {
+                out = Some(val);
+            }
+        }
+    });
+    if current == Some(SoundChoice::Default)
+        && let Some(eff) = effective_scope
+    {
+        ui.weak(if eff {
+            "(effective: on)"
+        } else {
+            "(effective: off)"
+        });
+    }
+    out
+}
+
+/// Whether every `use_default_*` flag is `true` (the chat is entirely at its scope
+/// defaults, so a "Reset to defaults" row would be a no-op). `pub(crate)` so the
+/// session can filter exception rows that have returned to their defaults.
+pub(crate) fn is_all_default(s: &ChatNotificationSettings) -> bool {
+    s.use_default_mute_for
+        && s.use_default_sound
+        && s.use_default_show_preview
+        && s.use_default_mute_stories
+        && s.use_default_story_sound
+        && s.use_default_show_story_poster
+        && s.use_default_disable_pinned_message_notifications
+        && s.use_default_disable_mention_notifications
+}
+
+/// A one-line description of how a chat's notification settings differ from its scope
+/// defaults: only the fields that are explicitly overridden (the corresponding
+/// `use_default_*` flag is false) are listed, joined with ", ". An empty string means
+/// the chat has no overrides.
+#[must_use]
+pub(crate) fn exception_summary(s: &ChatNotificationSettings) -> String {
+    let mut parts = Vec::new();
+    if !s.use_default_mute_for {
+        parts.push(if s.mute_for > 0 { "muted" } else { "unmuted" });
+    }
+    if !s.use_default_show_preview {
+        parts.push(if s.show_preview {
+            "preview shown"
+        } else {
+            "no preview"
+        });
+    }
+    if !s.use_default_sound {
+        parts.push(if s.sound_id == 0 {
+            "silent"
+        } else {
+            "custom sound"
+        });
+    }
+    if !s.use_default_disable_mention_notifications {
+        parts.push(if s.disable_mention_notifications {
+            "no mentions"
+        } else {
+            "mentions notified"
+        });
+    }
+    if !s.use_default_disable_pinned_message_notifications {
+        parts.push(if s.disable_pinned_message_notifications {
+            "no pins"
+        } else {
+            "pins notified"
+        });
+    }
+    parts.join(", ")
+}
+
 // ------------------------------------------------------------ json helpers
 
 /// Accepts an integer either as a JSON number or as a JSON string, as TDLib may
@@ -1050,6 +1393,129 @@ mod tests {
         // Siblings preserved.
         assert_eq!(next.sound_id, base.sound_id);
         assert_eq!(next.show_preview, base.show_preview);
+    }
+
+    #[test]
+    fn change_show_preview_default_on_off() {
+        let base = sample_settings();
+        let off = apply_change(&base, MuteChange::ShowPreview(Tri::Off));
+        assert!(!off.use_default_show_preview);
+        assert!(!off.show_preview);
+        // Siblings preserved.
+        assert_eq!(off.sound_id, base.sound_id);
+        assert_eq!(off.mute_for, base.mute_for);
+        assert_eq!(
+            off.disable_mention_notifications,
+            base.disable_mention_notifications
+        );
+
+        let on = apply_change(&base, MuteChange::ShowPreview(Tri::On));
+        assert!(!on.use_default_show_preview);
+        assert!(on.show_preview);
+
+        let def = apply_change(&base, MuteChange::ShowPreview(Tri::Default));
+        assert!(def.use_default_show_preview);
+        // The concrete field is left unchanged when following the default.
+        assert_eq!(def.show_preview, base.show_preview);
+        assert_eq!(def.sound_id, base.sound_id);
+    }
+
+    #[test]
+    fn change_mentions_and_pinned_preserve_siblings() {
+        let base = sample_settings();
+        // Mentions Off mutes mentions and must not touch pinned or siblings.
+        let m_off = apply_change(&base, MuteChange::Mentions(Tri::Off));
+        assert!(m_off.disable_mention_notifications);
+        assert!(!m_off.use_default_disable_mention_notifications);
+        assert_eq!(
+            m_off.disable_pinned_message_notifications,
+            base.disable_pinned_message_notifications
+        );
+        assert_eq!(m_off.sound_id, base.sound_id);
+        assert_eq!(m_off.show_preview, base.show_preview);
+
+        let m_on = apply_change(&base, MuteChange::Mentions(Tri::On));
+        assert!(!m_on.disable_mention_notifications);
+        assert!(!m_on.use_default_disable_mention_notifications);
+        assert_eq!(
+            m_on.disable_pinned_message_notifications,
+            base.disable_pinned_message_notifications
+        );
+
+        // Pinned Off mutes pinned messages and must not touch mentions or siblings.
+        let p_off = apply_change(&base, MuteChange::Pinned(Tri::Off));
+        assert!(p_off.disable_pinned_message_notifications);
+        assert!(!p_off.use_default_disable_pinned_message_notifications);
+        assert_eq!(
+            p_off.disable_mention_notifications,
+            base.disable_mention_notifications
+        );
+        assert_eq!(p_off.sound_id, base.sound_id);
+
+        let p_on = apply_change(&base, MuteChange::Pinned(Tri::On));
+        assert!(!p_on.disable_pinned_message_notifications);
+        assert!(!p_on.use_default_disable_pinned_message_notifications);
+    }
+
+    #[test]
+    fn change_sound_silent_and_default() {
+        let base = sample_settings();
+        let silent = apply_change(&base, MuteChange::Sound(SoundChoice::Silent));
+        assert!(!silent.use_default_sound);
+        assert_eq!(silent.sound_id, 0);
+        // Siblings preserved.
+        assert_eq!(silent.show_preview, base.show_preview);
+        assert_eq!(silent.mute_for, base.mute_for);
+
+        let def = apply_change(&base, MuteChange::Sound(SoundChoice::Default));
+        assert!(def.use_default_sound);
+        // The concrete sound id is left unchanged when following the default.
+        assert_eq!(def.sound_id, base.sound_id);
+    }
+
+    #[test]
+    fn change_reset_all_sets_every_use_default() {
+        let base = sample_settings();
+        let next = apply_change(&base, MuteChange::ResetAll);
+        assert!(next.use_default_mute_for);
+        assert!(next.use_default_sound);
+        assert!(next.use_default_show_preview);
+        assert!(next.use_default_mute_stories);
+        assert!(next.use_default_story_sound);
+        assert!(next.use_default_show_story_poster);
+        assert!(next.use_default_disable_pinned_message_notifications);
+        assert!(next.use_default_disable_mention_notifications);
+        // Every concrete value is left unchanged.
+        assert_eq!(next.mute_for, base.mute_for);
+        assert_eq!(next.sound_id, base.sound_id);
+        assert_eq!(next.show_preview, base.show_preview);
+        assert_eq!(next.story_sound_id, base.story_sound_id);
+        assert_eq!(next.mute_stories, base.mute_stories);
+        assert_eq!(next.show_story_poster, base.show_story_poster);
+        assert_eq!(
+            next.disable_pinned_message_notifications,
+            base.disable_pinned_message_notifications
+        );
+        assert_eq!(
+            next.disable_mention_notifications,
+            base.disable_mention_notifications
+        );
+    }
+
+    #[test]
+    fn existing_mute_changes_unchanged() {
+        let base = sample_settings();
+        let muted = apply_change(&base, MuteChange::Mute(MuteDuration::Forever));
+        assert!(!muted.use_default_mute_for);
+        assert_eq!(muted.mute_for, FOREVER_MUTE_FOR);
+
+        let unmuted = apply_change(&base, MuteChange::Unmute);
+        assert!(!unmuted.use_default_mute_for);
+        assert_eq!(unmuted.mute_for, 0);
+
+        let restored = apply_change(&base, MuteChange::RestoreDefault);
+        assert!(restored.use_default_mute_for);
+        assert_eq!(restored.mute_for, 0);
     }
 
     // ------------------------------------------------------ coordinator flow
@@ -1358,5 +1824,45 @@ mod tests {
         assert_eq!(out.action, MuteUiAction::None);
         // The status line is rendered as applying.
         assert!(laid.button_rects.len() == 6);
+    }
+
+    #[test]
+    fn exception_summary_lists_only_overridden_fields() {
+        // A fully-overridden chat lists every differing field, joined with ", ".
+        let mut s = sample_settings();
+        s.use_default_mute_for = false;
+        s.mute_for = FOREVER_MUTE_FOR;
+        s.use_default_show_preview = false;
+        s.show_preview = false;
+        s.use_default_sound = false;
+        s.sound_id = 0;
+        s.use_default_disable_mention_notifications = false;
+        s.disable_mention_notifications = true;
+        s.use_default_disable_pinned_message_notifications = false;
+        s.disable_pinned_message_notifications = true;
+        assert_eq!(
+            exception_summary(&s),
+            "muted, no preview, silent, no mentions, no pins"
+        );
+        // A fully-default chat (every use_default_* true) has no overrides.
+        let mut d = sample_settings();
+        d.use_default_mute_for = true;
+        d.use_default_sound = true;
+        d.use_default_show_preview = true;
+        d.use_default_mute_stories = true;
+        d.use_default_story_sound = true;
+        d.use_default_show_story_poster = true;
+        d.use_default_disable_pinned_message_notifications = true;
+        d.use_default_disable_mention_notifications = true;
+        assert!(is_all_default(&d));
+        assert_eq!(exception_summary(&d), "");
+        // Only overridden fields are listed; untouched fields never leak.
+        let mut p = sample_settings();
+        p.use_default_show_preview = false;
+        p.show_preview = false;
+        assert_eq!(
+            exception_summary(&p),
+            "muted, no preview, custom sound, no mentions, no pins"
+        );
     }
 }
