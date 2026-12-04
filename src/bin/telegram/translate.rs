@@ -320,6 +320,39 @@ pub fn decode_translate_extra(extra: &str) -> Option<(i64, i64, String, u64)> {
     Some((chat, msg, lang, seq))
 }
 
+// ------------------------------------------------------------- fztx lane
+
+/// Build the `fztx` correlation `@extra` for a select-text `translateText` request:
+/// `fztx:<seq>`. Only the sequence travels in the lane; the translated substring is
+/// part of the request payload, never the `@extra`, so a reply correlates by seq alone.
+#[must_use]
+pub fn build_text_translate_extra(seq: u64) -> String {
+    format!("fztx:{seq}")
+}
+
+/// Whether this lane owns an `@extra` token, and it has the exact select-text
+/// translate shape: `fztx:` followed by a decimal sequence and nothing else. Any
+/// `fztx`-prefixed token that does not match exactly is not this lane's.
+#[must_use]
+pub fn is_text_translate_extra(extra: &str) -> bool {
+    const PREFIX: &str = "fztx:";
+    extra
+        .strip_prefix(PREFIX)
+        .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Decode the sequence from an `fztx` `@extra`. Returns `None` when the token is not
+/// this lane's exact shape.
+#[must_use]
+pub fn decode_text_translate_extra(extra: &str) -> Option<u64> {
+    const PREFIX: &str = "fztx:";
+    let suffix = extra.strip_prefix(PREFIX)?;
+    if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    suffix.parse::<u64>().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -462,5 +495,26 @@ mod tests {
         assert!(!is_translate_extra("fztr:x:2:en:7"));
         assert!(decode_translate_extra("fzq1").is_none());
         assert!(decode_translate_extra("fztr:1:2:en:7").is_some());
+    }
+
+    #[test]
+    fn text_translate_extra_exact_shape() {
+        let extra = build_text_translate_extra(7);
+        assert_eq!(extra, "fztx:7");
+        assert!(is_text_translate_extra(&extra));
+        assert_eq!(decode_text_translate_extra(&extra), Some(7));
+        // Shape must be exact: `fztx` + a decimal sequence and nothing else.
+        assert!(!is_text_translate_extra("fztx"));
+        assert!(!is_text_translate_extra("fztx:"));
+        assert!(!is_text_translate_extra("fztx:1:2"));
+        assert!(!is_text_translate_extra("fztx:abc"));
+        assert!(!is_text_translate_extra("fztx:7x"));
+        assert!(decode_text_translate_extra("fztx:7").is_some());
+        assert!(decode_text_translate_extra("fztx:7x").is_none());
+        // Disjoint from the `fztr` translate lane and the generic `fz:` prefix.
+        assert!(!is_text_translate_extra("fztr:1:2:en:7"));
+        assert!(!is_text_translate_extra("fz:7"));
+        assert!(decode_text_translate_extra("fz:7").is_none());
+        assert!(decode_text_translate_extra("fztr:1:2:en:7").is_none());
     }
 }

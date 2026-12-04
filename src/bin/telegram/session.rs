@@ -90,6 +90,7 @@ use crate::telegram::save_dialog::{self, DialogResult};
 use crate::telegram::scroll_memory::{ScrollMemory, ScrollPos};
 use crate::telegram::search::{MessageFilter, SearchCoordinator};
 use crate::telegram::secret_chats::{self, SecretChats};
+use crate::telegram::select_text::{SelectResult, SelectTextState, selection_or_whole};
 use crate::telegram::shortcuts;
 use crate::telegram::sponsored;
 use crate::telegram::sponsored::sponsored_media::{
@@ -110,7 +111,8 @@ use crate::telegram::startup::LastOpened;
 use crate::telegram::stories;
 use crate::telegram::translate::{
     LanguagePrefs, TRANSLATE_PENDING_CAP, TRANSLATION_CACHE_CAP, TranslationCache,
-    TranslationEntry, TranslationKey, TranslationState, build_translate_extra,
+    TranslationEntry, TranslationKey, TranslationState, build_text_translate_extra,
+    build_translate_extra,
 };
 use crate::ui::appearance::{AppearancePrefs, bubble_corners, control_radius, paint_tail};
 use crate::ui::media_folders;
@@ -2785,6 +2787,17 @@ struct SpoilerKey {
     translation: bool,
 }
 
+/// A deferred action from the select-text popup, applied after the window closure so the
+/// closure never borrows the session mutably while it is also rendering.
+enum SelectTextAction {
+    /// Translate the given snippet (a selected substring or the whole text).
+    Translate(String),
+    /// Copy the given snippet to the clipboard.
+    Copy(String),
+    /// Copy a completed translation to the clipboard.
+    CopyTranslation(String),
+}
+
 /// A full connected session: the client plus UI-managed state.
 pub struct TelegramSession {
     pub client: Box<dyn TgClient>,
@@ -3406,6 +3419,14 @@ pub struct TelegramSession {
     /// The `(chat_id, message_id)` whose "Message details" modal is open; `None` when closed.
     /// Cleared on chat switch and on auth/epoch reset like the other per-chat modals.
     message_details: Option<(i64, i64)>,
+    /// The "Select text" popup, if open. Only one may be open per session; opening a new
+    /// one replaces the old and drops its in-flight reply (the seq guard rejects it). Closed
+    /// via the window's X, Escape, or when the message is edited/deleted.
+    select_text: Option<SelectTextState>,
+    /// Session-wide monotonic sequence for select-text `translateText` requests. Bumped by
+    /// [`Self::request_text_translation`] and never reset on popup open, so a reply to a
+    /// superseded popup (or request) can never be mistaken for one to a newer popup/request.
+    select_text_seq: u64,
     /// Per-frame `(chat_id, message_id) -> on-screen bubble rect` map recorded while
     /// rendering the timeline, used by the selection-bar "Screenshot" action to crop
     /// the window capture to the selected messages. Cleared at the start of every
@@ -3459,6 +3480,10 @@ pub struct TelegramSession {
     /// The bubble click handler reveals an SFW item only when a click lands inside this rect,
     /// so a click on a caption, link or reaction never reveals concealed media.
     sfw_tile_rect: Option<egui::Rect>,
+    /// The rect of the "Translate" button in the select-text popup, recorded while the
+    /// popup renders so a headless test can click it deterministically.
+    #[cfg(test)]
+    select_text_translate_rect: Option<egui::Rect>,
     /// Rect(s) of the last-rendered cloud-favorites tiles, so a headless test can locate
     /// and hover one to induce inline-playback activation. Cleared each cloud render.
     #[cfg(test)]
@@ -4050,6 +4075,8 @@ impl TelegramSession {
             unread_jumps: HashMap::new(),
             pin_confirm: None,
             message_details: None,
+            select_text: None,
+            select_text_seq: 0,
             screenshot_bubble_rects: HashMap::new(),
             screenshot_clip: None,
             screenshot_pending: None,
@@ -4067,6 +4094,8 @@ impl TelegramSession {
             revealed_spoilers: HashMap::new(),
             sfw_revealed_media: HashSet::new(),
             sfw_tile_rect: None,
+            #[cfg(test)]
+            select_text_translate_rect: None,
             #[cfg(test)]
             cloud_tile_rects: Vec::new(),
             sponsored: SponsoredController::new(SponsoredConfig::default()),
@@ -5858,6 +5887,7 @@ impl TelegramSession {
             self.folder_editor_open = false;
             self.folder_delete_confirm = None;
             self.message_details = None;
+            self.select_text = None;
             self.reminder = None;
             self.clear_screenshot_state();
             self.reset_voice();
@@ -10284,6 +10314,7 @@ impl TelegramSession {
                     self.clear_participation();
                     self.close_scheduled_queue();
                     self.message_details = None;
+                    self.select_text = None;
                     self.reminder = None;
                     self.clear_screenshot_state();
                     self.reset_voice();
@@ -10873,6 +10904,9 @@ impl TelegramSession {
                 result,
             } => {
                 self.on_message_translated(chat_id, message_id, &lang, seq, result);
+            }
+            TgEvent::TextTranslated { seq, result } => {
+                self.on_text_translated(seq, result);
             }
             TgEvent::ChatReadInbox {
                 chat_id,
@@ -20014,6 +20048,188 @@ impl TelegramSession {
             .retain(|k| k.0 != chat_id || k.1 != message_id);
         self.pending_translate
             .retain(|k, _| k.0 != chat_id || k.1 != message_id);
+        self.close_select_text_for(chat_id, message_id);
+    }
+    /// Open the "Select text" popup for `(chat_id, message_id)`, snapshotting the plain
+    /// message body (no entities). Opening a new popup replaces the old one; the old
+    /// in-flight reply is then rejected by the seq guard (the new state starts with
+    /// `result == None` and `seq == 0`).
+    fn open_select_text(&mut self, chat_id: i64, message_id: i64) {
+        let text = self
+            .state
+            .messages
+            .get(&chat_id)
+            .and_then(|bucket| bucket.get(&message_id))
+            .map(|m| m.text.clone())
+            .unwrap_or_default();
+        // `seq` starts at the current session-wide counter; the counter itself is never
+        // advanced or reset here, only by a request.
+        self.select_text = Some(SelectTextState {
+            chat_id,
+            message_id,
+            text,
+            result: SelectResult::None,
+            seq: self.select_text_seq,
+        });
+    }
+    /// Close the select-text popup when it targets `(chat_id, message_id)`. Hooked where
+    /// translation traces are dropped (message edited/deleted) so a stale popup never
+    /// lingers. No-op when the popup targets another message or is closed.
+    fn close_select_text_for(&mut self, chat_id: i64, message_id: i64) {
+        if self
+            .select_text
+            .as_ref()
+            .is_some_and(|s| s.chat_id == chat_id && s.message_id == message_id)
+        {
+            self.select_text = None;
+        }
+    }
+    /// Send a select-text `translateText` request. Bumps the session-wide counter and stores
+    /// its value in the popup's `seq`, marks the result Pending, and ships the requested
+    /// substring (or whole text) to TDLib. The `@extra` carries only the seq; the substring
+    /// is part of the request payload. The target chat/message id come from the popup state.
+    fn request_text_translation(&mut self, snippet: String) {
+        let Some(state) = self.select_text.as_mut() else {
+            return;
+        };
+        self.select_text_seq += 1;
+        state.seq = self.select_text_seq;
+        state.result = SelectResult::Pending;
+        let seq = state.seq;
+        let lang = self.language_prefs.translate_to.clone();
+        let extra = build_text_translate_extra(seq);
+        let req = serde_json::json!({
+            "@type": "translateText",
+            "text": {"@type": "formattedText", "text": snippet, "entities": []},
+            "to_language_code": lang,
+            "tone": "",
+            "@extra": extra,
+        })
+        .to_string();
+        self.client.send(req);
+    }
+    /// Apply a select-text `translateText` reply. Accepted only while a popup is open, its
+    /// result is Pending, and the reply's `seq` matches the in-flight request's `seq`;
+    /// otherwise it is dropped (a stale reply from a superseded request, or after the popup
+    /// was closed/replaced).
+    fn on_text_translated(&mut self, seq: u64, result: Result<String, String>) {
+        let Some(state) = self.select_text.as_mut() else {
+            return;
+        };
+        if !matches!(state.result, SelectResult::Pending) || state.seq != seq {
+            return;
+        }
+        state.result = match result {
+            Ok(text) => SelectResult::Done(text),
+            Err(_) => SelectResult::Failed,
+        };
+    }
+    /// Render the "Select text" popup window, if open. The body is a read-only, selectable
+    /// text box over the snapshot; "Translate"/"Copy" act on the selected character range
+    /// (or the whole text when nothing/whitespace is selected), and the result area shows
+    /// Pending / Done / Failed states. Theme colors only; no per-frame repaint requested.
+    fn select_text_ui(&mut self, ctx: &egui::Context) {
+        let Some(state) = self.select_text.as_ref() else {
+            return;
+        };
+        let chat_id = state.chat_id;
+        let message_id = state.message_id;
+        let snapshot = state.text.clone();
+        let result = state.result.clone();
+        let lang = self.language_prefs.translate_to.clone();
+        let body_id = egui::Id::new(("select-text-body", chat_id, message_id));
+
+        let mut open = true;
+        let mut esc_close = false;
+        let mut action: Option<SelectTextAction> = None;
+        egui::Window::new("Select text")
+            .open(&mut open)
+            .resizable(true)
+            .default_width(420.0)
+            .constrain_to(ctx.content_rect())
+            .show(ctx, |ui| {
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    esc_close = true;
+                }
+                // Read-only, selectable body: an immutable `&str` buffer keeps selection
+                // working while disabling editing.
+                let mut body = snapshot.as_str();
+                let out = egui::TextEdit::multiline(&mut body)
+                    .id(body_id)
+                    .interactive(true)
+                    .desired_rows(6)
+                    .desired_width(f32::INFINITY)
+                    .show(ui);
+                // Read the selection from the stored state (never from `cursor_range`,
+                // which is `None` whenever the body does not hold focus - e.g. the frame the
+                // user clicks "Translate"). The stored state retains the last selection even
+                // after focus moves to a button, so a re-click still uses the same range.
+                let sel = out
+                    .state
+                    .cursor
+                    .char_range()
+                    .or(out.cursor_range)
+                    .map(|r| r.as_sorted_char_range());
+                let (a, b) = sel.map(|r| (r.start, r.end)).unwrap_or((0, 0));
+                let slice = || selection_or_whole(&snapshot, a, b).to_string();
+                ui.horizontal(|ui| {
+                    let resp = ui.button("Translate");
+                    if resp.clicked() {
+                        action = Some(SelectTextAction::Translate(slice()));
+                    }
+                    #[cfg(test)]
+                    {
+                        self.select_text_translate_rect = Some(resp.rect);
+                    }
+                    if ui.button("Copy").clicked() {
+                        action = Some(SelectTextAction::Copy(slice()));
+                    }
+                });
+                match &result {
+                    SelectResult::None => {}
+                    SelectResult::Pending => {
+                        ui.label(egui::RichText::new("Translating...").weak());
+                    }
+                    SelectResult::Done(t) => {
+                        let mut tb = t.as_str();
+                        ui.add(
+                            egui::TextEdit::multiline(&mut tb)
+                                .interactive(true)
+                                .desired_rows(4)
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!("Translated to {lang}"))
+                                .weak()
+                                .size(12.0),
+                        );
+                        if ui.button("Copy translation").clicked() {
+                            action = Some(SelectTextAction::CopyTranslation(t.clone()));
+                        }
+                    }
+                    SelectResult::Failed => {
+                        ui.label(egui::RichText::new("Translation unavailable").weak());
+                        if ui.button("Retry").clicked() {
+                            action = Some(SelectTextAction::Translate(slice()));
+                        }
+                    }
+                }
+            });
+        if !open || esc_close {
+            self.select_text = None;
+        }
+        match action {
+            Some(SelectTextAction::Translate(snippet)) => {
+                self.request_text_translation(snippet);
+            }
+            Some(SelectTextAction::Copy(snippet)) => {
+                ctx.copy_text(snippet);
+            }
+            Some(SelectTextAction::CopyTranslation(t)) => {
+                ctx.copy_text(t);
+            }
+            None => {}
+        }
     }
     /// Render the under-bubble translation affordance line. Draws nothing when there is no
     /// translation state for this message+language; Pending shows "Translating...", a
@@ -21109,6 +21325,7 @@ impl TelegramSession {
             self.chat_settings = None;
             self.chat_filters_seeded = None;
             self.message_details = None;
+            self.select_text = None;
             self.reminder = None;
             self.clear_screenshot_state();
             self.reset_voice();
@@ -21585,6 +21802,7 @@ impl TelegramSession {
         self.chat_settings = None;
         self.chat_filters_seeded = None;
         self.message_details = None;
+        self.select_text = None;
         self.reminder = None;
         self.clear_screenshot_state();
         self.reset_voice();
@@ -27982,6 +28200,7 @@ impl TelegramSession {
         self.contact_profile_ui(ui.ctx(), chat_id, title);
         self.scheduled_queue_ui(ui.ctx());
         self.message_details_ui(ui.ctx());
+        self.select_text_ui(ui.ctx());
         // Auto-fetch this chat's small photo for the header (scoped to Ready/account).
         // SFW mode shows initials only, so skip the download.
         if !self.privacy().sfw_mode
@@ -31071,6 +31290,22 @@ impl TelegramSession {
                         }
                         _ => self.request_translation(m.chat_id, m.id, lang),
                     }
+                    ui.close();
+                }
+            }
+            MenuItemId::SelectText => {
+                // Open the "Select text" popup for a real message with a non-empty body.
+                // Hidden for a privacy-masked body (streamer phone masking) and for
+                // protected content (a read-only TextEdit still allows Ctrl+C, so a
+                // protected chat gets no popup at all). The copy gate is reused verbatim:
+                // protected content, secret chats, filter-hidden and SFW-concealed bodies
+                // also hide the item, exactly like "Copy text".
+                if copy_menu_available(m)
+                    && self.message_copy_allowed(m)
+                    && !self.body_masked(m)
+                    && ui.button("Select text").clicked()
+                {
+                    self.open_select_text(m.chat_id, m.id);
                     ui.close();
                 }
             }
@@ -46170,6 +46405,356 @@ mod tests {
             plain_text.contains("Translate"),
             "Translate must be offered when the body is not masked: {plain_text}"
         );
+    }
+    /// Render the "Select text" popup for one frame on `ctx`, feeding `events`. The popup
+    /// must already be open via `open_select_text`. A real screen rect, monotonically
+    /// advancing time, and the live egui `Context` are required so egui recognizes clicks.
+    fn render_select_text_frame(
+        session: &mut TelegramSession,
+        ctx: &egui::Context,
+        t: &mut f64,
+        events: Vec<egui::Event>,
+    ) {
+        *t += 1.0 / 60.0;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                time: Some(*t),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    session.select_text_ui(ui.ctx());
+                });
+            },
+        );
+    }
+    /// Seed a chat with the two realistic-id messages used by the cross-popup and
+    /// chat-switch tests (chat -1001234567890, messages 4194304000 and 4195352576), and
+    /// open it so a later chat switch is possible.
+    fn setup_select_text_identities(session: &mut TelegramSession, handle: &FakeClient) {
+        establish_identity(session, handle);
+        session.apply(private_chat(-1001234567890, 100));
+        session.apply(TgEvent::User {
+            user_id: 100,
+            info: UserInfo {
+                kind: UserKind::Regular,
+                name: "A".to_string(),
+                avatar: None,
+                username: None,
+                ..Default::default()
+            },
+        });
+        session.open_chat(-1001234567890);
+        session.apply(TgEvent::NewMessage(text_message(
+            4194304000,
+            -1001234567890,
+            false,
+            "first",
+        )));
+        session.apply(TgEvent::NewMessage(text_message(
+            4195352576,
+            -1001234567890,
+            false,
+            "second",
+        )));
+    }
+    /// "Select text" is offered for a normal message but hidden for protected content,
+    /// reusing the exact copy gate ("Copy text" is hidden there too).
+    #[test]
+    fn select_text_hidden_for_protected_content() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        let plain = text_message(11, 5, false, "world");
+        let plain_text = render_collected_text(&mut session, |s, ui| {
+            let mut action = None;
+            let mut save = None;
+            s.context_menu_items(ui, &plain, &mut action, &mut save, true);
+        });
+        assert!(
+            plain_text.contains("Select text"),
+            "Select text must be offered for a normal message: {plain_text}"
+        );
+        let mut protected = text_message(11, 5, false, "world");
+        protected.media_gate.protected_content = true;
+        let protected_text = render_collected_text(&mut session, |s, ui| {
+            let mut action = None;
+            let mut save = None;
+            s.context_menu_items(ui, &protected, &mut action, &mut save, true);
+        });
+        assert!(
+            !protected_text.contains("Select text"),
+            "Select text must be hidden for protected content: {protected_text}"
+        );
+    }
+    /// A privacy-masked body (streamer phone masking) hides the item; the same body without
+    /// a phone is not masked and the item is offered.
+    #[test]
+    fn select_text_hidden_for_masked_message() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        session.apply(TgEvent::NewMessage(text_message(
+            12,
+            5,
+            false,
+            "call +1 555 123 4567",
+        )));
+        let masked = text_message(12, 5, false, "call +1 555 123 4567");
+        std::sync::Arc::make_mut(&mut session.privacy).streamer_mode = true;
+        assert!(session.body_masked(&masked));
+        let masked_text = render_collected_text(&mut session, |s, ui| {
+            let mut action = None;
+            let mut save = None;
+            s.context_menu_items(ui, &masked, &mut action, &mut save, true);
+        });
+        assert!(
+            !masked_text.contains("Select text"),
+            "Select text must be hidden for a privacy-masked body: {masked_text}"
+        );
+        std::sync::Arc::make_mut(&mut session.privacy).streamer_mode = false;
+        let plain = text_message(12, 5, false, "call +1 555 123 4567");
+        assert!(!session.body_masked(&plain));
+        let plain_text = render_collected_text(&mut session, |s, ui| {
+            let mut action = None;
+            let mut save = None;
+            s.context_menu_items(ui, &plain, &mut action, &mut save, true);
+        });
+        assert!(
+            plain_text.contains("Select text"),
+            "Select text must be offered when the body is not masked: {plain_text}"
+        );
+    }
+    /// A "Translate" click ships only the selected substring (not the whole text) and from
+    /// the `fztx` lane (seq only in the `@extra`, never the substring).
+    #[test]
+    fn select_text_translate_sends_selection_only() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        // Message 11 has text "world"; open the popup over it.
+        session.open_select_text(5, 11);
+        let ctx = egui::Context::default();
+        let body_id = egui::Id::new(("select-text-body", 5, 11));
+        let mut t = 0.0;
+        // Select characters 0..3 ("wor") through the stored TextEdit state so the body never
+        // needs focus to report the selection.
+        let mut st =
+            egui::widgets::text_edit::TextEditState::load(&ctx, body_id).unwrap_or_default();
+        st.cursor
+            .set_char_range(Some(egui::text_selection::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(3),
+            )));
+        st.store(&ctx, body_id);
+        // Lay out the popup (twice, so the window settles) and record the Translate button
+        // rect for a deterministic click.
+        render_select_text_frame(&mut session, &ctx, &mut t, vec![]);
+        render_select_text_frame(&mut session, &ctx, &mut t, vec![]);
+        let pos = session
+            .select_text_translate_rect
+            .expect("the select-text popup must render a Translate button")
+            .center();
+        let click = |pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        // Press and release on separate frames, as egui requires for a real click.
+        render_select_text_frame(
+            &mut session,
+            &ctx,
+            &mut t,
+            vec![egui::Event::PointerMoved(pos), click(true)],
+        );
+        render_select_text_frame(&mut session, &ctx, &mut t, vec![click(false)]);
+        let bodies = handle.sent_bodies_of_type("translateText");
+        assert_eq!(bodies.len(), 1, "one translateText request must be sent");
+        let body = &bodies[0];
+        // Only the selected substring is shipped, as a formattedText with empty entities.
+        assert_eq!(body["text"]["text"], "wor");
+        assert_eq!(body["text"]["entities"].as_array().map(Vec::len), Some(0));
+        assert_eq!(body["tone"], "");
+        // The @extra is the exact fztx lane token carrying only the request seq.
+        let extra = body["@extra"].as_str().expect("an @extra must be present");
+        assert_eq!(
+            crate::telegram::translate::decode_text_translate_extra(extra),
+            Some(1)
+        );
+    }
+    /// With no selection (or a whitespace-only one) the popup translates the whole message
+    /// text, never an empty substring.
+    #[test]
+    fn select_text_empty_selection_translates_whole_text() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        session.open_select_text(5, 11); // text "world"
+        let ctx = egui::Context::default();
+        let mut t = 0.0;
+        render_select_text_frame(&mut session, &ctx, &mut t, vec![]);
+        render_select_text_frame(&mut session, &ctx, &mut t, vec![]);
+        let pos = session
+            .select_text_translate_rect
+            .expect("the select-text popup must render a Translate button")
+            .center();
+        let click = |pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        render_select_text_frame(
+            &mut session,
+            &ctx,
+            &mut t,
+            vec![egui::Event::PointerMoved(pos), click(true)],
+        );
+        render_select_text_frame(&mut session, &ctx, &mut t, vec![click(false)]);
+        let bodies = handle.sent_bodies_of_type("translateText");
+        assert_eq!(bodies.len(), 1, "one translateText request must be sent");
+        // No selection: the whole message text is the request payload.
+        assert_eq!(bodies[0]["text"]["text"], "world");
+    }
+    /// A reply whose `seq` no longer matches the in-flight request is dropped without
+    /// mutating a newer (or pending) result.
+    #[test]
+    fn select_text_stale_seq_reply_dropped() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        session.open_select_text(5, 11);
+        session.request_text_translation("world".to_string());
+        assert!(matches!(
+            session.select_text.as_ref().unwrap().result,
+            SelectResult::Pending
+        ));
+        assert_eq!(session.select_text.as_ref().unwrap().seq, 1);
+        // A stale seq is dropped: the result stays Pending and the seq is untouched.
+        session.apply(TgEvent::TextTranslated {
+            seq: 7,
+            result: Ok("stale".to_string()),
+        });
+        assert!(matches!(
+            session.select_text.as_ref().unwrap().result,
+            SelectResult::Pending
+        ));
+        assert_eq!(session.select_text.as_ref().unwrap().seq, 1);
+        // The matching seq lands and completes the request.
+        session.apply(TgEvent::TextTranslated {
+            seq: 1,
+            result: Ok("bonjour".to_string()),
+        });
+        assert_eq!(
+            session.select_text.as_ref().unwrap().result,
+            SelectResult::Done("bonjour".to_string())
+        );
+    }
+    /// Editing or deleting the popup's message closes the popup (wired into the same sites
+    /// that evict a message's translation traces).
+    #[test]
+    fn select_text_closes_on_edit_and_delete() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        session.open_select_text(5, 11);
+        assert!(session.select_text.is_some());
+        // An edit to the popup's message closes it.
+        session.apply(TgEvent::ContentUpdated {
+            chat_id: 5,
+            message_id: 11,
+            text: "edited".to_string(),
+            content_kind: ContentKind::Text,
+            plain_text: false,
+            media: None,
+            poll: None,
+            custom_emoji: Vec::new(),
+            entities: Vec::new(),
+        });
+        assert!(session.select_text.is_none());
+        // Reopen; deleting the message closes it too.
+        session.open_select_text(5, 11);
+        assert!(session.select_text.is_some());
+        session.apply(TgEvent::DeleteMessages {
+            chat_id: 5,
+            message_ids: vec![11],
+        });
+        assert!(session.select_text.is_none());
+    }
+    /// A reply to a superseded popup's request must never land in a newer popup. The
+    /// session-wide seq counter is monotonic, so a reply to popup A (seq 1) is dropped
+    /// while popup B (seq 2) is pending, and only B's own reply (seq 2) completes it.
+    #[test]
+    fn select_text_reply_from_previous_popup_is_dropped() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_select_text_identities(&mut session, &handle);
+        // Popup A on the first message; request -> session seq 1, popup A seq 1, Pending.
+        session.open_select_text(-1001234567890, 4194304000);
+        session.request_text_translation("first".to_string());
+        // Popup B replaces A; request -> session seq 2, popup B seq 2, Pending.
+        session.open_select_text(-1001234567890, 4195352576);
+        session.request_text_translation("second".to_string());
+        assert!(matches!(
+            session.select_text.as_ref().unwrap().result,
+            SelectResult::Pending
+        ));
+        // A's late reply (seq 1) must not land in B (seq 2): B stays Pending.
+        session.apply(TgEvent::TextTranslated {
+            seq: 1,
+            result: Ok("premiere".to_string()),
+        });
+        assert!(
+            matches!(
+                session.select_text.as_ref().unwrap().result,
+                SelectResult::Pending
+            ),
+            "a reply to the superseded popup must be dropped, not shown in B"
+        );
+        // B's matching reply (seq 2) completes popup B.
+        session.apply(TgEvent::TextTranslated {
+            seq: 2,
+            result: Ok("deuxieme".to_string()),
+        });
+        assert_eq!(
+            session.select_text.as_ref().unwrap().result,
+            SelectResult::Done("deuxieme".to_string())
+        );
+        // The two requests used monotonic seqs 1 then 2 on the `fztx` lane.
+        let extras: Vec<String> = handle
+            .sent_bodies_of_type("translateText")
+            .iter()
+            .map(|v| v["@extra"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(extras, vec!["fztx:1", "fztx:2"]);
+    }
+    /// Switching to another chat clears the select-text popup alongside `message_details`.
+    #[test]
+    fn select_text_cleared_on_chat_switch() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_select_text_identities(&mut session, &handle);
+        session.open_select_text(-1001234567890, 4194304000);
+        assert!(session.select_text.is_some());
+        // Switching to another chat clears the popup (and message_details).
+        session.apply(private_chat(5, 5));
+        session.open_chat(5);
+        assert!(session.select_text.is_none());
+        assert!(session.message_details.is_none());
     }
     #[test]
     fn edit_error_keeps_input_and_does_not_misreport_success() {

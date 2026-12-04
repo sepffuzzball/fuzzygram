@@ -32,11 +32,12 @@ pub enum MenuItemId {
     Select,
     Details,
     Translate,
+    SelectText,
 }
 
 impl MenuItemId {
     /// All arrangeable items, in default order.
-    pub const ALL: [MenuItemId; 13] = [
+    pub const ALL: [MenuItemId; 14] = [
         MenuItemId::Reply,
         MenuItemId::React,
         MenuItemId::CopyText,
@@ -50,6 +51,7 @@ impl MenuItemId {
         MenuItemId::Select,
         MenuItemId::Details,
         MenuItemId::Translate,
+        MenuItemId::SelectText,
     ];
 
     /// The stable string id used for persistence (never changes).
@@ -69,6 +71,7 @@ impl MenuItemId {
             MenuItemId::Select => "select",
             MenuItemId::Details => "details",
             MenuItemId::Translate => "translate",
+            MenuItemId::SelectText => "select_text",
         }
     }
 
@@ -95,15 +98,17 @@ impl MenuItemId {
             MenuItemId::Select => "Select",
             MenuItemId::Details => "Message details",
             MenuItemId::Translate => "Translate",
+            MenuItemId::SelectText => "Select text",
         }
     }
 }
 
 /// The default (shipped) order of the arrangeable items. Reproduces the historical
-/// context-menu order exactly, with the newer `Translate` item appended (existing
-/// persisted orders that lack it get it appended by [`ordered_ids`]).
+/// context-menu order exactly, with the newer `Translate` and `Select text` items
+/// appended (existing persisted orders that lack them get them appended by
+/// [`ordered_ids`]).
 #[must_use]
-pub const fn default_order() -> [MenuItemId; 13] {
+pub const fn default_order() -> [MenuItemId; 14] {
     MenuItemId::ALL
 }
 
@@ -202,6 +207,7 @@ mod tests {
                 "select",
                 "details",
                 "translate",
+                "select_text",
             ]
         );
     }
@@ -262,6 +268,7 @@ mod tests {
                 MenuItemId::RemindMe,
                 MenuItemId::Select,
                 MenuItemId::Translate,
+                MenuItemId::SelectText,
             ]
         );
     }
@@ -325,9 +332,10 @@ mod tests {
         );
     }
 
-    /// A persisted order written before `translate` existed must still include the
-    /// new item: `ordered_ids`/`effective_order` append missing items (visible by
-    /// default), so an old saved order never silently drops the new affordance.
+    /// A persisted order written before `translate`/`select_text` existed must still
+    /// include the new items: `ordered_ids`/`effective_order` append missing items
+    /// (visible by default), so an old saved order never silently drops the new
+    /// affordances.
     #[test]
     fn effective_order_includes_translate_for_old_saved_order() {
         let prefs = prefs_with_menu(vec![MenuItemPref {
@@ -337,8 +345,25 @@ mod tests {
         let eff = effective_order(&prefs);
         assert!(eff.contains(&MenuItemId::Reply));
         assert!(eff.contains(&MenuItemId::Translate));
-        // The new item is appended after the historical default-order items.
-        assert_eq!(*eff.last().unwrap(), MenuItemId::Translate);
+        // The new items are appended after the historical default-order items.
+        assert_eq!(*eff.last().unwrap(), MenuItemId::SelectText);
         assert!(ordered_ids(&prefs).contains(&MenuItemId::Translate));
+        assert!(ordered_ids(&prefs).contains(&MenuItemId::SelectText));
+    }
+
+    /// A persisted order written before `select_text` existed must still include the
+    /// new item: the append path adds it (visible by default), so an old saved order
+    /// never silently drops the select-text affordance.
+    #[test]
+    fn effective_order_includes_select_text_for_old_saved_order() {
+        let prefs = prefs_with_menu(vec![MenuItemPref {
+            id: "reply".to_string(),
+            visible: true,
+        }]);
+        let eff = effective_order(&prefs);
+        assert!(eff.contains(&MenuItemId::SelectText));
+        // The new item is appended after the historical default-order items.
+        assert_eq!(*eff.last().unwrap(), MenuItemId::SelectText);
+        assert!(ordered_ids(&prefs).contains(&MenuItemId::SelectText));
     }
 }

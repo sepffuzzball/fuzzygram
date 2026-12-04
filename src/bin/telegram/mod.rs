@@ -255,6 +255,7 @@ pub mod scroll_memory;
 pub mod search;
 /// Secret chats: create, accept/decline, key fingerprint, self-destruct timer, close/delete.
 pub mod secret_chats;
+pub mod select_text;
 mod send_modes;
 pub mod session;
 /// Settings presets + credential-free JSON import/export of settings snapshots.
