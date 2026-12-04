@@ -21,7 +21,7 @@ Fuzzygram. Do not count an upstream implementation or a local mock as verified.
 | `COMPOSE` | 13 | Composer, shortcuts, and send options |
 | `MENU` | 11 | Menus and contextual actions |
 | `MEDIA` | 14 | [Per-ID media checklist](media-parity.md) |
-| `TRANS` | 11 | Translation and transcription; terms and consent review before integrations |
+| `TRANS` | 11 | Translation and transcription (Telegram-only, no external providers) plus local Chinese conversion; see "Translation and transcription" |
 | `NET` | 9 | Network, proxy and diagnostics |
 | `ACCT` | 2 | Account-related behavior |
 | `ADMIN` | 4 | Group and channel administration |
@@ -62,6 +62,34 @@ acceptance scenario against a reference client (see the
 - **Screenshots:** a selection-bar "Screenshot" of selected messages, cropped,
   Save as PNG or Copy image; blocked in secret/protected chats, for hidden
   messages, and when the selection is off screen.
+
+## Translation and transcription
+
+The following `TRANS`-family behaviors are implemented on `main` and are
+user-facing. They remain **unverified** until covered by an acceptance scenario
+against a reference client (see the [desktop checklist](desktop-parity.md)).
+Translation is Telegram-only (TDLib `translateText`/`translateMessageText`);
+there are no external providers. Translate, the per-chat translate toggle,
+draft translate, and Transcribe are hidden in secret chats; OpenCC conversion
+is allowed there because it runs locally on the device.
+
+- **Message translation (T0):** a Translate context-menu item that replaces the
+  message body with the TDLib translation and offers "Show original" (in-app
+  only, never sent). Hidden in secret chats.
+- **Select text (T1):** a popup where part of a message can be selected and
+  translated (or copied), showing the translated selection in the popup. Hidden
+  in secret chats.
+- **Per-chat translate (T2):** a per-chat translate toggle, an
+  `isTranslatable` notice, and automatic translation capped at 4 requests per
+  frame. Hidden in secret chats.
+- **Draft translation (T3):** composer-draft translation with Undo, plus a
+  "Translate my drafts to" setting. Hidden in secret chats.
+- **Transcription (T4):** Premium-only `recognizeSpeech` for voice and video
+  notes; existing transcripts are shown to all users. Hidden in secret chats.
+- **Chinese conversion (T5):** OpenCC conversion for messages and drafts via the
+  system `opencc` binary, with a `FUZZYGRAM_OPENCC` override; hidden when the
+  binary is missing. Allowed in secret chats. When both a translation and a
+  conversion are done, the translation wins the message body.
 
 ## Calls, stories, media notes, and chat export
 

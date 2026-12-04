@@ -687,3 +687,57 @@ cargo test --locked --features desktop badge
 cargo test --locked --features desktop launcher
 cargo test --locked --features desktop tray
 ```
+
+## Translation and language tools
+
+Manual, account-backed checks for T0-T5. Record the Fuzzygram build, TDLib
+revision, Telegram Desktop version, OS and session type, and the observed result.
+For T5 use phrase pairs that clearly differ between simplified and traditional
+Chinese.
+
+- **T0 message translation:** right-click a message and choose **Translate**.
+  Confirm the body is replaced with the target language and a "Show original"
+  toggle appears; confirm toggling it restores the source. Confirm the item is
+  hidden in a secret chat, and that Settings > Language (`telegram_language`)
+  controls the default target language.
+- **T1 select text:** open the Select text popup, select a fragment of the
+  message, and choose **Translate**. Confirm the translated selection is shown
+  in the popup with a "Translated to <code>" label, and that **Copy** copies the
+  same range. Confirm the popup is hidden in a secret chat.
+- **T2 per-chat translate:** toggle the per-chat translate control, confirm the
+  `isTranslatable` notice, and confirm automatic translation is capped (no more
+  than 4 auto requests per frame). Confirm the toggle is hidden in a secret
+  chat and that a failed/pending request never overrides the bubble.
+- **T3 draft translate:** on a non-empty composer draft, open the **Aa** menu
+  and use **Translate draft to <code>**. Confirm the draft is replaced, a
+  "Translated to <code>" line with **Undo** appears, and that **Undo** restores
+  the exact original text. Confirm the item is hidden in a secret chat.
+- **T4 transcription:** on a voice/video note, confirm **Transcribe** is offered
+  only for a Premium account (hidden otherwise), that the request is withheld in
+  a secret chat, and that a failed result offers **Retry**. Confirm a completed
+  transcript is shown to everyone with a Hide transcript / Show transcript
+  toggle. In streamer mode confirm a phone number in the transcript is masked.
+- **T5 Chinese conversion:** with the `opencc` binary available, right-click a
+  CJK message and choose **Convert Chinese**; confirm the body is replaced and a
+  "Show original" toggle appears, and that the result is not shown when a T0
+  body translation is on display (the translation wins). On the composer, use
+  the **Aa** menu's **Convert draft (<id>)** item; confirm the draft is replaced
+  and **Undo** restores it. Confirm conversion is offered in a secret chat, and
+  that a failure shows a "Conversion unavailable" line with **Retry**. With
+  `opencc` missing, confirm the Convert Chinese item is hidden and Settings >
+  Language shows a weak "opencc not found" note.
+
+### Automated filters
+
+The T0-T5 batch is covered by these automated test filters (each run
+separately):
+
+```bash
+cargo test --locked --features desktop translat
+cargo test --locked --features desktop select_text
+cargo test --locked --features desktop draft_
+cargo test --locked --features desktop transcribe
+cargo test --locked --features desktop speech
+cargo test --locked --features desktop opencc
+cargo test --locked --features desktop convert_
+```

@@ -207,6 +207,36 @@ user-facing:
   server-side scheduled message / the session.
 - Shortcuts cover only the formatting actions and Ctrl+1..3.
 
+## Shipped: translation and language tools
+
+Translation and language tools are implemented on `main` and are user-facing.
+Translation is Telegram-only, running through TDLib
+`translateMessageText`/`translateText` (no external providers). Chinese
+conversion runs locally through the system `opencc` binary (honoring the
+`FUZZYGRAM_OPENCC` override) and is hidden when the binary is missing. The
+phases T0-T5 are shipped:
+
+- **Message translation (T0):** a Translate context-menu item that replaces the
+  message body with the TDLib translation and offers "Show original" (in-app
+  only, never sent). The target language default is set under Settings >
+  Language (`telegram_language`).
+- **Select text (T1):** a popup where part of a message can be selected and
+  translated (or copied), showing the translated selection in the popup. Hidden
+  in secret chats.
+- **Per-chat translate (T2):** a per-chat translate toggle, an
+  `isTranslatable` notice, and automatic translation capped at 4 requests per
+  frame.
+- **Draft translation (T3):** composer-draft translation with Undo, plus a
+  "Translate my drafts to" setting.
+- **Transcription (T4):** Premium-only `recognizeSpeech` for voice and video
+  notes; existing transcripts are shown to all users.
+- **Chinese conversion (T5):** OpenCC conversion for messages and drafts via the
+  system `opencc` binary, with a `FUZZYGRAM_OPENCC` override; hidden when the
+  binary is missing.
+
+Commit ids: T0 `92ce856`, T1 `4adf7b7`, T2 `1534326`, T3 `fb04a30`,
+T4 `70bfaf3`, T5 `dca5c5f`.
+
 ## Shipped: calls, stories, media notes, and chat export
 
 Calls carry signalling through TDLib and media through the NTgCalls WebRTC

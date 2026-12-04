@@ -146,6 +146,25 @@ LauncherEntry taskbar badge and the tray icon/tooltip; the setting off clears al
 three. The above notifications and tray/dock scenarios are now to be verified
 against the reference client.
 
+### Translation and language tools
+
+Translation and language tools are implemented on `main` and are user-facing.
+Message translation (T0) adds a Translate context-menu item with a "Show
+original" toggle (in-app only, never sent); T1 adds a Select text popup where a
+selected fragment can be translated (or copied) with the translated selection
+shown in the popup, hidden in secret chats; T2 adds
+a per-chat translate toggle with an `isTranslatable` notice and automatic
+translation capped at 4 requests per frame; T3 adds composer-draft translation
+with Undo and a "Translate my drafts to" setting; T4 adds Premium-only
+transcription of voice and video notes; T5 adds OpenCC Chinese conversion for
+messages and drafts. Translation is Telegram-only (TDLib
+`translateText`/`translateMessageText`; no external providers). Translate, the
+per-chat toggle, draft translate, and Transcribe are hidden in secret chats;
+transcription requires Premium; OpenCC conversion is allowed in secret chats
+(it runs locally) and is hidden when the `opencc` binary is missing; when both a
+translation and a conversion are available the translation wins the message
+body. These scenarios are to be verified against the reference client.
+
 Record each capability as **unverified**, **implemented**, **verified**, or
 **blocked** with a reason. For verification, record the build and platform,
 scenario, result, and any known difference from the reference client. Distinguish
