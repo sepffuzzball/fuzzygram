@@ -8,7 +8,7 @@ Fuzzygram. Do not count an upstream implementation or a local mock as verified.
 
 | Family | Upstream rows | Fuzzygram acceptance track |
 | --- | ---: | --- |
-| `PLAT` | 12 | Platform builds, packaging, updates and release checks |
+| `PLAT` | 12 | Platform builds, packaging, updates and release checks; the installers and release flow are committed, unverified until a real release run |
 | `BRAND` | 7 | Fuzzygram identity, app IDs, disclosures and notices |
 | `CORE` | 13 | Settings, persistence, localization, configuration and quality checks |
 | `GHOST` | 12 | Terms review; prohibited suppression is deferred, unrelated behaviors reviewed separately |
@@ -139,5 +139,28 @@ against a reference client (see the [desktop checklist](desktop-parity.md)).
 - **Unread badge:** a mute-aware count (unmuted chats only) in the window title,
   the Unity LauncherEntry taskbar badge and the tray icon/tooltip; turning the
   setting off clears all three.
+
+## Platform builds and release checks
+
+The following `PLAT`-family behavior is implemented on `main` and is user-facing
+for the installers. It remains **unverified** until a real release run confirms
+an installed-package launch and self-check on each platform (see
+[releasing.md](releasing.md)).
+
+- **Installers:** a Debian `.deb`, an Arch `.pkg.tar.zst`, and a Windows Inno
+  Setup installer are built from the committed `packaging/` scripts (staged
+  layouts, pinned TDLib / NTgCalls / LGPL FFmpeg, ELF and PE dependency checks).
+  macOS is not built.
+- **Release flow:** `.github/workflows/release.yml` builds TDLib (cached), the
+  app and the three installers, smoke-tests each installed package with
+  `fuzzygram --self-check`, and publishes a GitHub Release on a `v*` tag. A
+  manual dispatch runs the same builds without publishing.
+- **Update check:** an in-app daily check against GitHub Releases via the system
+  `curl` (Settings > Advanced, Check now, dismissible notice;
+  `FUZZYGRAM_DISABLE_UPDATE_CHECK` disables it). Unverified against a published
+  release.
+- **Credential handling:** build-time API credentials are baked in via
+  `FUZZYGRAM_BUILD_API_ID` / `FUZZYGRAM_BUILD_API_HASH`, so the installed
+  packages need no sign-in fields.
 
 [matrix]: https://github.com/eltavine/SereinGram/blob/f4c2cfe2af865c08f8f4e6e82d282ca0b65a3c12/docs/serein/features.md

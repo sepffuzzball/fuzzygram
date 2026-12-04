@@ -64,11 +64,18 @@ Telegram Desktop, and accessible only to the current user. Don't commit
 credentials, session files, or the local database key. Reuse the same key to
 verify session restoration.
 
-The connected command needs `FUZZYGRAM_API_ID` (positive signed 32-bit
-integer), `FUZZYGRAM_API_HASH`, and `FUZZYGRAM_TDLIB_DB_KEY` (nonempty secret
-text), from the launching process's environment. If not provided as CLI
-options, it takes the native library path from `FUZZYGRAM_TDLIB` and the
-session directory from `FUZZYGRAM_SESSION_DIR`.
+The connected command normally needs no inputs. With no flags or environment
+variables it uses baked-in defaults: a bundled `libtdjson` next to the
+executable, the per-user data directory for the session, and the API credentials
+compiled in at build time. `FUZZYGRAM_API_ID` must be a positive signed 32-bit
+integer and `FUZZYGRAM_API_HASH` the matching hash; they are required only when
+the build did not compile them in. `FUZZYGRAM_TDLIB_DB_KEY` is required only when
+the session already holds a database but no key file: the key comes from that
+variable first, else a `tdlib_db_key` file in the session directory, else - when
+no database exists - a random key is generated and saved there on first run. The
+native library path is taken from `--tdlib` or `FUZZYGRAM_TDLIB`, and the session
+directory from `--session-dir` or `FUZZYGRAM_SESSION_DIR`; otherwise the bundled
+library and the per-user data directory are used.
 
 The native database key is separate from the Telegram API hash and any
 account password. Use a separate, high-entropy key for the local session.

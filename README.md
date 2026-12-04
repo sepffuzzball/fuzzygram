@@ -35,12 +35,43 @@ or sticker, at the root or in a folder.
 Resend is available in regular private chats and rechecks the original message
 before sending. If a source is definitively unavailable, the client can check
 another saved source without removing the library entry. Live saving, preview,
-and resend still need account testing. Installers are not available yet.
+and resend still need account testing. Installers are now available (see
+[Install](#install)).
 
 The catalog persists nested GIF and sticker folders, memberships in multiple
 folders, and ordered local sticker packs made from several Telegram packs.
 Hiding a sticker in an original pack is a local preference; it doesn't remove
 the sticker from a curated pack or change the original pack on Telegram.
+
+## Install
+
+Prebuilt packages are published on the
+[GitHub Releases page](https://github.com/sepffuzzball/fuzzygram/releases) for
+each `v*` tag. The release workflow builds TDLib (cached), the app, and the
+Arch, Debian and Windows installers from the packaging scripts in `packaging/`,
+then smoke-tests each **installed** package with `fuzzygram --self-check`. See
+[releasing.md](docs/releasing.md) for the release process.
+
+- **Debian / Ubuntu:** download `fuzzygram_<version>_amd64.deb` and install with
+  `sudo apt install ./fuzzygram_<version>_amd64.deb`. The package depends on
+  FFmpeg and the other runtime libraries that `apt` pulls in automatically. To
+  upgrade, install the newer `.deb` the same way.
+- **Arch Linux:** download `fuzzygram-<version>-1-x86_64.pkg.tar.zst` and install
+  with `sudo pacman -U fuzzygram-<version>-1-x86_64.pkg.tar.zst`. Upgrade in
+  place with `pacman -U` on the new package; the package manager keeps the rest
+  of the system consistent.
+- **Windows:** run `fuzzygram-<version>-windows-x64-setup.exe`. The installer
+  places TDLib, NTgCalls and FFmpeg next to the application. Windows SmartScreen
+  may warn that the app and the installer are unsigned (choose "More info" then
+  "Run anyway"); Fuzzygram is not code-signed yet.
+- **macOS:** not yet available (see [Distribution](docs/roadmap.md)).
+
+On an installed package, running `fuzzygram` with no arguments connects to
+Telegram using built-in defaults (see
+[Try the Telegram developer preview](#try-the-telegram-developer-preview)). The
+app checks GitHub Releases for a newer version once a day and shows a notice;
+turn the check off under Settings > Advanced, or set
+`FUZZYGRAM_DISABLE_UPDATE_CHECK` to a non-empty value.
 
 ## Try the organizer
 
@@ -60,14 +91,42 @@ See the [local organizer smoke test](docs/local-organizer.md) for workflows.
 ## Try the Telegram developer preview
 
 Build the pinned TDLib library and configure a dedicated test session using
-the [native setup guide](docs/tdlib-testing.md). The absolute paths below are
-placeholders:
+the [native setup guide](docs/tdlib-testing.md). With no arguments the app
+connects to Telegram using built-in defaults: it loads a bundled `libtdjson`
+found next to the executable (or the documented sibling locations), uses the
+per-user data directory (below) for the session, and uses the API credentials
+compiled in at build time (release builds include them). To point the app at a
+specific TDLib and test session instead of the defaults, pass `--telegram` and
+override them with the flags or environment variables below (the paths are
+placeholders):
 
 ```bash
 cargo run --locked --features desktop --bin fuzzygram -- \
   --telegram --tdlib /absolute/path/to/libtdjson.so \
   --session-dir /absolute/path/to/test-session
 ```
+
+The environment overrides are `FUZZYGRAM_TDLIB`, `FUZZYGRAM_SESSION_DIR`,
+`FUZZYGRAM_API_ID`, `FUZZYGRAM_API_HASH`, and `FUZZYGRAM_TDLIB_DB_KEY` (see
+[tdlib-testing.md](docs/tdlib-testing.md)); the command-line flags `--tdlib` and
+`--session-dir` take precedence over the corresponding variables and both
+require `--telegram`. No CLI or environment value is required for a normal run.
+
+The per-user data directory is used when no session directory is given: on
+Linux `$XDG_DATA_HOME/fuzzygram` (falling back to
+`$HOME/.local/share/fuzzygram`), on macOS
+`$HOME/Library/Application Support/Fuzzygram`, and on Windows
+`%APPDATA%\Fuzzygram`.
+
+The TDLib local database key comes from `FUZZYGRAM_TDLIB_DB_KEY` when it is set,
+else from a `tdlib_db_key` file in the session directory, else - when the session
+directory holds no existing database (no `tdlib/`, `accounts/`, or
+`accounts.json`) - a random key is generated and saved there on first run. If a
+database already exists but there is no key file, the app stops and asks you to
+set `FUZZYGRAM_TDLIB_DB_KEY`. Sessions created before this change used a
+user-supplied key through the environment variable, so keep setting
+`FUZZYGRAM_TDLIB_DB_KEY` for them, or write that key into the `tdlib_db_key`
+file.
 
 Open **Settings** to change the theme or adjust the entire interface from
 75% to 200%. Scaling applies to text, images, and controls together.
@@ -390,6 +449,18 @@ fn main() -> fuzzygram::Result<()> {
 
 Use `Catalog::open(path)` to persist the metadata, with a separate path for
 each account. The catalog does not download, play, or send the animation.
+
+## License
+
+Fuzzygram is dual-licensed under [MIT](LICENSE-MIT) or
+[Apache-2.0](LICENSE-APACHE), at your option.
+
+The release bundles or links third-party components (TDLib, NTgCalls, and on
+Windows FFmpeg). Their licenses and the committed source revisions are listed in
+[packaging/licenses/THIRD_PARTY_NOTICES.md](packaging/licenses/THIRD_PARTY_NOTICES.md).
+The corresponding license texts and notices are collected into each package by
+the packaging scripts (via `packaging/scripts/collect-licenses.sh`), so an
+installed build carries them alongside the binaries.
 
 See [the roadmap](docs/roadmap.md) for release milestones and platform priorities,
 and the [desktop](docs/desktop-parity.md) and [media](docs/media-parity.md)

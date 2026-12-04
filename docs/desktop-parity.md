@@ -175,4 +175,17 @@ to lint, test, and build on Windows, Arch Linux (in a container), Ubuntu, and
 macOS. It does not launch the desktop app or use a Telegram account. Use
 the [live test matrix](tdlib-testing.md) for transport verification.
 
+The [release workflow](../.github/workflows/release.yml) builds TDLib (cached)
+and the app, then the Debian, Arch and Windows installers from the committed
+`packaging/` scripts, on a `v*` tag or a manual dispatch. Three smoke jobs
+install each package and run `fuzzygram --self-check`, gating on
+`api_credentials: baked` only when the run is a tag. A `publish` job (tag only)
+requires exactly the three packages plus SHA256SUMS, creates a draft release,
+and un-drafts it only after all uploads succeed. A manual dispatch runs the
+same builds and smoke tests but does not publish. The app also runs a daily
+in-app update check against GitHub Releases via the system `curl` (Settings >
+Advanced toggle, Check now, dismissible notice;
+`FUZZYGRAM_DISABLE_UPDATE_CHECK` disables it); it does not download or install
+an update.
+
 [baseline]: https://github.com/telegramdesktop/tdesktop/releases/tag/v7.4.6

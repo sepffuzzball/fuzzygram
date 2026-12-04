@@ -124,10 +124,12 @@ open; the preview does not establish desktop parity.
    presentation mode, keyboard shortcuts, then chat, appearance, filtering,
    composer, network, and other enhancements. Verify each behavior and
    record incompatible or restricted items explicitly.
-5. **Distribution:** build and smoke-test a Windows installer and native
-   Arch package first. Then validate broader Linux packages (e.g. Flatpak,
-   `.deb`, `.rpm`) and a signed/notarized macOS app. Keep codec and native
-   dependency tests in platform CI.
+5. **Distribution:** the Windows installer, the native Arch package, and the
+   Debian `.deb` are built and smoke-tested by the CI release flow (see
+   "Shipped: builds and installers"). macOS release is deferred: it needs an
+   LGPL arm64 FFmpeg build and dylib path fixes, and Intel Macs have no NTgCalls
+   build. Flatpak and `.rpm` packaging, and code signing, are still open. Keep
+   codec and native dependency tests in platform CI.
 
 If upstream code is ported, review SereinGram's GPLv3-or-later terms,
 applicable exceptions, and third-party notices before distributing it. Using
@@ -307,6 +309,33 @@ in the window title, taskbar launcher and tray badge reflects only unmuted chats
 - **Inline reply capability:** used only where the daemon advertises
   `inline-reply` (KDE Plasma; SwayNC reported). Elsewhere Reply opens the chat
   with the composer focused.
+
+## Shipped: builds and installers
+
+The desktop binary now launches with no arguments using safe defaults, and the
+packaging scripts and a release flow are committed on `main`. B0-B3 shipped:
+
+- **B0 `5efc4a6`:** no-argument launch connecting to Telegram with built-in
+  defaults; per-platform data-directory defaults for the session; bundled
+  runtime lookup next to the executable; build-time API credentials via
+  `FUZZYGRAM_BUILD_API_ID` / `FUZZYGRAM_BUILD_API_HASH`; and a generated
+  `tdlib_db_key` file on first run when no key is supplied.
+- **B1 `0725194`:** a daily update check against GitHub Releases via the system
+  `curl`, with a Settings > Advanced toggle, a Check now action and a
+  dismissible notice; a non-empty `FUZZYGRAM_DISABLE_UPDATE_CHECK` disables it.
+- **B2a `88d2fac`:** MIT OR Apache-2.0 dual licensing, and the hidden
+  `--export-icons` / `--self-check` modes used by packaging.
+- **B2b `68b7145`:** committed `packaging/` scripts and staged layouts (Debian,
+  Arch, Windows Inno Setup) with pinned TDLib, NTgCalls and LGPL FFmpeg
+  downloads, license collection, and ELF / PE dependency checks.
+- **B3 `e68aa63`:** `.github/workflows/release.yml` - the release workflow that
+  builds TDLib (cached), the app and the Arch / Debian / Windows installers,
+  smoke-tests each installed package with `fuzzygram --self-check`, and
+  publishes a GitHub Release on a `v*` tag. See
+  [releasing.md](releasing.md) for the process and limits.
+
+The Windows installer is unsigned (Windows SmartScreen warns). macOS is not
+built yet; see the Distribution item in the milestones above.
 
 [desktop]: https://github.com/telegramdesktop/tdesktop/releases/tag/v7.4.6
 [desktop-deps]: https://github.com/telegramdesktop/tdesktop/blob/v7.4.6/.gitmodules
