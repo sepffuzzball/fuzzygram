@@ -114,11 +114,30 @@ enum Mode {
     },
     /// Usage explicitly requested via `--help`/`-h`.
     Help,
+    /// Hidden packaging/release mode: write the app icon set to DIR and exit.
+    ExportIcons(PathBuf),
+    /// Hidden packaging/release mode: write a runtime self-check report to REPORT.
+    SelfCheck(PathBuf),
 }
 
 fn parse_args(args: &[String]) -> Result<Mode, String> {
     if matches!(args, [arg] if arg == "--help" || arg == "-h") {
         return Ok(Mode::Help);
+    }
+    // Hidden packaging/release modes: exactly one value argument and no other
+    // flags may be combined; anything else (missing value, an extra flag before or
+    // after) is an error. These run before eframe/TDLib, so `--help` still wins.
+    if args.first().map(String::as_str) == Some("--export-icons") {
+        return match args {
+            [_, value] => Ok(Mode::ExportIcons(PathBuf::from(value))),
+            _ => Err("--export-icons takes exactly one DIR and no other flags".to_string()),
+        };
+    }
+    if args.first().map(String::as_str) == Some("--self-check") {
+        return match args {
+            [_, value] => Ok(Mode::SelfCheck(PathBuf::from(value))),
+            _ => Err("--self-check takes exactly one REPORT and no other flags".to_string()),
+        };
     }
     let mut demo = false;
     let mut db = None;
@@ -6356,7 +6375,7 @@ fn publish_badge_and_tray<T: BadgeTray>(
 /// must be absolute (TDLib wants an explicit path), then a bundled `libtdjson`
 /// next to the executable, then an error that lists the bundled directories that
 /// were searched.
-fn resolve_tdlib(cli: Option<PathBuf>) -> Result<PathBuf, String> {
+pub(crate) fn resolve_tdlib(cli: Option<PathBuf>) -> Result<PathBuf, String> {
     if let Some(p) = cli {
         if !p.is_absolute() {
             return Err(format!("--tdlib path must be absolute: {}", p.display()));
@@ -6443,14 +6462,14 @@ fn create_dir_all_private(path: &Path) -> std::io::Result<()> {
 /// Pick the Telegram API id: a valid runtime (env) value wins, else a valid baked
 /// build-time value, else `None`. Valid means it parses as an `i32` greater than 0
 /// (the same validation the previous env-only path applied).
-fn pick_api_id(runtime: Option<&str>, baked: Option<&str>) -> Option<i32> {
+pub(crate) fn pick_api_id(runtime: Option<&str>, baked: Option<&str>) -> Option<i32> {
     let valid = |s: &str| s.parse::<i32>().ok().filter(|&id| id > 0);
     runtime.and_then(valid).or_else(|| baked.and_then(valid))
 }
 
 /// Pick the Telegram API hash: a non-empty trimmed runtime (env) value wins, else
 /// a non-empty trimmed baked build-time value, else `None`.
-fn pick_api_hash(runtime: Option<&str>, baked: Option<&str>) -> Option<String> {
+pub(crate) fn pick_api_hash(runtime: Option<&str>, baked: Option<&str>) -> Option<String> {
     let valid = |s: &str| {
         let t = s.trim();
         if t.is_empty() {
@@ -6727,6 +6746,16 @@ fn main() {
         Ok(Mode::Telegram { tdlib, session_dir }) => {
             run_telegram(tdlib, session_dir);
         }
+        Ok(Mode::ExportIcons(dir)) => {
+            if let Err(message) = ui::icon_export::export_icons(&dir) {
+                eprintln!("{message}");
+                std::process::exit(1);
+            }
+        }
+        Ok(Mode::SelfCheck(report)) => {
+            let ok = telegram::self_check::run(&report);
+            std::process::exit(if ok { 0 } else { 1 });
+        }
         Err(message) => {
             eprintln!("error: {message}\n");
             print_usage();
@@ -6971,6 +7000,60 @@ mod tests {
     fn parse_args_help_still_prints_usage() {
         assert_eq!(parse_args(&["--help".to_string()]).unwrap(), Mode::Help);
         assert_eq!(parse_args(&["-h".to_string()]).unwrap(), Mode::Help);
+    }
+
+    #[test]
+    fn parse_args_export_icons() {
+        let Mode::ExportIcons(dir) =
+            parse_args(&["--export-icons".to_string(), "/tmp/icons".to_string()]).unwrap()
+        else {
+            panic!("expected ExportIcons mode");
+        };
+        assert_eq!(dir, PathBuf::from("/tmp/icons"));
+    }
+
+    #[test]
+    fn parse_args_self_check() {
+        let Mode::SelfCheck(report) =
+            parse_args(&["--self-check".to_string(), "/tmp/report.txt".to_string()]).unwrap()
+        else {
+            panic!("expected SelfCheck mode");
+        };
+        assert_eq!(report, PathBuf::from("/tmp/report.txt"));
+    }
+
+    #[test]
+    fn parse_args_hidden_modes_reject_other_flags() {
+        // A hidden mode with an extra trailing flag.
+        assert!(
+            parse_args(&[
+                "--export-icons".to_string(),
+                "/tmp/icons".to_string(),
+                "--demo".to_string(),
+            ])
+            .is_err()
+        );
+        // A hidden mode with no value argument at all.
+        assert!(parse_args(&["--export-icons".to_string()]).is_err());
+        assert!(parse_args(&["--self-check".to_string()]).is_err());
+        // A hidden mode with an extra leading flag.
+        assert!(
+            parse_args(&[
+                "--demo".to_string(),
+                "--self-check".to_string(),
+                "/tmp/report.txt".to_string(),
+            ])
+            .is_err()
+        );
+        // Self-check with an extra trailing flag.
+        assert!(
+            parse_args(&[
+                "--self-check".to_string(),
+                "/tmp/report.txt".to_string(),
+                "--telegram".to_string(),
+            ])
+            .is_err()
+        );
     }
 
     #[test]

@@ -18,6 +18,8 @@ pub mod appearance;
 pub mod emoji;
 /// System font discovery and font installation.
 pub mod fonts;
+/// Icon export for packaging: writes the app icon at each size and an ICO file.
+pub mod icon_export;
 /// Linux Unity LauncherEntry taskbar/dock unread badge (D-Bus signal).
 pub mod launcher_badge;
 pub mod media_folders;

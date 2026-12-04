@@ -259,6 +259,10 @@ pub mod search;
 /// Secret chats: create, accept/decline, key fingerprint, self-destruct timer, close/delete.
 pub mod secret_chats;
 pub mod select_text;
+/// Offline runtime self-check for the packaging/release path (`--self-check`): the
+/// tdjson/ntgcalls loads, the ffmpeg/ffprobe capability probes, and info lines,
+/// written as a plain-text report without opening a window or logging in.
+pub mod self_check;
 mod send_modes;
 pub mod session;
 /// Settings presets + credential-free JSON import/export of settings snapshots.

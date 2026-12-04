@@ -11,7 +11,7 @@ type Send = unsafe extern "C" fn(c_int, *const c_char);
 type Receive = unsafe extern "C" fn(c_double) -> *const c_char;
 type Execute = unsafe extern "C" fn(*const c_char) -> *const c_char;
 
-const SCHEMA_VERSION: &str = "1.8.71";
+pub(crate) const SCHEMA_VERSION: &str = "1.8.71";
 
 pub struct TdJson {
     _library: Library,
@@ -81,7 +81,7 @@ impl TdJson {
         copy_result(unsafe { (self.receive)(timeout) })
     }
 
-    fn execute(&self, request: &CStr) -> Option<Value> {
+    pub(crate) fn execute(&self, request: &CStr) -> Option<Value> {
         let reply = copy_result(unsafe { (self.execute)(request.as_ptr()) })?;
         serde_json::from_str(&reply).ok()
     }
