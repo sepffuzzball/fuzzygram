@@ -263,11 +263,18 @@ Screen sharing (`ntg_init_presentation`):
   library_versions=["8.0.0","9.0.0","12.0.0","13.0.0"]`.
 - `ntg_get_media_devices` -> detected **1 microphone** ("Monitor of Dummy
   Output") and **1 speaker** ("Dummy Output") via the PulseAudio/pipewire-pulse
-  null sink (`auto_null`), **0 cameras**, **0 screens**. No camera hardware in
-  this environment; screen enumeration returned 0 in this headless
+  null sink (`auto_null`), **0 cameras**, **0 screens**. These counts are the
+  input capture sources on this host, not the app's call views: the call UI is
+  implemented as three windows - the incoming 1:1 call window (accept /
+  accept-without-video / decline), the active 1:1 call window (dialing /
+  connecting / live, with mute, camera and hang up) and the group video-chat
+  window (participants, mute / leave / end). No camera hardware in this
+  environment; screen enumeration returned 0 in this headless
   `XDG_SESSION_TYPE=tty` session (`DISPLAY=:0`, `WAYLAND_DISPLAY=wayland-0`),
   but X11 and pipewire capture are present, so on a real desktop/windowed
-  session screen sources are expected to enumerate.
+  session screen sources are expected to enumerate. A host with no camera or
+  screen still renders remote video and group tiles; only local capture is
+  limited.
 - `ntg_ping` -> `pong`.
 
 ## 7. Per-feature verdict and D7-D9 outline
