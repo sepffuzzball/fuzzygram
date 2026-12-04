@@ -1610,6 +1610,7 @@ mod tests {
             author_signature: String::new(),
             via_bot_user_id: 0,
             story: None,
+            speech: None,
         }
     }
 

@@ -527,6 +527,24 @@ pub struct Message {
     pub author_signature: String,
     /// The inline-bot user id that sent this message (`via_bot_user_id`); `0` when none.
     pub via_bot_user_id: i64,
+    /// The result of speech recognition for a voice/video note, as delivered by TDLib in
+    /// the message content (`voiceNote.speech_recognition_result` /
+    /// `videoNote.speech_recognition_result`). `None` means no recognition result is known
+    /// (not requested yet, still pending, or never recognized). Never a secret: it is the
+    /// transcript body, shown to everyone; only the "Transcribe" affordance is Premium.
+    pub speech: Option<SpeechResult>,
+}
+/// The result of speech recognition on a voice/video note. TDLib delivers this as part of
+/// the message content (`speech_recognition_result`), not as a `recognizeSpeech` reply,
+/// so a recognition progress/final result is always routed through `updateMessageContent`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpeechResult {
+    /// Recognition is in progress; the string is the currently recognized prefix.
+    Pending(String),
+    /// Recognition completed; the string is the full transcript.
+    Text(String),
+    /// Recognition failed (`speechRecognitionResultError`).
+    Error,
 }
 /// Fail-closed media playback/export gates, parsed from the raw message. An absent or
 /// unreadable field counts against us, so an unknown message is never treated as
@@ -1073,6 +1091,11 @@ pub enum TgEvent {
         /// edit never keeps the old message's entities (their offsets are stale against the
         /// new text), so they are recomputed here and installed with the new text.
         entities: Vec<TextEntity>,
+        /// Speech recognition result re-attached from the new content, or `None`. A
+        /// recognition-progress update carries only this (text/entities unchanged), which
+        /// the session detects and treats as a speech-only edit (no translation eviction,
+        /// no spoiler reset, no select-text popup close).
+        speech: Option<SpeechResult>,
     },
     /// Messages were deleted.
     DeleteMessages {
@@ -1504,6 +1527,17 @@ pub enum TgEvent {
         seq: u64,
         result: Result<String, String>,
     },
+    /// A correlated `fzsr`-prefixed `recognizeSpeech` `error` reply. The request
+    /// `(chat_id, message_id, seq)` is decoded from the `@extra`; the session accepts it
+    /// only when `seq` matches the in-flight request and marks the message as locally
+    /// failed (a bounded set). The `ok` reply is a benign no-op (the recognition result
+    /// arrives through `updateMessageContent`), so it is carried as an `Empty` reply and
+    /// never routed here.
+    SpeechRequestFailed {
+        chat_id: i64,
+        message_id: i64,
+        seq: u64,
+    },
 }
 impl TgEvent {
     /// Build an [`TgEvent::Auth`] event from a typed state, reconstructing a minimal
@@ -1644,6 +1678,7 @@ impl fmt::Debug for TgEvent {
                 poll,
                 custom_emoji,
                 entities,
+                speech,
             } => f
                 .debug_struct("ContentUpdated")
                 .field("chat_id", chat_id)
@@ -1655,6 +1690,7 @@ impl fmt::Debug for TgEvent {
                 .field("poll", poll)
                 .field("custom_emoji", custom_emoji)
                 .field("entities", entities)
+                .field("speech", speech)
                 .finish(),
             TgEvent::DeleteMessages {
                 chat_id,
@@ -1911,6 +1947,16 @@ impl fmt::Debug for TgEvent {
                     .field("result", &outcome)
                     .finish()
             }
+            TgEvent::SpeechRequestFailed {
+                chat_id,
+                message_id,
+                seq,
+            } => f
+                .debug_struct("SpeechRequestFailed")
+                .field("chat_id", chat_id)
+                .field("message_id", message_id)
+                .field("seq", seq)
+                .finish(),
         }
     }
 }

@@ -312,6 +312,11 @@ pub mod tgs;
 /// decoded [`tgs::TgsAnimation`](tgs::TgsAnimation) per stable host slot. Wired into
 /// the session.
 pub mod tgs_stickers;
+/// Pure speech-to-text support: the `fzsr` request lane (`recognizeSpeech`) helpers
+/// (exact-shape `@extra` build/is/decode carrying chat_id, message_id and seq), the
+/// bounded in-flight/eviction bookkeeping, and the `SpeechResult` state helpers.
+/// Side-effect free; the session wires it.
+pub mod transcribe;
 /// Bounded static WebP sticker decoding (only ever reached via the `desktop`
 /// feature, which also enables the `image` WebP codec).
 /// Upload progress, cancel and retry tracking for outgoing media messages.

@@ -164,6 +164,7 @@ fn search_message(v: &Value) -> Option<Message> {
         author_signature: String::new(),
         via_bot_user_id: 0,
         story: None,
+        speech: None,
     })
 }
 
@@ -792,6 +793,7 @@ mod tests {
                 author_signature: String::new(),
                 via_bot_user_id: 0,
                 story: None,
+                speech: None,
             })
             .collect();
         SearchReply {
@@ -946,6 +948,7 @@ mod tests {
                     author_signature: String::new(),
                     via_bot_user_id: 0,
                     story: None,
+                    speech: None,
                 }],
                 next_from: 0,
                 total: Some(1),
@@ -993,6 +996,7 @@ mod tests {
             author_signature: String::new(),
             via_bot_user_id: 0,
             story: None,
+            speech: None,
         };
         let page = SearchReply {
             extra,

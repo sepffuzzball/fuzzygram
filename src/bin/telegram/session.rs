@@ -61,8 +61,8 @@ use crate::telegram::model::{
     ActionPhase, AuthState, CallDiscardReason, CallInfo, CallReady, CallState, ChatInfo, ChatKind,
     ChatPermissions, ChatUpdate, ConnectionState, ContentKind, DeleteState, EditState,
     GroupCallInfo, GroupCallParticipantUpdate, GroupCallVideoInfo, Message, MessageAction,
-    ParticipantSender, RasterPreviewRef, ReplyResult, ReplyTarget, SearchReply, TgEvent,
-    TimelineMedia, UserInfo, UserKind,
+    ParticipantSender, RasterPreviewRef, ReplyResult, ReplyTarget, SearchReply, SpeechResult,
+    TgEvent, TimelineMedia, UserInfo, UserKind,
 };
 use crate::telegram::msg_time;
 use crate::telegram::ntgcalls;
@@ -109,6 +109,9 @@ use crate::telegram::sponsored_ui::{
 };
 use crate::telegram::startup::LastOpened;
 use crate::telegram::stories;
+use crate::telegram::transcribe::{
+    SPEECH_COLLAPSED_CAP, SPEECH_FAILED_CAP, SPEECH_INFLIGHT_CAP, SpeechTracker, build_speech_extra,
+};
 use crate::telegram::translate::{
     LanguagePrefs, TRANSLATE_PENDING_CAP, TRANSLATION_CACHE_CAP, TranslationCache,
     TranslationEntry, TranslationKey, TranslationState, build_draft_translate_extra,
@@ -3552,6 +3555,31 @@ pub struct TelegramSession {
     /// The armed one-click undo for the last applied composer-draft translation, if any.
     /// Cleared on any edit to the translated text, on send, or on a chat/topic switch.
     draft_undo: Option<DraftUndo>,
+    /// Bounded per-session speech-recognition state: in-flight `recognizeSpeech`
+    /// requests, locally-failed messages, and user-collapsed transcripts.
+    speech_tracker: SpeechTracker,
+    /// Session-wide monotonic sequence for `recognizeSpeech` requests (`fzsr` lane).
+    /// Never reset, so a reply to a superseded request can never be mistaken for a reply
+    /// to a newer one.
+    speech_seq: u64,
+    /// Rect of the last-rendered "Transcribe"/"Retry" action button, recorded so a
+    /// headless test can locate and click it. Cleared each affordance render.
+    #[cfg(test)]
+    transcribe_button_rect: Option<egui::Rect>,
+    /// Rect of the last-rendered "Hide transcript"/"Show transcript" toggle button, so a
+    /// headless test can click it. Cleared each speech-result render.
+    #[cfg(test)]
+    speech_toggle_rect: Option<egui::Rect>,
+    /// Label of the last-rendered speech action button ("Transcribe" or "Retry"), so a
+    /// headless test can assert which affordance is offered. Cleared each affordance render.
+    #[cfg(test)]
+    speech_button_label: Option<String>,
+    /// Body text last shown by the speech-result line (the transcript or the pending
+    /// partial, after streamer masking; `None` for an error/unavailable line), so a
+    /// headless test can assert masking and progression without parsing egui internals.
+    /// Cleared each speech-result render.
+    #[cfg(test)]
+    speech_render_text: Option<String>,
     /// Per-frame `(chat_id, message_id) -> on-screen bubble rect` map recorded while
     /// rendering the timeline, used by the selection-bar "Screenshot" action to crop
     /// the window capture to the selected messages. Cleared at the start of every
@@ -4229,6 +4257,20 @@ impl TelegramSession {
             draft_translate: None,
             draft_translate_seq: 0,
             draft_undo: None,
+            speech_tracker: SpeechTracker::with_caps(
+                SPEECH_INFLIGHT_CAP,
+                SPEECH_FAILED_CAP,
+                SPEECH_COLLAPSED_CAP,
+            ),
+            speech_seq: 0,
+            #[cfg(test)]
+            transcribe_button_rect: None,
+            #[cfg(test)]
+            speech_toggle_rect: None,
+            #[cfg(test)]
+            speech_button_label: None,
+            #[cfg(test)]
+            speech_render_text: None,
             screenshot_bubble_rects: HashMap::new(),
             screenshot_clip: None,
             screenshot_pending: None,
@@ -6049,6 +6091,7 @@ impl TelegramSession {
             self.message_details = None;
             self.select_text = None;
             self.clear_draft_translation();
+            self.speech_tracker.clear();
             self.reminder = None;
             self.clear_auto_translate_state();
             self.clear_screenshot_state();
@@ -10480,6 +10523,7 @@ impl TelegramSession {
                     self.message_details = None;
                     self.select_text = None;
                     self.clear_draft_translation();
+                    self.speech_tracker.clear();
                     self.reminder = None;
                     self.clear_auto_translate_state();
                     self.clear_screenshot_state();
@@ -11076,6 +11120,13 @@ impl TelegramSession {
             }
             TgEvent::DraftTranslated { seq, result } => {
                 self.on_draft_translated(seq, result);
+            }
+            TgEvent::SpeechRequestFailed {
+                chat_id,
+                message_id,
+                seq,
+            } => {
+                self.on_speech_request_failed(chat_id, message_id, seq);
             }
             TgEvent::ChatReadInbox {
                 chat_id,
@@ -18684,6 +18735,12 @@ impl TelegramSession {
             .get(&chat_id)
             .is_some_and(|c| matches!(c.kind, ChatKind::Secret { .. }))
     }
+    /// Whether the account's own user has Telegram Premium (`user.is_premium`). Fail closed:
+    /// an unknown/missing own-user profile reports `false`, so a Premium-only affordance is
+    /// never shown before authentication or when the `getMe` reply has not been parsed.
+    fn me_is_premium(&self) -> bool {
+        self.self_profile.as_ref().is_some_and(|p| p.is_premium)
+    }
     /// The fail-closed media gate for secret chats. Returns `true` only for non-secret
     /// chats (i.e. media conveniences are allowed). See
     /// [`secret_chats::media_allowed_in_secret`].
@@ -18825,8 +18882,150 @@ impl TelegramSession {
         } else {
             "▶ Download"
         };
-        if ui.button(label).clicked() {
+        let speech_eligible = matches!(
+            Self::av_media_kind(m),
+            Some(super::av_player::MediaKind::Voice | super::av_player::MediaKind::VideoNote)
+        );
+        let mut play = false;
+        let mut transcribe = false;
+        #[cfg(test)]
+        {
+            self.transcribe_button_rect = None;
+            self.speech_toggle_rect = None;
+            self.speech_button_label = None;
+            self.speech_render_text = None;
+        }
+        ui.horizontal(|ui| {
+            if ui.button(label).clicked() {
+                play = true;
+            }
+            if speech_eligible {
+                self.render_speech_action(ui, m, &mut transcribe);
+            }
+        });
+        if play {
             self.play_av(m);
+        }
+        if transcribe {
+            self.request_speech(m.chat_id, m.id);
+        }
+        if speech_eligible {
+            self.render_speech_result(ui, m);
+        }
+    }
+    /// Whether the item-5 gate for a speech-recognition action holds: the user is Premium,
+    /// the message is a real server message (`id > 0`), the chat is not secret, and no
+    /// request is in flight for this message. Fails closed (the recognition result that
+    /// TDLib already delivers is shown to everyone; only the action is gated).
+    fn speech_action_gate(&self, m: &Message) -> bool {
+        self.me_is_premium()
+            && m.id > 0
+            && !self.chat_is_secret(m.chat_id)
+            && self.speech_tracker.in_flight_seq(m.chat_id, m.id).is_none()
+    }
+    /// Render the small "Transcribe"/"Retry" action button next to the AV Play/Download
+    /// button for a voice/video note. Renders nothing unless the item-5 gate holds and the
+    /// message has no completed transcript (or recognition failed locally). A real click
+    /// sets `transcribe`, which the caller dispatches to `recognizeSpeech`.
+    fn render_speech_action(&mut self, ui: &mut egui::Ui, m: &Message, transcribe: &mut bool) {
+        let failed = matches!(m.speech, Some(SpeechResult::Error))
+            || self.speech_tracker.is_failed(m.chat_id, m.id);
+        let in_flight = self.speech_tracker.in_flight_seq(m.chat_id, m.id).is_some();
+        // No action while a request is pending.
+        if in_flight {
+            return;
+        }
+        let label = if failed {
+            "Retry"
+        } else if m.speech.is_none() {
+            "Transcribe"
+        } else {
+            return;
+        };
+        if !self.speech_action_gate(m) {
+            return;
+        }
+        let resp = ui.button(label);
+        #[cfg(test)]
+        {
+            self.transcribe_button_rect = Some(resp.rect);
+            self.speech_button_label = Some(label.to_string());
+        }
+        if resp.clicked() {
+            *transcribe = true;
+        }
+    }
+    /// Render the transcript/status line under the AV affordance for a voice/video note.
+    /// A completed transcript is shown to everyone (TDLib already delivered it) with a
+    /// bounded Hide/Show toggle; a Pending partial shows "Transcribing..."; an Error or a
+    /// locally-failed message shows weak "Transcription unavailable" (Retry is shown in the
+    /// affordance row only when the item-5 gate holds). In streamer mode the transcript is
+    /// masked with the same phone-masking used for message bodies. Theme colors only.
+    fn render_speech_result(&mut self, ui: &mut egui::Ui, m: &Message) {
+        let failed = matches!(m.speech, Some(SpeechResult::Error))
+            || self.speech_tracker.is_failed(m.chat_id, m.id);
+        let in_flight = self.speech_tracker.in_flight_seq(m.chat_id, m.id).is_some();
+        if let Some(SpeechResult::Text(text)) = &m.speech {
+            let masked = if self.privacy().streamer_mode {
+                crate::telegram::streamer::mask_phones_in_text(text)
+            } else {
+                text.clone()
+            };
+            let collapsed = self.speech_tracker.is_collapsed(m.chat_id, m.id);
+            let mut toggle = None;
+            let label = if collapsed {
+                "Show transcript"
+            } else {
+                "Hide transcript"
+            };
+            let resp = ui.button(label);
+            #[cfg(test)]
+            {
+                self.speech_toggle_rect = Some(resp.rect);
+            }
+            if resp.clicked() {
+                toggle = Some(!collapsed);
+            }
+            if let Some(collapse) = toggle {
+                if collapse {
+                    self.speech_tracker.collapse(m.chat_id, m.id);
+                } else {
+                    self.speech_tracker.expand(m.chat_id, m.id);
+                }
+            }
+            if !collapsed {
+                #[cfg(test)]
+                {
+                    self.speech_render_text = Some(masked.clone());
+                }
+                ui.add(egui::Label::new(egui::RichText::new(masked)).wrap());
+            }
+        } else if let Some(SpeechResult::Pending(partial)) = &m.speech {
+            ui.label(egui::RichText::new("Transcribing...").weak());
+            if !partial.is_empty() {
+                let masked = if self.privacy().streamer_mode {
+                    crate::telegram::streamer::mask_phones_in_text(partial)
+                } else {
+                    partial.clone()
+                };
+                #[cfg(test)]
+                {
+                    self.speech_render_text = Some(masked.clone());
+                }
+                ui.label(egui::RichText::new(masked).weak());
+            }
+        } else if failed {
+            ui.label(egui::RichText::new("Transcription unavailable").weak());
+            #[cfg(test)]
+            {
+                self.speech_render_text = None;
+            }
+        } else if in_flight {
+            ui.label(egui::RichText::new("Transcribing...").weak());
+            #[cfg(test)]
+            {
+                self.speech_render_text = None;
+            }
         }
     }
     /// Render the full-size AV viewer in a standalone window, routing `ViewerAction::Close`
@@ -20591,6 +20790,45 @@ impl TelegramSession {
             }
         }
     }
+    /// Request speech recognition for a voice/video note via `recognizeSpeech`, correlating
+    /// the reply with a fresh `fzsr` `@extra`. No-op when the Premium gate, the server-id
+    /// gate, the secret-chat gate, or an already in-flight request fails. The `ok` reply
+    /// changes nothing; the recognition result arrives through `updateMessageContent`.
+    fn request_speech(&mut self, chat_id: i64, message_id: i64) {
+        if !self.me_is_premium() || message_id <= 0 || self.chat_is_secret(chat_id) {
+            return;
+        }
+        if self
+            .speech_tracker
+            .in_flight_seq(chat_id, message_id)
+            .is_some()
+        {
+            return;
+        }
+        self.speech_seq += 1;
+        let seq = self.speech_seq;
+        self.speech_tracker.begin(chat_id, message_id, seq);
+        let extra = build_speech_extra(chat_id, message_id, seq);
+        // The request ships `recognizeSpeech` with the exact ids; the `@extra` carries only
+        // the `(chat_id, message_id, seq)` needed to correlate a failure. Never the text.
+        let req = serde_json::json!({
+            "@type": "recognizeSpeech",
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "@extra": extra,
+        })
+        .to_string();
+        self.client.send(req);
+    }
+    /// Apply a correlated `fzsr` `recognizeSpeech` error reply. Accepted only when the
+    /// `seq` matches the tracked in-flight request for `(chat_id, message_id)`; the
+    /// message is then marked locally failed so the under-bubble affordance offers a Retry.
+    fn on_speech_request_failed(&mut self, chat_id: i64, message_id: i64, seq: u64) {
+        if self.speech_tracker.in_flight_seq(chat_id, message_id) == Some(seq) {
+            self.speech_tracker.finish(chat_id, message_id);
+            self.speech_tracker.mark_failed(chat_id, message_id);
+        }
+    }
     /// Render the weak line above the active composer for any composer-draft translation
     /// state of `chat_id`/`topic`/`composer`. Draws nothing when there is none: Pending shows
     /// "Translating draft...", a failure shows "Draft translation unavailable" with Retry and
@@ -20871,10 +21109,45 @@ impl TelegramSession {
             poll,
             custom_emoji,
             entities,
+            speech,
         } = event
         else {
             return;
         };
+        // A recognition-progress/final update arrives as an `updateMessageContent` whose
+        // content object is the same voice/video note with only a new
+        // `speech_recognition_result`. In that case every parsed field (text, entities,
+        // caption/media/poll markers) is identical to the stored message, so the update is
+        // NOT a real content edit: it must not evict a translation, reset spoilers, or
+        // close the select-text popup. Only the stored `speech` is replaced, and any
+        // in-flight/failed flags for the message are cleared.
+        let speech_only = self
+            .state
+            .messages
+            .get(&chat_id)
+            .and_then(|b| b.get(&message_id))
+            .is_some_and(|msg| {
+                msg.text == text
+                    && msg.content_kind == content_kind
+                    && msg.plain_text == plain_text
+                    && msg.media == media
+                    && msg.poll == poll
+                    && msg.custom_emoji == custom_emoji
+                    && msg.entities == entities
+            });
+        // A speech-only update is not a content edit: only the recognition result changed.
+        if speech_only {
+            if let Some(msg) = self
+                .state
+                .messages
+                .get_mut(&chat_id)
+                .and_then(|b| b.get_mut(&message_id))
+            {
+                msg.speech = speech;
+            }
+            self.speech_tracker.settle(chat_id, message_id);
+            return;
+        }
         // A content edit invalidates any prior translation of the old text; drop the cache
         // entries so a stale translation never renders against the edited message. Any
         // in-flight request for the old text is dropped too, so a late reply is rejected by
@@ -20929,6 +21202,9 @@ impl TelegramSession {
                 // The entities are re-derived against the edited text too; install them with
                 // the text (never the previous offsets, which would mis-highlight or panic).
                 msg.entities = entities;
+                // The content update may carry a speech recognition result; replace it
+                // (a real edit to a voice/video note re-attaches it from the new content).
+                msg.speech = speech;
             }
             None => {
                 let bucket = self.state.messages.entry(chat_id).or_default();
@@ -20964,10 +21240,12 @@ impl TelegramSession {
                         author_signature: String::new(),
                         via_bot_user_id: 0,
                         story: None,
+                        speech,
                     },
                 );
             }
         }
+        self.speech_tracker.settle(chat_id, message_id);
     }
     /// Invalidates any pending filing capture for a chat/message source, dropping it
     /// before a later tagged reply can write stale media.
@@ -21487,6 +21765,9 @@ impl TelegramSession {
             // A deleted message's translation (if any) is gone; drop its cache entries and any
             // in-flight request so a late reply cannot re-create a stale translation.
             self.evict_translation_for_message(chat_id, *id);
+            // A deleted message's speech state is gone; drop its in-flight/failed/collapsed
+            // entries so nothing stale renders or re-offers a Retry.
+            self.speech_tracker.drop_message(chat_id, *id);
             // A deleted sticker's preview is gone; discard it.
             self.clear_preview_for(chat_id, *id);
             // A deleted message that carried the chat's reply markup (or an inline
@@ -35754,6 +36035,7 @@ mod tests {
             author_signature: String::new(),
             via_bot_user_id: 0,
             story: None,
+            speech: None,
         }
     }
     /// A minimal verified folder set for tests: one folder with id 5.
@@ -38645,6 +38927,7 @@ mod tests {
             poll: None,
             custom_emoji: Vec::new(),
             entities: Vec::new(),
+            speech: None,
         });
         session.apply(TgEvent::Filing(
             anim_message_reply(&msg_extra, "uid-6").to_string(),
@@ -38749,6 +39032,7 @@ mod tests {
                 author_signature: String::new(),
                 via_bot_user_id: 0,
                 story: None,
+                speech: None,
             })
             .collect();
         SearchReply {
@@ -46823,6 +47107,7 @@ mod tests {
             poll: None,
             custom_emoji: Vec::new(),
             entities: Vec::new(),
+            speech: None,
         });
         assert_eq!(session.state.messages[&5][&10].text, "edited");
     }
@@ -46861,6 +47146,7 @@ mod tests {
                     url: "https://example.com".to_string(),
                 },
             }],
+            speech: None,
         });
         let msg = session.state.messages[&5][&10].clone();
         assert_eq!(msg.text, "edited https://example.com");
@@ -46913,6 +47199,7 @@ mod tests {
             poll: None,
             custom_emoji: Vec::new(),
             entities: Vec::new(),
+            speech: None,
         });
         // The edit evicted the cached entry and the in-flight correlation.
         assert!(session.translation_cache.get(&key).is_none());
@@ -47959,6 +48246,7 @@ mod tests {
             poll: None,
             custom_emoji: Vec::new(),
             entities: Vec::new(),
+            speech: None,
         });
         assert!(session.select_text.is_none());
         // Reopen; deleting the message closes it too.
@@ -49541,6 +49829,7 @@ mod tests {
             author_signature: String::new(),
             via_bot_user_id: 0,
             story: None,
+            speech: None,
         };
         handle.push(TgEvent::Reply {
             extra: extra.clone(),
@@ -49653,6 +49942,7 @@ mod tests {
             poll: None,
             custom_emoji: Vec::new(),
             entities: Vec::new(),
+            speech: None,
         });
         session.poll();
         assert_eq!(session.state.messages[&1][&5].text, "Poll");
@@ -52420,6 +52710,7 @@ mod tests {
             poll: None,
             custom_emoji: Vec::new(),
             entities: Vec::new(),
+            speech: None,
         });
         assert!(session.viewer.is_none());
         // Chat switch -> closes.
@@ -54970,6 +55261,7 @@ mod tests {
                 custom_emoji_id: 42,
             }],
             entities: Vec::new(),
+            speech: None,
         });
         let msg = session.state.messages[&5][&10].clone();
         assert_eq!(msg.text, "yé");
@@ -63172,6 +63464,539 @@ mod tests {
             });
             assert_group_video_cleared(&session, &frames, &routing);
         }
+    }
+
+    /// A voice-note message shaped exactly as the AV affordance expects: `text` is the
+    /// content `@type`, no inline media, and an optional recognized result in `speech`.
+    fn speech_voice_note(id: i64, chat_id: i64, speech: Option<SpeechResult>) -> Message {
+        Message {
+            id,
+            chat_id,
+            is_outgoing: false,
+            date: 1,
+            text: "messageVoiceNote".to_string(),
+            plain_text: false,
+            reply_to: None,
+            sender: None,
+            sender_chat: None,
+            content_kind: ContentKind::NonText,
+            media: None,
+            document: None,
+            media_album_id: 0,
+            content_file_id: None,
+            media_gate: Default::default(),
+            reactions: None,
+            poll: None,
+            custom_emoji: Vec::new(),
+            service_notice: None,
+            topic_id: None,
+            entities: Vec::new(),
+            edit_date: 0,
+            forward_origin: None,
+            views: None,
+            forwards: None,
+            reply_count: None,
+            author_signature: String::new(),
+            via_bot_user_id: 0,
+            story: None,
+            speech,
+        }
+    }
+
+    /// The message `content` object for a voice note, optionally carrying a
+    /// `speech_recognition_result`. Identical shape for insert and update, so a
+    /// speech-result-only change is detected as a speech-only update.
+    fn voice_content(speech: Option<&serde_json::Value>) -> serde_json::Value {
+        let mut content = serde_json::json!({
+            "@type": "messageVoiceNote",
+            "voice_note": {
+                "@type": "voiceNote",
+                "duration": 5,
+                "waveform": "AA==",
+                "mime_type": "audio/ogg",
+                "voice": {"@type": "file", "id": 9, "size": 100},
+            },
+        });
+        if let Some(result) = speech {
+            content["voice_note"]["speech_recognition_result"] = result.clone();
+        }
+        content
+    }
+
+    /// Insert a voice note into `chat_id` through the real `updateNewMessage` parse path.
+    fn insert_voice_note_new(session: &mut TelegramSession, chat_id: i64, id: i64) {
+        let raw = serde_json::json!({
+            "@type": "updateNewMessage",
+            "message": {
+                "@type": "message",
+                "id": id,
+                "chat_id": chat_id,
+                "is_outgoing": false,
+                "date": 1,
+                "content": voice_content(None),
+            },
+        });
+        session.apply(crate::telegram::parse::parse_update(&raw.to_string()).unwrap());
+    }
+
+    /// Apply a `updateMessageContent` that only changes the voice note's recognition result,
+    /// through the real parse path (so the speech-only detection is exercised).
+    fn apply_speech_update(
+        session: &mut TelegramSession,
+        chat_id: i64,
+        id: i64,
+        result: &serde_json::Value,
+    ) {
+        let raw = serde_json::json!({
+            "@type": "updateMessageContent",
+            "chat_id": chat_id,
+            "message_id": id,
+            "new_content": voice_content(Some(result)),
+        });
+        session.apply(crate::telegram::parse::parse_update(&raw.to_string()).unwrap());
+    }
+
+    /// Render the AV affordance for `m` in one egui frame with the given input events. The
+    /// fixed screen keeps the play/speech row in a stable location so the rect seams line up.
+    fn render_av_ui(
+        ctx: &egui::Context,
+        session: &mut TelegramSession,
+        m: &Message,
+        events: Vec<egui::Event>,
+    ) {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    session.render_av_affordance(ui, m);
+                });
+            },
+        );
+    }
+
+    /// Click the last-rendered speech action button ("Transcribe"/"Retry"). Returns `false`
+    /// when no such button was rendered. The caller must have rendered once first.
+    fn click_speech_action(
+        ctx: &egui::Context,
+        session: &mut TelegramSession,
+        m: &Message,
+    ) -> bool {
+        let Some(rect) = session.transcribe_button_rect else {
+            return false;
+        };
+        let pos = rect.center();
+        render_av_ui(ctx, session, m, vec![egui::Event::PointerMoved(pos)]);
+        render_av_ui(
+            ctx,
+            session,
+            m,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        render_av_ui(
+            ctx,
+            session,
+            m,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        true
+    }
+
+    /// Click the last-rendered Hide/Show-transcript toggle. Returns `false` when none existed.
+    fn click_speech_toggle(
+        ctx: &egui::Context,
+        session: &mut TelegramSession,
+        m: &Message,
+    ) -> bool {
+        let Some(rect) = session.speech_toggle_rect else {
+            return false;
+        };
+        let pos = rect.center();
+        render_av_ui(ctx, session, m, vec![egui::Event::PointerMoved(pos)]);
+        render_av_ui(
+            ctx,
+            session,
+            m,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        render_av_ui(
+            ctx,
+            session,
+            m,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        true
+    }
+
+    #[test]
+    fn transcribe_hidden_for_non_premium() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        // `establish_identity`'s self profile reports `is_premium: false`.
+        let m = speech_voice_note(20, 5, None);
+        session.apply(TgEvent::NewMessage(m.clone()));
+        let ctx = egui::Context::default();
+        render_av_ui(&ctx, &mut session, &m, vec![]);
+        assert!(
+            session.transcribe_button_rect.is_none(),
+            "a non-premium account must not offer a Transcribe button"
+        );
+        assert!(session.speech_button_label.is_none());
+    }
+
+    #[test]
+    fn transcribe_hidden_in_secret_chat() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        establish_identity(&mut session, &handle);
+        session.self_profile = Some(UserInfo {
+            is_premium: true,
+            ..Default::default()
+        });
+        let sid = 7;
+        let chat_id = crate::telegram::secret_chats::ZERO_SECRET_CHAT_ID + i64::from(sid);
+        session.apply(secret_chat(chat_id, sid, 100));
+        let m = speech_voice_note(20, chat_id, None);
+        session.apply(TgEvent::NewMessage(m.clone()));
+        let ctx = egui::Context::default();
+        render_av_ui(&ctx, &mut session, &m, vec![]);
+        assert!(
+            session.transcribe_button_rect.is_none(),
+            "a premium Transcribe affordance must be withheld in a secret chat"
+        );
+    }
+
+    #[test]
+    fn transcribe_hidden_for_audio() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        session.self_profile = Some(UserInfo {
+            is_premium: true,
+            ..Default::default()
+        });
+        // Audio is playable but is not a speech-recognition candidate.
+        let mut m = speech_voice_note(20, 5, None);
+        m.text = "messageAudio".to_string();
+        m.content_kind = ContentKind::NonText;
+        session.apply(TgEvent::NewMessage(m.clone()));
+        let ctx = egui::Context::default();
+        render_av_ui(&ctx, &mut session, &m, vec![]);
+        assert!(session.transcribe_button_rect.is_none());
+        assert!(session.speech_button_label.is_none());
+        assert!(session.speech_toggle_rect.is_none());
+    }
+
+    #[test]
+    fn transcribe_click_sends_recognize_speech() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        session.self_profile = Some(UserInfo {
+            is_premium: true,
+            ..Default::default()
+        });
+        let m = speech_voice_note(20, 5, None);
+        session.apply(TgEvent::NewMessage(m.clone()));
+        let ctx = egui::Context::default();
+        render_av_ui(&ctx, &mut session, &m, vec![]);
+        assert!(
+            session.transcribe_button_rect.is_some(),
+            "a premium voice note must offer a Transcribe button"
+        );
+        assert!(click_speech_action(&ctx, &mut session, &m));
+        let reqs = handle.sent_bodies_of_type("recognizeSpeech");
+        assert_eq!(
+            reqs.len(),
+            1,
+            "a Transcribe click must send exactly one recognizeSpeech"
+        );
+        let req = &reqs[0];
+        assert_eq!(req["chat_id"].as_i64(), Some(5));
+        assert_eq!(req["message_id"].as_i64(), Some(20));
+        let extra = req["@extra"]
+            .as_str()
+            .expect("recognizeSpeech must carry an @extra");
+        let (chat_id, message_id, seq) = crate::telegram::transcribe::decode_speech_extra(extra)
+            .expect("the @extra must be an fzsr token");
+        assert_eq!((chat_id, message_id), (5, 20));
+        assert!(seq >= 1);
+        assert_eq!(session.speech_tracker.in_flight_seq(5, 20), Some(seq));
+    }
+
+    #[test]
+    fn transcribe_shows_pending_then_text() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        session.self_profile = Some(UserInfo {
+            is_premium: true,
+            ..Default::default()
+        });
+        insert_voice_note_new(&mut session, 5, 20);
+        // Recognition in flight: no toggle, no transcript body yet.
+        session.speech_tracker.begin(5, 20, 1);
+        let ctx = egui::Context::default();
+        let m = session.message_by(5, 20).unwrap().clone();
+        render_av_ui(&ctx, &mut session, &m, vec![]);
+        assert!(session.speech_toggle_rect.is_none());
+        assert!(session.speech_render_text.is_none());
+        // A Pending partial arrives; the request settles and the partial is shown.
+        apply_speech_update(
+            &mut session,
+            5,
+            20,
+            &serde_json::json!({
+                "@type": "speechRecognitionResultPending",
+                "partial_text": "Hello wo",
+            }),
+        );
+        assert_eq!(
+            session.message_by(5, 20).unwrap().speech,
+            Some(SpeechResult::Pending("Hello wo".to_string()))
+        );
+        assert!(session.speech_tracker.in_flight_seq(5, 20).is_none());
+        let m = session.message_by(5, 20).unwrap().clone();
+        render_av_ui(&ctx, &mut session, &m, vec![]);
+        assert!(session.speech_toggle_rect.is_none());
+        assert_eq!(session.speech_render_text.as_deref(), Some("Hello wo"));
+        // A final Text result arrives; the full transcript is shown with a Hide/Show toggle.
+        apply_speech_update(
+            &mut session,
+            5,
+            20,
+            &serde_json::json!({
+                "@type": "speechRecognitionResultText",
+                "text": "Hello world this is a transcript",
+            }),
+        );
+        assert_eq!(
+            session.message_by(5, 20).unwrap().speech,
+            Some(SpeechResult::Text(
+                "Hello world this is a transcript".to_string()
+            ))
+        );
+        let m = session.message_by(5, 20).unwrap().clone();
+        render_av_ui(&ctx, &mut session, &m, vec![]);
+        assert!(
+            session.speech_toggle_rect.is_some(),
+            "a completed transcript must show the Hide/Show toggle"
+        );
+        assert_eq!(
+            session.speech_render_text.as_deref(),
+            Some("Hello world this is a transcript")
+        );
+    }
+
+    #[test]
+    fn transcribe_existing_text_shown_without_premium() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        // Non-premium: no Transcribe action, but a transcript TDLib already delivered is shown.
+        let m = speech_voice_note(
+            20,
+            5,
+            Some(SpeechResult::Text("Call +1-555-000-1234 now".to_string())),
+        );
+        session.apply(TgEvent::NewMessage(m.clone()));
+        let ctx = egui::Context::default();
+        render_av_ui(&ctx, &mut session, &m, vec![]);
+        assert!(session.transcribe_button_rect.is_none());
+        assert!(session.speech_button_label.is_none());
+        assert!(
+            session.speech_toggle_rect.is_some(),
+            "an existing transcript is shown to everyone"
+        );
+        assert_eq!(
+            session.speech_render_text.as_deref(),
+            Some("Call +1-555-000-1234 now")
+        );
+    }
+
+    #[test]
+    fn transcribe_error_shows_retry() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        session.self_profile = Some(UserInfo {
+            is_premium: true,
+            ..Default::default()
+        });
+        let m = speech_voice_note(20, 5, Some(SpeechResult::Error));
+        session.apply(TgEvent::NewMessage(m.clone()));
+        let ctx = egui::Context::default();
+        render_av_ui(&ctx, &mut session, &m, vec![]);
+        assert_eq!(
+            session.speech_button_label.as_deref(),
+            Some("Retry"),
+            "a recognition error must offer Retry, not Transcribe"
+        );
+        assert!(session.transcribe_button_rect.is_some());
+        assert!(click_speech_action(&ctx, &mut session, &m));
+        assert_eq!(handle.sent_bodies_of_type("recognizeSpeech").len(), 1);
+    }
+
+    #[test]
+    fn transcribe_speech_update_keeps_translation_and_popup() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        insert_voice_note_new(&mut session, 5, 20);
+        // A translation is in flight for the same message.
+        session.request_translation(5, 20, "en".to_string());
+        let key = TranslationKey::new(5, 20, "en");
+        assert!(session.translation_cache.get(&key).is_some());
+        // The select-text popup is open on the same message.
+        session.open_select_text(5, 20);
+        assert!(session.select_text.is_some());
+        // Only the recognition result changes (item 3).
+        apply_speech_update(
+            &mut session,
+            5,
+            20,
+            &serde_json::json!({
+                "@type": "speechRecognitionResultText",
+                "text": "Hello world this is a transcript",
+            }),
+        );
+        assert!(
+            session.translation_cache.get(&key).is_some(),
+            "a speech-only update must not evict the translation"
+        );
+        assert!(
+            session.select_text.is_some(),
+            "a speech-only update must not close the select-text popup"
+        );
+        assert_eq!(
+            session.message_by(5, 20).unwrap().speech,
+            Some(SpeechResult::Text(
+                "Hello world this is a transcript".to_string()
+            ))
+        );
+        assert!(session.speech_tracker.in_flight_seq(5, 20).is_none());
+    }
+
+    #[test]
+    fn transcribe_hide_toggle() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        let m = speech_voice_note(20, 5, Some(SpeechResult::Text("Hello".to_string())));
+        session.apply(TgEvent::NewMessage(m.clone()));
+        let ctx = egui::Context::default();
+        render_av_ui(&ctx, &mut session, &m, vec![]);
+        assert!(session.speech_toggle_rect.is_some());
+        assert_eq!(session.speech_render_text.as_deref(), Some("Hello"));
+        // Hide: the toggle flips and the body is no longer rendered (a fresh frame reflects it).
+        assert!(click_speech_toggle(&ctx, &mut session, &m));
+        assert!(session.speech_tracker.is_collapsed(5, 20));
+        render_av_ui(&ctx, &mut session, &m, vec![]);
+        assert_eq!(
+            session.speech_render_text.as_deref(),
+            None,
+            "a collapsed transcript hides its body"
+        );
+        // Show again: the toggle flips back and the body is rendered.
+        assert!(click_speech_toggle(&ctx, &mut session, &m));
+        assert!(!session.speech_tracker.is_collapsed(5, 20));
+        render_av_ui(&ctx, &mut session, &m, vec![]);
+        assert_eq!(session.speech_render_text.as_deref(), Some("Hello"));
+    }
+
+    #[test]
+    fn transcribe_masked_in_streamer_mode() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        let prefs = crate::telegram::privacy_prefs::PrivacyPrefs {
+            streamer_mode: true,
+            ..Default::default()
+        };
+        session.set_privacy(std::sync::Arc::new(prefs));
+        let m = speech_voice_note(
+            20,
+            5,
+            Some(SpeechResult::Text("Call +1-555-000-1234 now".to_string())),
+        );
+        session.apply(TgEvent::NewMessage(m.clone()));
+        let ctx = egui::Context::default();
+        render_av_ui(&ctx, &mut session, &m, vec![]);
+        let expected = crate::telegram::streamer::mask_phones_in_text("Call +1-555-000-1234 now");
+        assert_eq!(
+            session.speech_render_text.as_deref(),
+            Some(expected.as_str())
+        );
+        assert_ne!(
+            session.speech_render_text.as_deref(),
+            Some("Call +1-555-000-1234 now"),
+            "streamer mode must mask the phone in the transcript"
+        );
+    }
+
+    #[test]
+    fn transcribe_state_cleared_on_auth_reset() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        session.self_profile = Some(UserInfo {
+            is_premium: true,
+            ..Default::default()
+        });
+        let m = speech_voice_note(20, 5, Some(SpeechResult::Text("Hello".to_string())));
+        session.apply(TgEvent::NewMessage(m.clone()));
+        // Populate every tracker bucket: in-flight, failed, collapsed.
+        session.speech_tracker.begin(5, 20, 3);
+        session.speech_tracker.mark_failed(5, 21);
+        session.speech_tracker.collapse(5, 22);
+        assert!(session.speech_tracker.in_flight_seq(5, 20).is_some());
+        assert!(session.speech_tracker.is_failed(5, 21));
+        assert!(session.speech_tracker.is_collapsed(5, 22));
+        // Auth loss (Ready -> LoggingOut) resets the tracker.
+        session.apply(TgEvent::auth(AuthState::LoggingOut));
+        assert!(session.speech_tracker.in_flight_seq(5, 20).is_none());
+        assert!(!session.speech_tracker.is_failed(5, 21));
+        assert!(!session.speech_tracker.is_collapsed(5, 22));
     }
 }
 /// Non-content sidebar affordance that lets the user pick a gated recognized

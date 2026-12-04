@@ -46,6 +46,7 @@ use crate::telegram::rich;
 use crate::telegram::rich_text::parse_formatted_text;
 use crate::telegram::search::{is_search_extra, parse_search_reply};
 use crate::telegram::stories;
+use crate::telegram::transcribe::{decode_speech_extra, is_speech_extra};
 use crate::telegram::transfers::is_transfer_extra;
 use crate::telegram::translate::{
     decode_draft_translate_extra, decode_text_translate_extra, decode_translate_extra,
@@ -215,6 +216,33 @@ pub fn parse_update(raw: &str) -> Option<TgEvent> {
             return None;
         };
         return Some(TgEvent::DraftTranslated { seq, result });
+    }
+    // `fzsr`-prefixed replies belong to the speech-recognition lane (`recognizeSpeech`).
+    // A `recognizeSpeech` reply is `ok` (which changes nothing: the recognition result
+    // arrives through `updateMessageContent`) or an `error` (routed as a typed failure).
+    // The request `(chat_id, message_id, seq)` is decoded from the `@extra`; the session
+    // accepts the failure only when `seq` matches the in-flight request and marks the
+    // message locally failed.
+    if !kind.starts_with("update")
+        && v.get("@extra")
+            .and_then(Value::as_str)
+            .is_some_and(is_speech_extra)
+    {
+        let extra = v.get("@extra")?.as_str()?.to_string();
+        let (chat_id, message_id, seq) = decode_speech_extra(&extra)?;
+        if kind == "error" {
+            return Some(TgEvent::SpeechRequestFailed {
+                chat_id,
+                message_id,
+                seq,
+            });
+        }
+        // An `ok` (or an unexpected known reply) is a benign no-op; still return a `Reply`
+        // so the session's generic reply path can safely ignore it.
+        return Some(TgEvent::Reply {
+            extra,
+            result: ReplyResult::Empty,
+        });
     }
     // `fza`-prefixed replies belong to the message-action coordinator (reply/edit/delete).
     // They carry a `messageProperties` permission reply, or the `message`/`ok`/`error`
@@ -916,6 +944,10 @@ pub fn parse_update(raw: &str) -> Option<TgEvent> {
             // the stored `Message.entities` UTF-16 offsets are stale once the text changes,
             // so they must never survive across an edit.
             let entities = formatted_entities(Some(new_content), &text);
+            // A recognition-progress/final update carries a `speech_recognition_result`
+            // (and nothing else changes), so the type is re-attached here for the session
+            // to detect a speech-only edit.
+            let speech = crate::telegram::transcribe::parse_speech_result(new_content);
             Some(TgEvent::ContentUpdated {
                 chat_id,
                 message_id,
@@ -926,6 +958,7 @@ pub fn parse_update(raw: &str) -> Option<TgEvent> {
                 poll: polls::parse_message_poll(new_content),
                 custom_emoji,
                 entities,
+                speech,
             })
         }
         "updateDeleteMessages" => Some(TgEvent::DeleteMessages {
@@ -1733,6 +1766,10 @@ pub(crate) fn message_from(v: &Value) -> Option<Message> {
     // A `messageStory` content carries a poster chat + story id, so the bubble can
     // offer an "Open story" affordance. Non-story content yields `None`.
     let story = v.get("content").and_then(stories::parse_story_ref);
+    // A voice/video note may carry a `speech_recognition_result`; absent/unknown -> `None`.
+    let speech = v
+        .get("content")
+        .and_then(crate::telegram::transcribe::parse_speech_result);
     Some(Message {
         id,
         chat_id,
@@ -1763,6 +1800,7 @@ pub(crate) fn message_from(v: &Value) -> Option<Message> {
         author_signature: str_at(v, "author_signature").unwrap_or("").to_string(),
         via_bot_user_id: i64_at(v, "via_bot_user_id").unwrap_or(0),
         story,
+        speech,
     })
 }
 
@@ -5136,6 +5174,7 @@ mod tests {
         "fzsq",
         "fzq",
         "fzsm",
+        "fzsr",
         "fzfw",
         "fzcp",
         "fzg",
@@ -5267,6 +5306,25 @@ mod tests {
         }
     }
     #[test]
+    fn speech_prefix_is_disjoint_from_existing_lanes() {
+        // The `fzsr` recognize-speech lane must never be a prefix of, nor prefixed by,
+        // any other lane tag, so a speech reply is never mis-claimed by a sibling lane.
+        // The legacy resend `fzs` built-only send-extra prefix (which never claims
+        // replies via a predicate) is the one intentional family relation: `fzsr`
+        // legitimately begins with it, so it is excluded from the disjointness check.
+        for known in KNOWN_PREFIXES {
+            if *known == "fzsr" || *known == "fzs" {
+                continue;
+            }
+            let cand_prefix_of_known = known.starts_with("fzsr");
+            let known_prefix_of_cand = "fzsr".starts_with(known);
+            assert!(
+                !cand_prefix_of_known && !known_prefix_of_cand,
+                "fzsr and {known:?} are not prefix-disjoint"
+            );
+        }
+    }
+    #[test]
     fn group_call_text_reply_routes_only_to_the_group_lane() {
         // A `text` reply carrying an `fzvg`-prefixed @extra is a joinVideoChat
         // response: it must surface the server's join response, not be swallowed as
@@ -5288,6 +5346,110 @@ mod tests {
                 ..
             })
         ));
+    }
+    #[test]
+    fn speech_request_error_routes_failed() {
+        // A `recognizeSpeech` `error` reply carrying an `fzsr:` @extra is correlated by the
+        // lane and must surface as `TgEvent::SpeechRequestFailed`, never as a generic reply.
+        let fail = r#"{"@type":"error","@extra":"fzsr:-1001234567890:4194304000:7","code":400,"message":"bad"}"#;
+        assert!(matches!(
+            super::parse_update(fail),
+            Some(super::TgEvent::SpeechRequestFailed {
+                chat_id,
+                message_id,
+                seq,
+            }) if chat_id == -1001234567890 && message_id == 4194304000 && seq == 7
+        ));
+        // An `ok` reply for the same lane changes nothing; it must route to a benign `Empty`
+        // reply so the session's generic path can ignore it.
+        let ok = r#"{"@type":"ok","@extra":"fzsr:-1001234567890:4194304000:7"}"#;
+        assert!(matches!(
+            super::parse_update(ok),
+            Some(super::TgEvent::Reply {
+                extra,
+                result: super::ReplyResult::Empty,
+            }) if extra == "fzsr:-1001234567890:4194304000:7"
+        ));
+        // A stray `fzsr`-prefixed token with an invalid shape is never claimed by the lane.
+        let malformed = r#"{"@type":"error","@extra":"fzsr:x:2:3","code":400,"message":"bad"}"#;
+        assert!(matches!(
+            super::parse_update(malformed),
+            Some(super::TgEvent::Reply {
+                result: super::ReplyResult::Error { .. },
+                ..
+            })
+        ));
+    }
+    #[test]
+    fn content_update_carries_speech() {
+        // An `updateMessageContent` that re-attaches a voice note's recognized text must carry
+        // the parsed `speech` result on `ContentUpdated`, so the session can detect a
+        // speech-only update (no text/caption/entity change) and avoid disturbing the message.
+        let raw = serde_json::json!({
+            "@type": "updateMessageContent",
+            "chat_id": -1001234567890_i64,
+            "message_id": 4194304000_i64,
+            "new_content": {
+                "@type": "messageVoiceNote",
+                "voice_note": {
+                    "@type": "voiceNote",
+                    "duration": 5,
+                    "waveform": "AA==",
+                    "mime_type": "audio/ogg",
+                    "speech_recognition_result": {
+                        "@type": "speechRecognitionResultText",
+                        "text": "Hello world this is a transcript",
+                    },
+                    "voice": {"@type": "file", "id": 9, "size": 100},
+                },
+            },
+        })
+        .to_string();
+        let ev = super::parse_update(&raw).unwrap();
+        match ev {
+            super::TgEvent::ContentUpdated { speech, .. } => {
+                assert_eq!(
+                    speech,
+                    Some(crate::telegram::model::SpeechResult::Text(
+                        "Hello world this is a transcript".to_string()
+                    ))
+                );
+            }
+            other => panic!("expected ContentUpdated, got {other:?}"),
+        }
+        // A pending partial is carried through the same event.
+        let pending = serde_json::json!({
+            "@type": "updateMessageContent",
+            "chat_id": -1001234567890_i64,
+            "message_id": 4195352576_i64,
+            "new_content": {
+                "@type": "messageVideoNote",
+                "video_note": {
+                    "@type": "videoNote",
+                    "duration": 3,
+                    "waveform": "AA==",
+                    "length": 320,
+                    "speech_recognition_result": {
+                        "@type": "speechRecognitionResultPending",
+                        "partial_text": "Hello wo",
+                    },
+                    "video": {"@type": "file", "id": 11, "size": 200},
+                },
+            },
+        })
+        .to_string();
+        let ev2 = super::parse_update(&pending).unwrap();
+        match ev2 {
+            super::TgEvent::ContentUpdated { speech, .. } => {
+                assert_eq!(
+                    speech,
+                    Some(crate::telegram::model::SpeechResult::Pending(
+                        "Hello wo".to_string()
+                    ))
+                );
+            }
+            other => panic!("expected ContentUpdated, got {other:?}"),
+        }
     }
     #[test]
     fn chat_export_history_replies_route_only_to_the_export_lane() {
