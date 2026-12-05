@@ -58705,9 +58705,19 @@ mod tests {
             .map(|(text, _)| text.clone())
             .unwrap_or_else(|| "<none>".to_string());
         format!(
-            "state={state} notice={notice:?} ffmpeg={}",
+            "state={state} notice={notice:?} {} ffmpeg={}",
+            recorder_diagnostics(session),
             voice_record::ffmpeg_path().display()
         )
+    }
+
+    /// The recorder's ffmpeg stderr tail / exit status while still recording, empty once
+    /// the recorder is gone (its `VideoShared` dies with it).
+    fn recorder_diagnostics(session: &TelegramSession) -> String {
+        match &session.video {
+            VideoState::Recording { recorder } => recorder.failure_diagnostics(),
+            _ => String::new(),
+        }
     }
 
     #[test]

@@ -118,6 +118,28 @@ jobs:
         with:
           persist-credentials: false
 
+      # Diagnostic banner: the exact ffmpeg build the tests will resolve, and whether it
+      # carries the x264/AAC encoders the video-note tests need. Fails only when ffmpeg
+      # is missing, so a codec gap shows up here instead of as opaque test panics.
+      - name: Report ffmpeg build (diagnostic)
+        shell: bash
+        run: |
+          FF="${FUZZYGRAM_FFMPEG:-/usr/bin/ffmpeg}"
+          if [ ! -x "$FF" ]; then
+            # Windows bash-less runners resolve via the checked-in shell default.
+            FF="${FUZZYGRAM_FFMPEG:-C:/ProgramData/chocolatey/lib/ffmpeg/tools/ffmpeg/bin/ffmpeg.exe}"
+          fi
+          if [ ! -x "$FF" ]; then
+            echo "ffmpeg not found at $FF (FUZZYGRAM_FFMPEG=${FUZZYGRAM_FFMPEG:-<unset>})"
+            exit 1
+          fi
+          echo "== ffmpeg -version ($FF)"
+          "$FF" -hide_banner -version
+          echo "== encoders (x264 / aac present?)"
+          "$FF" -hide_banner -encoders 2>/dev/null | grep -E '(^| )libx264( |$)|(^| )aac( |$)' || {
+            echo "WARN: libx264/aac encoder rows not matched in -encoders output"
+          }
+
       - name: Clippy (deny warnings, desktop)
         run: cargo clippy --locked --features desktop --all-targets -- -D warnings
       - name: Tests (locked, desktop)

@@ -390,6 +390,12 @@ struct VideoShared {
     samples_total: AtomicU64,
     /// Whether the auto-stop limit has been reached.
     auto_stopped: AtomicBool,
+    /// Last 4 KiB of the child's stderr (ASCII-sanitized, NULs stripped) for tests to
+    /// report on failure. The drain thread appends; nothing in product code logs it.
+    stderr_tail: Mutex<Vec<u8>>,
+    /// The child's exit status once reaped by [`wait_child_bounded`] / the drop path,
+    /// rendered as `code=N` / `signal=N` / `unknown`. `None` until then.
+    exit_status: Mutex<Option<String>>,
 }
 
 impl VideoShared {
@@ -398,6 +404,20 @@ impl VideoShared {
             preview_frame: Mutex::new(None),
             samples_total: AtomicU64::new(0),
             auto_stopped: AtomicBool::new(false),
+            stderr_tail: Mutex::new(Vec::new()),
+            exit_status: Mutex::new(None),
+        }
+    }
+
+    /// Test-only: the bounded stderr tail plus the reaped exit status, if any. Read by
+    /// the failure diagnostics of the video-note tests; product code never logs it.
+    fn diagnostics(&self) -> String {
+        let tail = self.stderr_tail.lock().unwrap().clone();
+        let tail = String::from_utf8_lossy(&tail).into_owned();
+        let status = self.exit_status.lock().unwrap().clone();
+        match status {
+            Some(s) => format!("exit={s} stderr<<<{tail}>>>"),
+            None => format!("exit=? stderr<<<{tail}>>>"),
         }
     }
 }
@@ -448,6 +468,36 @@ fn video_writer_loop(
     // `stdin` drops here, closing the pipe so ffmpeg sees the audio stream end.
 }
 
+/// The stderr drain thread: appends a bounded, ASCII-sanitized tail of the child's stderr
+/// to `shared` so test diagnostics can show why `ffmpeg` never produced output. Reads
+/// until EOF (the pipe closes when the child dies), so it never outlives the child.
+fn stderr_drain_loop(mut stderr: Box<dyn Read + Send>, shared: Arc<VideoShared>) {
+    const TAIL: usize = 4 * 1024;
+    let mut buf = [0u8; 1024];
+    loop {
+        match stderr.read(&mut buf) {
+            Ok(0) => return,
+            Ok(n) => {
+                let mut tail = shared.stderr_tail.lock().unwrap();
+                for &b in &buf[..n] {
+                    // Keep printable ASCII and newlines; drop the rest (stderr is UTF-8
+                    // prose, so the sanitized tail stays readable).
+                    if (0x20..0x7f).contains(&b) || b == b'\n' {
+                        tail.push(b);
+                    }
+                }
+                let len = tail.len();
+                if len > TAIL {
+                    let drop = len - TAIL;
+                    tail.drain(..drop);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return,
+        }
+    }
+}
+
 /// The preview thread: reads exactly one 160x160 RGBA frame at a time from `ffmpeg`'s
 /// stdout, masks it to a circle, and publishes it as the latest preview frame. Exits when
 /// the pipe closes (the child was stopped/killed).
@@ -478,6 +528,7 @@ pub struct VideoRecorder {
     capture: Option<Box<dyn PcmHandle>>,
     writer: Option<JoinHandle<()>>,
     preview: Option<JoinHandle<()>>,
+    stderr: Option<JoinHandle<()>>,
     child: Option<Child>,
     shared: Arc<VideoShared>,
     tmp: TempDir,
@@ -514,20 +565,25 @@ impl VideoRecorder {
         cmd.args(video_ffmpeg_args(&input, rate, &out));
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         let mut child = cmd.spawn().map_err(|_| VideoRecordError::Ffmpeg)?;
         let stdin = child.stdin.take().ok_or(VideoRecordError::Ffmpeg)?;
         let stdout = child.stdout.take().ok_or(VideoRecordError::Ffmpeg)?;
+        let stderr = child.stderr.take().ok_or(VideoRecordError::Ffmpeg)?;
         let shared = Arc::new(VideoShared::new());
         let writer_shared = Arc::clone(&shared);
         let writer =
             thread::spawn(move || video_writer_loop(rx, Box::new(stdin), rate, writer_shared));
         let preview_shared = Arc::clone(&shared);
         let preview = thread::spawn(move || preview_loop(Box::new(stdout), preview_shared));
+        let stderr_shared = Arc::clone(&shared);
+        let stderr_thread =
+            thread::spawn(move || stderr_drain_loop(Box::new(stderr), stderr_shared));
         Ok(VideoRecorder {
             capture: Some(capture),
             writer: Some(writer),
             preview: Some(preview),
+            stderr: Some(stderr_thread),
             child: Some(child),
             shared,
             tmp,
@@ -555,6 +611,35 @@ impl VideoRecorder {
     /// The private temp directory this recorder is writing into (owning the MP4 file).
     pub fn temp_path(&self) -> &Path {
         self.tmp.path()
+    }
+
+    /// Crate-visible diagnostics for tests: the bounded stderr tail of the `ffmpeg`
+    /// child plus its reaped exit status, if known. Never logged by product code.
+    pub(crate) fn failure_diagnostics(&self) -> String {
+        self.shared.diagnostics()
+    }
+
+    /// Record the reaped exit status (once) so test diagnostics can show how the child
+    /// ended. Renders `code=N` on a clean exit, `signal=N` when terminated, else
+    /// `unknown`.
+    fn record_exit(status: std::process::ExitStatus, shared: &VideoShared) {
+        let text = if let Some(c) = status.code() {
+            format!("code={c}")
+        } else {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                match status.signal() {
+                    Some(s) => format!("signal={s}"),
+                    None => "unknown".to_string(),
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                "unknown".to_string()
+            }
+        };
+        *shared.exit_status.lock().unwrap() = Some(text);
     }
 
     /// Stop capturing and finalize the clip. Consumes the recorder: on success the caller
@@ -604,6 +689,9 @@ impl VideoRecorder {
             let mut last_change = std::time::Instant::now();
             loop {
                 if c.try_wait().map(|s| s.is_some()).unwrap_or(true) {
+                    if let Ok(Some(status)) = c.try_wait() {
+                        Self::record_exit(status, &self.shared);
+                    }
                     exited = true;
                     break;
                 }
@@ -630,9 +718,16 @@ impl VideoRecorder {
             // is sent only after the backlog is safe.
             terminate_gracefully(&mut self.child);
             let _ = match self.child.as_mut() {
-                Some(c) => wait_child_bounded(c, FFMPEG_WAIT),
+                Some(c) => wait_child_bounded(c, &self.shared, FFMPEG_WAIT),
                 None => Some(true),
             };
+        }
+        // The grace loop above may have seen a natural exit without recording it; observe
+        // the final state here so the diagnostics always carry the outcome when reaped.
+        if let Some(c) = self.child.as_mut()
+            && let Ok(Some(status)) = c.try_wait()
+        {
+            Self::record_exit(status, &self.shared);
         }
         let success = self.child.take().is_some() && mp4_finalized(&out);
         let raw_duration = duration_from_file(&out).or_else(|| {
@@ -675,10 +770,12 @@ impl Drop for VideoRecorder {
         self.capture.take();
         if let Some(mut c) = self.child.take() {
             match c.try_wait() {
-                Ok(Some(_)) => {}
+                Ok(Some(status)) => Self::record_exit(status, &self.shared),
                 _ => {
-                    let _ = c.kill();
-                    let _ = c.wait();
+                    let killed = c.kill().and_then(|_| c.wait());
+                    if let Ok(status) = killed {
+                        Self::record_exit(status, &self.shared);
+                    }
                 }
             }
         }
@@ -688,6 +785,11 @@ impl Drop for VideoRecorder {
         if let Some(p) = self.preview.take() {
             join_writer_bounded(p, PREVIEW_JOIN_WAIT);
         }
+        // The stderr drain ends on its own once the child (and its pipe) is gone; the
+        // bound only guards a pathological stall, mirroring the preview join.
+        if let Some(s) = self.stderr.take() {
+            join_writer_bounded(s, PREVIEW_JOIN_WAIT);
+        }
     }
 }
 
@@ -695,22 +797,34 @@ impl Drop for VideoRecorder {
 /// exit in time is killed and reaped. Returns `Some(true)` on a clean exit, `Some(false)`
 /// on an error exit, and `None` if it had to be killed or the wait failed. Never blocks
 /// past `timeout` (the UI cannot freeze on a hung encoder). Mirrors `voice_record`.
-fn wait_child_bounded(child: &mut Child, timeout: std::time::Duration) -> Option<bool> {
+/// On every observed outcome the rendered status is stored in `shared` for diagnostics.
+fn wait_child_bounded(
+    child: &mut Child,
+    shared: &VideoShared,
+    timeout: std::time::Duration,
+) -> Option<bool> {
     let deadline = std::time::Instant::now() + timeout;
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return Some(status.success()),
+            Ok(Some(status)) => {
+                VideoRecorder::record_exit(status, shared);
+                return Some(status.success());
+            }
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    let killed = child.kill().and_then(|_| child.wait());
+                    if let Ok(status) = killed {
+                        VideoRecorder::record_exit(status, shared);
+                    }
                     return None;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                let killed = child.kill().and_then(|_| child.wait());
+                if let Ok(status) = killed {
+                    VideoRecorder::record_exit(status, shared);
+                }
                 return None;
             }
         }
@@ -1181,10 +1295,11 @@ mod tests {
         }
         assert!(
             saw_preview,
-            "preview should publish a frame (samples={}s, mp4_exists={}, ffmpeg={})",
+            "preview should publish a frame (samples={}s, mp4_exists={}, ffmpeg={}, recorder={})",
             rec.duration_secs(),
             rec.temp_path().join("video.mp4").is_file(),
-            ffmpeg_path().display()
+            ffmpeg_path().display(),
+            rec.failure_diagnostics()
         );
         // Let the recorder traffic settle, then finalize. The temp path is captured before
         // `stop` consumes the recorder so a failure can name the files it left behind.
@@ -1192,7 +1307,8 @@ mod tests {
         let temp_path = rec.temp_path().to_path_buf();
         let clip = rec.stop().unwrap_or_else(|e| {
             panic!(
-                "encode should succeed ({e:?}; mp4_exists={}, mp4_len={}, ffmpeg={})",
+                "encode should succeed ({e:?}; mp4_exists={}, mp4_len={}, ffmpeg={}, recorder=exit/err unavailable after stop)"
+                ,
                 temp_path.join("video.mp4").is_file(),
                 std::fs::metadata(temp_path.join("video.mp4"))
                     .map(|m| m.len())
