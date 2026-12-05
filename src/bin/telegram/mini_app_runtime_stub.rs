@@ -152,7 +152,49 @@ impl MiniAppRuntime {
 }
 
 /// Resolve the configured viewer helper. On this platform there is no helper, so
-/// the session's `viewer_binary().is_none()` fail-closed gate always fires.
+/// the session's `viewer_binary().is_none()` fail-closed gate always fires. A
+/// `#[cfg(test)]`-only override may temporarily supply a path so tests can exercise
+/// the "viewer is available" path; production always resolves to `None`.
 pub fn viewer_binary() -> Option<std::path::PathBuf> {
+    #[cfg(test)]
+    if let Some(forced) = TEST_VIEWER.with(|cell| cell.borrow().clone()) {
+        return forced;
+    }
     None
+}
+
+/// A `#[cfg(test)]`-only override for the resolved viewer helper (see
+/// [`viewer_binary`]). Per-thread, consulted before the platform behaviour in test
+/// builds only; production resolution is unchanged.
+///
+/// The cell holds an outer `Option` meaning "is an override installed at all". The
+/// inner `Option` is the forced value: `Some(path)` forces that viewer, `None` forces
+/// the viewer absent. An outer `None` (the default) means no override, so the normal
+/// resolution (env var / platform) proceeds.
+#[cfg(test)]
+use std::cell::RefCell;
+#[cfg(test)]
+thread_local! {
+    static TEST_VIEWER: RefCell<Option<Option<std::path::PathBuf>>> = const { RefCell::new(None) };
+}
+
+/// Restores the previous test-viewer override when dropped. Test-only.
+#[cfg(test)]
+pub(crate) struct TestViewerGuard(Option<Option<std::path::PathBuf>>);
+#[cfg(test)]
+impl Drop for TestViewerGuard {
+    fn drop(&mut self) {
+        TEST_VIEWER.with(|cell| cell.replace(self.0.take()));
+    }
+}
+
+/// Install a test-only viewer-helper override and return a guard restoring the prior
+/// value on drop. `Some(path)` sets the viewer to `path`; `None` forces the viewer
+/// absent (so a test can exercise the fail-closed path even when a real helper is
+/// configured). Mirrors [`crate::telegram::mini_app_runtime::set_test_viewer`] so the
+/// host code can use the same seam on every platform. Test-only.
+#[cfg(test)]
+pub(crate) fn set_test_viewer(override_path: Option<std::path::PathBuf>) -> TestViewerGuard {
+    let prev = TEST_VIEWER.with(|cell| cell.replace(Some(override_path)));
+    TestViewerGuard(prev)
 }

@@ -1308,9 +1308,58 @@ mod tests {
     use super::*;
     use crate::telegram::favorites::{FavoritesEntry, StickerFormat};
     use std::path::{Path, PathBuf};
+    use std::sync::OnceLock;
 
     fn have_ffmpeg() -> bool {
         Player::available(Path::new("/usr/bin/ffmpeg"))
+    }
+
+    /// Panic (never skip) when a drawer playback test cannot find the FFmpeg binary the
+    /// decode worker will use, naming the resolved path and the `FUZZYGRAM_FFMPEG`
+    /// override. The worker resolves it through `PlaybackConfig::default()` (env override
+    /// else platform default), so this must match that resolution, not the `/usr/bin`-only
+    /// [`have_ffmpeg`] gate used by the non-playback tests.
+    fn require_ffmpeg() {
+        let cfg = PlaybackConfig::default();
+        if !Player::available(&cfg.ffmpeg) {
+            let override_hint = match std::env::var_os("FUZZYGRAM_FFMPEG") {
+                Some(v) => format!(" (FUZZYGRAM_FFMPEG={v:?})"),
+                None => String::new(),
+            };
+            panic!(
+                "drawer playback tests need an ffmpeg binary at {:?}{override_hint}; \
+                 set FUZZYGRAM_FFMPEG to that binary",
+                cfg.ffmpeg
+            );
+        }
+    }
+
+    /// A real, valid fixture directory containing a decodable 1x1 GIF. The async decode
+    /// worker canonicalizes the source path; a nonexistent `/fixture/dance.mp4` returns
+    /// `MissingFile`, whose error races the `Playing`/`Stopped` assertions under load.
+    /// Pointing the playback tests at a real file that actually decodes makes them
+    /// deterministic on every platform and drops the POSIX `/fixture` literal.
+    fn fixture_root() -> PathBuf {
+        static ROOT: OnceLock<PathBuf> = OnceLock::new();
+        ROOT.get_or_init(|| {
+            let dir =
+                std::env::temp_dir().join(format!("fz-drawer-fixture-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            // Minimal valid 1x1 transparent GIF (decoded by FFmpeg on every CI platform).
+            std::fs::write(
+                dir.join("dance.gif"),
+                [
+                    0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00,
+                    0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0x21, 0xf9, 0x04, 0x01, 0x00, 0x00, 0x00,
+                    0x00, 0x2c, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02,
+                    0x44, 0x01, 0x00, 0x3b,
+                ],
+            )
+            .unwrap();
+            dir
+        })
+        .clone()
     }
 
     fn animation() -> FavoritesEntry {
@@ -1360,7 +1409,12 @@ mod tests {
         TdFile {
             id,
             size: 1024,
-            local_path: Some("/fixture/dance.mp4".into()),
+            local_path: Some(
+                fixture_root()
+                    .join("dance.gif")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
             download_completed: true,
             downloaded_prefix_size: 1024,
             download_offset: 0,
@@ -1373,7 +1427,12 @@ mod tests {
         TdFile {
             id,
             size: 1024,
-            local_path: Some("/fixture/dance.mp4".into()),
+            local_path: Some(
+                fixture_root()
+                    .join("dance.gif")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
             download_completed: true,
             downloaded_prefix_size: 1024,
             download_offset: 1,
@@ -1383,7 +1442,7 @@ mod tests {
     #[test]
     fn inactive_completed_downloads_are_evictable() {
         let now = Instant::now();
-        let mut preview = DrawerPreview::new(PathBuf::from("/fixture"));
+        let mut preview = DrawerPreview::new(fixture_root());
         preview.max_entries = 1;
         let entry = animation();
         preview.begin_frame(now);
@@ -1444,7 +1503,7 @@ mod tests {
 
     #[test]
     fn active_tile_issues_one_download_and_inactive_does_not() {
-        let mut dp = DrawerPreview::new(PathBuf::from("/fixture"));
+        let mut dp = DrawerPreview::new(fixture_root());
         let now = Instant::now();
 
         // A hidden tile issues nothing.
@@ -1489,7 +1548,8 @@ mod tests {
 
     #[test]
     fn transfer_completion_moves_to_ready_and_then_opens_a_player() {
-        let mut dp = DrawerPreview::new(PathBuf::from("/fixture"));
+        require_ffmpeg();
+        let mut dp = DrawerPreview::new(fixture_root());
         let now = Instant::now();
         dp.begin_frame(now);
         assert!(matches!(dp.on_tile(&animation(), true), TileAction::None));
@@ -1499,7 +1559,12 @@ mod tests {
         dp.handle_update(&TdFile {
             id: 7,
             size: 100,
-            local_path: Some("/fixture/dance.mp4".into()),
+            local_path: Some(
+                fixture_root()
+                    .join("dance.gif")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
             download_completed: false,
             downloaded_prefix_size: 50,
             download_offset: 0,
@@ -1513,7 +1578,12 @@ mod tests {
         dp.handle_update(&TdFile {
             id: 7,
             size: 100,
-            local_path: Some("/fixture/dance.mp4".into()),
+            local_path: Some(
+                fixture_root()
+                    .join("dance.gif")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
             download_completed: true,
             downloaded_prefix_size: 100,
             download_offset: 0,
@@ -1524,8 +1594,8 @@ mod tests {
         );
         assert!(dp.tiles["u-anim"].path.is_some());
 
-        // The next active frame opens a player (missing file: the worker reports the
-        // error asynchronously, but the player handle exists and has no frames yet).
+        // The next active frame opens a player: the player handle exists synchronously and
+        // the decodable fixture yields no asynchronous error.
         dp.begin_frame(now + Duration::from_millis(16));
         assert!(matches!(dp.on_tile(&animation(), true), TileAction::None));
         assert_eq!(
@@ -1537,7 +1607,8 @@ mod tests {
 
     #[test]
     fn end_frame_stops_a_tile_that_was_not_active() {
-        let mut dp = DrawerPreview::new(PathBuf::from("/fixture"));
+        require_ffmpeg();
+        let mut dp = DrawerPreview::new(fixture_root());
         let now = Instant::now();
         // Drive it to Ready, then open a player on the next active frame.
         dp.begin_frame(now);
@@ -1545,10 +1616,15 @@ mod tests {
         let _ = dp.end_frame();
         dp.handle_update(&TdFile {
             id: 7,
-            size: 100,
-            local_path: Some("/fixture/dance.mp4".into()),
+            size: 1024,
+            local_path: Some(
+                fixture_root()
+                    .join("dance.gif")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
             download_completed: true,
-            downloaded_prefix_size: 100,
+            downloaded_prefix_size: 1024,
             download_offset: 0,
         });
         dp.begin_frame(now + Duration::from_millis(16));
@@ -1573,7 +1649,7 @@ mod tests {
 
     #[test]
     fn clear_resets_everything() {
-        let mut dp = DrawerPreview::new(PathBuf::from("/fixture"));
+        let mut dp = DrawerPreview::new(fixture_root());
         let now = Instant::now();
         dp.begin_frame(now);
         dp.on_tile(&animation(), true);
@@ -1586,7 +1662,8 @@ mod tests {
 
     #[test]
     fn set_epoch_same_epoch_is_a_noop() {
-        let mut dp = DrawerPreview::new(PathBuf::from("/fixture"));
+        require_ffmpeg();
+        let mut dp = DrawerPreview::new(fixture_root());
         let now = Instant::now();
         dp.begin_frame(now);
         dp.on_tile(&animation(), true);
@@ -1611,7 +1688,7 @@ mod tests {
 
     #[test]
     fn set_epoch_changed_epoch_clears_pending_and_rejects_stale() {
-        let mut dp = DrawerPreview::new(PathBuf::from("/fixture"));
+        let mut dp = DrawerPreview::new(fixture_root());
         let now = Instant::now();
         dp.begin_frame(now);
         dp.on_tile(&animation(), true);
@@ -1640,7 +1717,7 @@ mod tests {
 
     #[test]
     fn file_id_change_for_a_stable_identity_resets_the_tile() {
-        let mut dp = DrawerPreview::new(PathBuf::from("/fixture"));
+        let mut dp = DrawerPreview::new(fixture_root());
         let now = Instant::now();
         dp.begin_frame(now);
         dp.on_tile(&animation(), true); // file_id 7, token fzdp:0
@@ -1677,7 +1754,7 @@ mod tests {
 
     #[test]
     fn a_failed_tile_is_retried_only_after_deactivation() {
-        let mut dp = DrawerPreview::new(PathBuf::from("/fixture"));
+        let mut dp = DrawerPreview::new(fixture_root());
         let now = Instant::now();
         dp.begin_frame(now);
         dp.on_tile(&animation(), true);
@@ -1708,7 +1785,7 @@ mod tests {
 
     #[test]
     fn error_only_retires_the_matching_download() {
-        let mut dp = DrawerPreview::new(PathBuf::from("/fixture"));
+        let mut dp = DrawerPreview::new(fixture_root());
         dp.begin_frame(Instant::now());
         dp.on_tile(&animation(), true);
         assert_eq!(dp.end_frame().len(), 1);
@@ -1723,7 +1800,7 @@ mod tests {
 
     #[test]
     fn hidden_drawer_does_not_issue_new_downloads() {
-        let mut dp = DrawerPreview::new(PathBuf::from("/fixture"));
+        let mut dp = DrawerPreview::new(fixture_root());
         let now = Instant::now();
         dp.set_visible(false);
         dp.begin_frame(now);
@@ -1745,7 +1822,7 @@ mod tests {
 
     #[test]
     fn extra_tokens_are_never_reused_while_pending() {
-        let mut dp = DrawerPreview::new(PathBuf::from("/fixture"));
+        let mut dp = DrawerPreview::new(fixture_root());
         let mut seen = std::collections::HashSet::new();
         for _ in 0..1000 {
             let extra = dp.allocate_extra().unwrap();
@@ -1769,7 +1846,7 @@ mod tests {
 
     #[test]
     fn handle_reply_ignores_foreign_or_malformed_extra() {
-        let mut dp = DrawerPreview::new(PathBuf::from("/fixture"));
+        let mut dp = DrawerPreview::new(fixture_root());
         let now = Instant::now();
         dp.begin_frame(now);
         dp.on_tile(&animation(), true);

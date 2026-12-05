@@ -10,7 +10,7 @@
 //! This module holds no application state beyond the transient [`WallpaperCache`].
 use super::theme::Palette;
 use eframe::egui::{self, Shape, TextureId, epaint::WHITE_UV};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
@@ -207,13 +207,18 @@ const MAX_TEXTURES: usize = 4;
 #[derive(Default)]
 pub struct WallpaperCache {
     images: HashMap<PathBuf, CachedImage>,
-    lru: VecDeque<PathBuf>,
+    /// A monotonically increasing recency stamp used to order eviction, so the
+    /// least-recently-used texture is evicted deterministically. An explicit counter
+    /// (not filesystem mtime or the wall clock) keeps recency stable across platforms
+    /// and under coarse timestamp granularity / `\\?\`-prefixed temp paths.
+    order: u64,
     failures: HashMap<(PathBuf, SystemTime, u64), String>,
     last_error: Option<String>,
 }
 struct CachedImage {
     mtime: SystemTime,
     len: u64,
+    recency: u64,
     texture: egui::TextureHandle,
 }
 impl WallpaperCache {
@@ -223,20 +228,33 @@ impl WallpaperCache {
     pub fn last_error(&self) -> Option<&str> {
         self.last_error.as_deref()
     }
-    /// Mark `path` as most-recently-used (moves it to the back of the LRU order).
+    /// Mark `path` as most-recently-used by assigning it the next recency stamp.
     fn touch(&mut self, path: &PathBuf) {
-        if let Some(pos) = self.lru.iter().position(|p| p == path) {
-            self.lru.remove(pos);
+        if let Some(cached) = self.images.get_mut(path) {
+            self.order = self.order.wrapping_add(1);
+            cached.recency = self.order;
         }
-        self.lru.push_back(path.clone());
     }
     /// Insert a decoded texture and evict the least-recently-used beyond [`MAX_TEXTURES`].
-    fn insert(&mut self, path: PathBuf, img: CachedImage) {
-        self.images.insert(path.clone(), img);
-        self.touch(&path);
+    fn insert(&mut self, path: PathBuf, mut img: CachedImage) {
+        self.order = self.order.wrapping_add(1);
+        img.recency = self.order;
+        self.images.insert(path, img);
+        self.evict_over_capacity();
+    }
+    /// Evict until [`images`] is at or below [`MAX_TEXTURES`], dropping the entry with
+    /// the lowest recency stamp (the least recently used).
+    fn evict_over_capacity(&mut self) {
         while self.images.len() > MAX_TEXTURES {
-            if let Some(evict) = self.lru.pop_front() {
-                self.images.remove(&evict);
+            let oldest = self
+                .images
+                .iter()
+                .min_by_key(|(_, c)| c.recency)
+                .map(|(path, _)| path.clone());
+            if let Some(oldest) = oldest {
+                self.images.remove(&oldest);
+            } else {
+                break;
             }
         }
     }
@@ -404,6 +422,7 @@ fn image_texture(
                 CachedImage {
                     mtime,
                     len,
+                    recency: 0,
                     texture: handle,
                 },
             );
@@ -513,15 +532,16 @@ mod tests {
     #[test]
     fn image_validation_rejects_bad_extension_and_directories() {
         let dir = tempfile::tempdir().unwrap();
-        let png = dir.path().join("ok.png");
+        let root = dir.path().canonicalize().unwrap();
+        let png = root.join("ok.png");
         std::fs::write(&png, b"\x89PNG\r\n\x1a\n").unwrap();
         assert_eq!(validate_image_path(&png), Ok(png.clone()));
-        let bad = dir.path().join("photo.gif");
+        let bad = root.join("photo.gif");
         std::fs::write(&bad, b"GIF89a").unwrap();
         assert!(validate_image_path(&bad).is_err());
-        let missing = dir.path().join("nope.png");
+        let missing = root.join("nope.png");
         assert!(validate_image_path(&missing).is_err());
-        assert!(validate_image_path(dir.path()).is_err());
+        assert!(validate_image_path(&root).is_err());
         assert!(!validate_image_path(&bad).unwrap_err().contains("photo.gif"));
     }
     #[test]
@@ -650,17 +670,17 @@ mod tests {
     #[test]
     fn texture_cache_is_lru_capped() {
         let dir = tempfile::tempdir().expect("tempdir");
+        let canonical = dir.path().canonicalize().expect("canonicalize");
         let ctx = egui::Context::default();
         let mut cache = WallpaperCache::default();
         let mut paths = Vec::new();
         for i in 0..(MAX_TEXTURES + 2) {
-            let path = dir.path().join(format!("wp{i}.png"));
+            let path = canonical.join(format!("wp{i}.png"));
             write_png(&path, 2, 2);
             assert!(image_texture(&mut cache, path.to_str().unwrap(), &ctx).is_ok());
             paths.push(path);
         }
         assert!(cache.images.len() <= MAX_TEXTURES);
-        assert!(cache.lru.len() <= MAX_TEXTURES);
         // The earliest-inserted (least recently used) texture is evicted.
         assert!(!cache.images.contains_key(&paths[0]));
         assert!(cache.images.contains_key(&paths[MAX_TEXTURES + 1]));

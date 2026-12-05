@@ -955,8 +955,49 @@ fn parse_bridge_message(rest: &str) -> Option<BridgeMessage> {
 
 // ----------------------------------------------------------------- viewer binary
 
+/// A `#[cfg(test)]`-only override for the resolved viewer helper, letting tests
+/// exercise the "viewer is available" path on platforms that have no native helper
+/// (macOS, Windows) and force the fail-closed path deterministically. The override is
+/// per-thread and is consulted before the real resolution in test builds only;
+/// production resolution is unchanged and defaults to the platform behaviour.
+///
+/// The cell holds an outer `Option` meaning "is an override installed at all". The
+/// inner `Option` is the forced value: `Some(path)` forces that viewer, `None` forces
+/// the viewer absent. An outer `None` (the default) means no override, so the normal
+/// resolution (env var / platform) proceeds.
+#[cfg(test)]
+use std::cell::RefCell;
+#[cfg(test)]
+thread_local! {
+    static TEST_VIEWER: RefCell<Option<Option<PathBuf>>> = const { RefCell::new(None) };
+}
+
+/// Restores the previous test-viewer override when dropped. Test-only.
+#[cfg(test)]
+pub(crate) struct TestViewerGuard(Option<Option<PathBuf>>);
+#[cfg(test)]
+impl Drop for TestViewerGuard {
+    fn drop(&mut self) {
+        TEST_VIEWER.with(|cell| cell.replace(self.0.take()));
+    }
+}
+
+/// Install a test-only viewer-helper override and return a guard restoring the prior
+/// value on drop. `Some(path)` sets the viewer to `path`; `None` forces the viewer
+/// absent (so a test can exercise the fail-closed path even when a real helper is
+/// configured). Works on every platform; production never sees it. Test-only.
+#[cfg(test)]
+pub(crate) fn set_test_viewer(override_path: Option<PathBuf>) -> TestViewerGuard {
+    let prev = TEST_VIEWER.with(|cell| cell.replace(Some(override_path)));
+    TestViewerGuard(prev)
+}
+
 /// Resolve the explicitly configured Linux helper. Never search the checkout or PATH.
 pub fn viewer_binary() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(forced) = TEST_VIEWER.with(|cell| cell.borrow().clone()) {
+        return forced;
+    }
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::PermissionsExt;

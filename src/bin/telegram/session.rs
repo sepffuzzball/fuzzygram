@@ -39913,15 +39913,15 @@ mod tests {
         assert_eq!(closes.len(), 1);
         assert_eq!(closes[0]["web_app_launch_id"], "-77");
     }
-    /// Point the Mini App viewer helper at an absolute executable so a launch is not gated
-    /// as "unavailable" in tests. Uses the current test binary, which is always on disk and
-    /// executable; a viewer is never actually spawned in these tests.
-    fn enable_mini_app_viewer() {
-        // SAFETY: test-only; no concurrent reader depends on a missing helper.
+    /// Point the Mini App viewer helper at the current test binary so a launch is not
+    /// gated as "unavailable" in tests, on every platform. The native viewer helper is
+    /// Linux-only, so this uses the test-only override seam (not an env var that a
+    /// macOS/Windows runtime would ignore). The current test binary is always on disk and
+    /// executable; a viewer is never actually spawned in these tests. The returned guard
+    /// must be held for the test's duration and restores the prior value on drop.
+    fn enable_mini_app_viewer() -> mini_app_runtime::TestViewerGuard {
         let exe = std::env::current_exe().expect("test binary path");
-        unsafe {
-            std::env::set_var("FUZZYGRAM_MINI_APP_VIEWER", exe.as_os_str());
-        }
+        mini_app_runtime::set_test_viewer(Some(exe))
     }
     /// Build an identity: a private bot chat (id == user id == 42) with the given user
     /// kind, opened as the selected chat.
@@ -40033,7 +40033,7 @@ mod tests {
     }
     #[test]
     fn bot_menu_launch_requires_consent_and_verified_bot() {
-        enable_mini_app_viewer();
+        let _viewer = enable_mini_app_viewer();
         let fake = FakeClient::new();
         let handle = fake.clone();
         let mut session = bot_chat_session(&handle, UserKind::Bot);
@@ -40061,8 +40061,34 @@ mod tests {
         );
     }
     #[test]
+    fn bot_menu_launch_fail_closed_when_viewer_absent() {
+        // Force the viewer absent. `set_test_viewer(None)` is the "no viewer" override
+        // and is consulted before the env var, so on a dev machine (even one with
+        // FUZZYGRAM_MINI_APP_VIEWER set) the fail-closed branch is deterministic: a menu
+        // tap must issue no consent and no `openWebApp`, and report the helper as
+        // unavailable.
+        let _viewer = mini_app_runtime::set_test_viewer(None);
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = bot_chat_session(&handle, UserKind::Bot);
+        seed_menu_button(&mut session, 42);
+        session.launch_bot_menu(42, 42);
+        assert!(
+            session.mini_app_consent.is_none(),
+            "no consent without a viewer"
+        );
+        assert!(
+            !fake.sent_any("openWebApp"),
+            "no openWebApp without a viewer"
+        );
+        assert_eq!(
+            session.note,
+            "Mini App preview is unavailable (viewer helper not found)."
+        );
+    }
+    #[test]
     fn restricted_bot_menu_launch_is_blocked() {
-        enable_mini_app_viewer();
+        let _viewer = enable_mini_app_viewer();
         let fake = FakeClient::new();
         let handle = fake.clone();
         let mut session = bot_chat_session(&handle, UserKind::RestrictedBot);
@@ -58704,6 +58730,8 @@ mod tests {
     #[test]
     fn video_recording_start_stop_produces_two_second_preview() {
         require_video_ffmpeg();
+        // Real encode: serialize against the other ffmpeg encode tests.
+        let _guard = video_note_record::test_encode_guard();
         let fake = FakeClient::new();
         let handle = fake.clone();
         let mut session = video_test_session(&fake, &handle);
@@ -58729,6 +58757,8 @@ mod tests {
     #[test]
     fn video_auto_stop_polls_and_moves_to_preview_on_its_own() {
         require_video_ffmpeg();
+        // Real encode: serialize against the other ffmpeg encode tests.
+        let _guard = video_note_record::test_encode_guard();
         let fake = FakeClient::new();
         let handle = fake.clone();
         let mut session = video_test_session(&fake, &handle);
@@ -58751,7 +58781,11 @@ mod tests {
         // once the writer reaches the limit, moving straight to a Preview.
         let ctx = egui::Context::default();
         let mut previewed = false;
-        for _ in 0..300 {
+        // Deadline-based wait: on minimal CI runners a 60 s recording can take much longer
+        // than the former 300x50 ms fixed budget (up to 15 s); wait up to 30 s instead
+        // and do not surface a fixed-iteration cap as a test failure.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
             let _ = ctx.run(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
@@ -58779,6 +58813,8 @@ mod tests {
     #[test]
     fn video_preview_keeps_last_masked_frame() {
         require_video_ffmpeg();
+        // Real encode: serialize against the other ffmpeg encode tests.
+        let _guard = video_note_record::test_encode_guard();
         let fake = FakeClient::new();
         let handle = fake.clone();
         let mut session = video_test_session(&fake, &handle);
@@ -58796,7 +58832,10 @@ mod tests {
         // Wait until the live preview has published a round-masked frame, so the still frame
         // captured at stop time is guaranteed to exist.
         let mut saw_frame = false;
-        for _ in 0..200 {
+        // Deadline-based wait: on a heavily loaded CI runner the encoder may need more than
+        // the former 200x10 ms fixed budget (2 s); wait up to 30 s instead.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
             if let VideoState::Recording { recorder } = &session.video
                 && recorder.preview_frame().is_some()
             {
@@ -58868,6 +58907,8 @@ mod tests {
     #[test]
     fn video_record_preview_send_round_trip() {
         require_video_ffmpeg();
+        // Real encode: serialize against the other ffmpeg encode tests.
+        let _guard = video_note_record::test_encode_guard();
         let fake = FakeClient::new();
         let handle = fake.clone();
         let mut session = video_test_session(&fake, &handle);
@@ -58898,6 +58939,8 @@ mod tests {
     #[test]
     fn video_too_short_discards_and_never_sends() {
         require_video_ffmpeg();
+        // Real encode: serialize against the other ffmpeg encode tests.
+        let _guard = video_note_record::test_encode_guard();
         let fake = FakeClient::new();
         let handle = fake.clone();
         let mut session = video_test_session(&fake, &handle);
@@ -58932,6 +58975,8 @@ mod tests {
     #[test]
     fn video_cancel_during_recording_clears_state_and_sends_nothing() {
         require_video_ffmpeg();
+        // Real encode: serialize against the other ffmpeg encode tests.
+        let _guard = video_note_record::test_encode_guard();
         let fake = FakeClient::new();
         let handle = fake.clone();
         let mut session = video_test_session(&fake, &handle);
@@ -58955,6 +59000,8 @@ mod tests {
     #[test]
     fn video_chat_switch_clears_recording_and_preview() {
         require_video_ffmpeg();
+        // Real encode: serialize against the other ffmpeg encode tests.
+        let _guard = video_note_record::test_encode_guard();
         let fake = FakeClient::new();
         let handle = fake.clone();
         let mut session = video_test_session(&fake, &handle);
@@ -58997,6 +59044,8 @@ mod tests {
     #[test]
     fn video_auth_reset_clears_recording() {
         require_video_ffmpeg();
+        // Real encode: serialize against the other ffmpeg encode tests.
+        let _guard = video_note_record::test_encode_guard();
         let fake = FakeClient::new();
         let handle = fake.clone();
         let mut session = video_test_session(&fake, &handle);

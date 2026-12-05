@@ -1489,7 +1489,7 @@ mod tests {
 
     #[test]
     fn resolve_prefers_an_absolute_env_path() {
-        let env = Path::new("/opt/ntgcalls/lib/libntgcalls.so");
+        let env = crate::telegram::test_abs("/opt/ntgcalls/lib/libntgcalls.so");
         let got = resolve_from(Some(env.as_os_str()), Path::new(DEFAULT_NTGCALLS_PATH))
             .expect("an absolute env path must win");
         assert_eq!(got, env);

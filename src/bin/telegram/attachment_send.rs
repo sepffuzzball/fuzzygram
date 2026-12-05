@@ -613,9 +613,9 @@ mod tests {
             validate_local_file(Path::new("relative.txt"), limits),
             Err(ValidationError::NotAbsolute)
         );
-        let missing = Path::new("/definitely/not/here-987123.txt");
+        let missing = crate::telegram::test_abs("/definitely/not/here-987123.txt");
         assert_eq!(
-            validate_local_file(missing, limits),
+            validate_local_file(&missing, limits),
             Err(ValidationError::Missing)
         );
         let dir = temp_dir("a");
@@ -675,8 +675,8 @@ mod tests {
 
     #[test]
     fn build_send_message_is_exact_pinned_shape() {
-        let json = build_send_message(42, Path::new("/tmp/a.zip"), "", "tok-1")
-            .expect("absolute path builds");
+        let path = crate::telegram::test_abs("/tmp/a.zip");
+        let json = build_send_message(42, &path, "", "tok-1").expect("absolute path builds");
         let v: Value = serde_json::from_str(&json).unwrap();
         assert_eq!(v["@type"], "sendMessage");
         assert_eq!(v["@extra"], "tok-1");
@@ -689,7 +689,7 @@ mod tests {
         assert_eq!(v["input_message_content"]["@type"], "inputMessageDocument");
         assert_eq!(
             v["input_message_content"]["document"]["document"]["path"],
-            "/tmp/a.zip"
+            path.to_str().unwrap()
         );
         assert_eq!(v["input_message_content"]["caption"]["text"], "");
     }
@@ -705,7 +705,7 @@ mod tests {
     #[test]
     fn set_path_derives_name_and_requires_absolute() {
         let mut d = AttachmentDraft::new();
-        d.set_path(PathBuf::from("/tmp/file.bin"));
+        d.set_path(crate::telegram::test_abs("/tmp/file.bin"));
         assert_eq!(d.display_name, "file.bin");
         assert!(d.path.is_absolute());
         // Relative path re-validates as NotAbsolute.

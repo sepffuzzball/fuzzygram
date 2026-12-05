@@ -494,19 +494,27 @@ impl AccountRegistry {
 /// Validate a stored slot directory: it must be root-relative and must not climb
 /// out of the root via `..`.
 fn validate_dir(dir: &str) -> Result<(), String> {
-    let path = Path::new(dir);
-    if path.is_absolute() {
-        return Err(format!(
-            "Account slot directory '{dir}' must be root-relative."
-        ));
-    }
-    if path
-        .components()
-        .any(|component| matches!(component, Component::ParentDir))
-    {
-        return Err(format!(
-            "Account slot directory '{dir}' must not contain '..'."
-        ));
+    // Reject any directory that is not a purely root-relative chain of normal
+    // components: it must not carry a root, a drive prefix, or a `..` climb.
+    // This is a lexical check over the components, not `Path::is_absolute`,
+    // which is platform-dependent (on Windows a path like "/abs/path" has a
+    // root component but is not "absolute"). Checking the components directly
+    // rejects "/abs/path" and "C:\\x" on every platform, so the registry stays
+    // portable.
+    for component in Path::new(dir).components() {
+        match component {
+            Component::Normal(_) | Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(format!(
+                    "Account slot directory '{dir}' must not contain '..'."
+                ));
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "Account slot directory '{dir}' must be root-relative."
+                ));
+            }
+        }
     }
     Ok(())
 }

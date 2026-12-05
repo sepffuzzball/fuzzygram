@@ -2027,7 +2027,11 @@ mod tests {
         assert!(b_bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]));
     }
 
-    #[cfg(unix)]
+    // APFS rejects a non-UTF-8 filename ("Illegal byte sequence"), so this
+    // sub-second-UTF-8 test cannot create its file there; the subject (a non-UTF-8
+    // path is rejected and never staged) is only exercised on filesystems that
+    // accept non-UTF-8 names.
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn non_utf8_path_is_rejected_and_not_staged() {
         use std::ffi::OsStr;

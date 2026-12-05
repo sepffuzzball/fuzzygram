@@ -585,15 +585,20 @@ impl VideoRecorder {
             let total = self.shared.samples_total.load(Ordering::Relaxed);
             Some(total as f64 / self.audio_rate as f64)
         });
+        // A recording under one second is discarded (raw, un-rounded duration).
+        // The duration test runs BEFORE the MP4-finalization check: the muxer only
+        // writes its trailer on process teardown, so when an early stop races the
+        // encoder under load the moov atom may not be present yet. Classifying a
+        // sub-second recording as TooShort first keeps such a clip (correctly) a
+        // "Recording too short" discard rather than an ffmpeg/camera error.
+        if raw_duration.unwrap_or(1.0) < 1.0 {
+            return Err(VideoRecordError::TooShort);
+        }
         if !success || !mp4_finalized(&out) {
             return Err(match self.input {
                 VideoInput::V4l2 { .. } => VideoRecordError::OpenCamera,
                 VideoInput::Lavfi { .. } => VideoRecordError::Ffmpeg,
             });
-        }
-        // A recording under one second is discarded (raw, un-rounded duration).
-        if raw_duration.unwrap_or(1.0) < 1.0 {
-            return Err(VideoRecordError::TooShort);
         }
         let duration = raw_duration.map(rounded_duration).unwrap_or(1);
         let tmp = std::mem::replace(&mut self.tmp, TempDir::disarmed());
@@ -777,6 +782,24 @@ pub fn build_video_send_message(
         })
         .to_string(),
     )
+}
+
+// ------------------------------------------------------------------ encode tests
+
+/// Serialises the real-`ffmpeg` encode tests across `video_note_record.rs` and
+/// `session.rs`. Several tests spawn an actual `ffmpeg` process and assert on its
+/// timing-sensitive output; running them concurrently contends for CPU and makes
+/// those asserts flaky. Only one encode is allowed at a time. The lock is
+/// poison-tolerant: a panicking test must not lock the rest of the suite out.
+#[cfg(test)]
+pub(crate) static TEST_ENCODE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Acquire the real-encode test lock, recovering from a poisoned mutex.
+#[cfg(test)]
+pub(crate) fn test_encode_guard() -> std::sync::MutexGuard<'static, ()> {
+    TEST_ENCODE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[cfg(test)]
@@ -1075,6 +1098,8 @@ mod tests {
     #[test]
     fn recorder_encodes_square_mp4_and_rejects_too_short() {
         require_ffmpeg();
+        // Real encode: serialize against the other ffmpeg encode tests.
+        let _guard = test_encode_guard();
         let rate = 16000;
         let source: Box<dyn PcmSource> = Box::new(FakeSource {
             rate,
@@ -1091,8 +1116,9 @@ mod tests {
         )
         .expect("start");
         // The preview must receive at least one 160x160 RGBA frame.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         let mut saw_preview = false;
-        for _ in 0..200 {
+        while std::time::Instant::now() < deadline {
             if rec.preview_frame().is_some() {
                 saw_preview = true;
                 break;

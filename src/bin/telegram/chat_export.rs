@@ -446,10 +446,16 @@ pub fn dedup_rel_path(rel: String, used: &HashSet<String>) -> String {
             Some(e) => format!("{stem} ({n}).{e}"),
             None => format!("{stem} ({n})"),
         };
-        let candidate = if let Some(parent) = path.parent() {
-            parent.join(&name).to_string_lossy().into_owned()
-        } else {
-            name
+        // The resolved value is an exported HTML/JSON link (and the on-disk copy
+        // destination relative to the export folder), so it must stay "/"-separated
+        // on every platform. Joining through a platform `Path` would insert '\' on
+        // Windows; build the candidate with '/' instead.
+        let candidate = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => {
+                let parent = parent.to_string_lossy().replace('\\', "/");
+                format!("{parent}/{name}")
+            }
+            _ => name,
         };
         if !used.contains(&candidate) {
             return candidate;
@@ -1576,7 +1582,6 @@ pub fn build_chat_json(
 mod tests {
     use super::*;
     use crate::telegram::model::{ContentKind, ReplyRef};
-    use std::path::Path;
 
     /// Build a minimal message for mapper/state-machine tests.
     fn msg(id: i64, chat_id: i64, date: i64, text: &str) -> Message {
@@ -1863,15 +1868,14 @@ mod tests {
     #[test]
     fn export_folder_base_and_unique_dir() {
         assert_eq!(export_folder_base(1631894309), "ChatExport_2021-09-17");
-        let dest = Path::new("/tmp/out");
+        let dest = crate::telegram::test_abs("/tmp/out");
         let base = "ChatExport_2021-09-17";
-        let none = unique_export_dir(dest, base, |_| false);
-        assert_eq!(none.to_string_lossy(), "/tmp/out/ChatExport_2021-09-17");
-        let exists_first = unique_export_dir(dest, base, |p| p.ends_with("ChatExport_2021-09-17"));
-        assert_eq!(
-            exists_first.to_string_lossy(),
-            "/tmp/out/ChatExport_2021-09-17 (2)"
-        );
+        let none = unique_export_dir(&dest, base, |_| false);
+        // The unique export folder is a filesystem path (not a link), so it is
+        // compared as a Path against a path built from the same platform root.
+        assert_eq!(none, dest.join(base));
+        let exists_first = unique_export_dir(&dest, base, |p| p.ends_with("ChatExport_2021-09-17"));
+        assert_eq!(exists_first, dest.join("ChatExport_2021-09-17 (2)"));
     }
 
     #[test]

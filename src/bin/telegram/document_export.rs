@@ -489,12 +489,13 @@ mod tests {
     #[test]
     fn renames_on_collision_without_overwriting() {
         let scratch = tempfile::tempdir().unwrap();
-        let root = scratch.path().join("files");
+        let scratch_root = fs::canonicalize(scratch.path()).unwrap();
+        let root = scratch_root.join("files");
         let docs = root.join("documents");
         fs::create_dir_all(&docs).unwrap();
         let source = docs.join("cached");
         fs::write(&source, b"original").unwrap();
-        let out = scratch.path().join("out");
+        let out = scratch_root.join("out");
         fs::create_dir_all(&out).unwrap();
 
         let p1 = save_to_dir(
@@ -540,12 +541,13 @@ mod tests {
     #[test]
     fn exact_path_mode_auto_renames_existing_target() {
         let scratch = tempfile::tempdir().unwrap();
-        let root = scratch.path().join("files");
+        let scratch_root = fs::canonicalize(scratch.path()).unwrap();
+        let root = scratch_root.join("files");
         let docs = root.join("documents");
         fs::create_dir_all(&docs).unwrap();
         let source = docs.join("cached");
         fs::write(&source, b"original").unwrap();
-        let out = scratch.path().join("out");
+        let out = scratch_root.join("out");
         fs::create_dir_all(&out).unwrap();
         let dest = out.join("x.txt");
         fs::write(&dest, b"old").unwrap();
@@ -652,8 +654,12 @@ mod tests {
         fs::create_dir_all(&docs).unwrap();
         let source = docs.join("cached");
         // A large source makes the copy span many chunks, widening the post-staging window
-        // so the cancel can (deterministically) land after the temp file exists.
-        let data = vec![7u8; 2 * 1024 * 1024];
+        // so the cancel can (deterministically) land after the temp file exists. The size
+        // must be large enough that the copy cannot complete before the polling test thread
+        // is scheduled: a fast 2 MiB copy can commit (rename the temp -> final) in under a
+        // millisecond, which a loaded runner's descheduled test thread can miss entirely.
+        // 256 MiB keeps the staging window open for hundreds of milliseconds.
+        let data = vec![7u8; 256 * 1024 * 1024];
         fs::write(&source, &data).unwrap();
         let out = scratch.path().join("out");
         fs::create_dir_all(&out).unwrap();
@@ -673,8 +679,12 @@ mod tests {
         });
 
         // Wait until the staged temp file is visible, then cancel before the commit.
+        // Deadline-based poll: on a heavily loaded runner the worker may need more than a
+        // fixed number of sleeps to reach the staging window, so wait up to 30 s rather
+        // than exposing a fixed iteration budget as a test failure.
         let mut saw_temp = false;
-        for _ in 0..20_000 {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
             let has_temp = fs::read_dir(&out).unwrap().any(|e| {
                 let name = e.unwrap().file_name();
                 name.to_string_lossy().starts_with(".fuzzygram-download-")

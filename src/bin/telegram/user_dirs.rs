@@ -112,8 +112,14 @@ mod tests {
 
     #[test]
     fn parses_absolute_path() {
-        let out = parse_download_dir("XDG_DOWNLOAD_DIR=\"/srv/shared/dl\"\n", &home());
-        assert_eq!(out, Some(PathBuf::from("/srv/shared/dl")));
+        // The absolute value must be a real absolute path on the host. It is
+        // mapped through test_abs (a `C:\...` path on Windows); the parser
+        // rejects backslash escapes, so the config value is fed with forward
+        // slashes, and the returned path is compared against that same value.
+        let abs = crate::telegram::test_abs("/srv/shared/dl");
+        let value = abs.to_string_lossy().replace('\\', "/");
+        let out = parse_download_dir(&format!("XDG_DOWNLOAD_DIR=\"{}\"\n", value), &home());
+        assert_eq!(out, Some(PathBuf::from(value)));
     }
 
     #[test]

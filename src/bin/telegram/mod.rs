@@ -358,3 +358,56 @@ pub mod webp;
 mod youtube;
 /// Separate-window YouTube player via the WebKitGTK helper (browser fallback).
 pub mod youtube_player;
+
+/// Map a POSIX-literal absolute path (for example "/home/u/.local/share") to a
+/// valid absolute path on the host running the tests: the path is returned
+/// unchanged on Unix, and as a drive-absolute `C:\...` path on Windows. Tests
+/// that inject an absolute base directory (HOME, APPDATA, an env path, a dest
+/// dir) must use this so the same behaviour is exercised on every platform,
+/// because `Path::is_absolute` is platform-dependent (a leading `/` is not
+/// "absolute" on Windows). Test-only.
+#[cfg(test)]
+pub fn test_abs(path: &str) -> std::path::PathBuf {
+    #[cfg(not(windows))]
+    {
+        std::path::PathBuf::from(path)
+    }
+    #[cfg(windows)]
+    {
+        // Build `C:\...` by skipping the root component and pushing each normal
+        // segment. The user's drive letter is a constant; the only requirement
+        // is a valid absolute path, not the user's real drive. Start from the
+        // drive prefix AND a root separator: `PathBuf::push` adds no separator
+        // after a bare `C:` prefix, which would leave a drive-*relative* path
+        // (`C:home\...`, where `is_absolute()` is false); `C:\` is absolute.
+        let mut out = std::path::PathBuf::from(r"C:\");
+        for component in std::path::Path::new(path).components() {
+            if let std::path::Component::Normal(segment) = component {
+                out.push(segment);
+            }
+        }
+        out
+    }
+}
+
+/// Whether [`test_abs`] returns a path that is absolute on the host platform. The
+/// helper exists precisely because `Path::is_absolute` is platform-dependent, so
+/// this asserts that on every platform the mapped path is genuinely absolute.
+#[cfg(test)]
+mod test_abs_tests {
+    use super::test_abs;
+
+    #[test]
+    fn test_abs_is_absolute_on_every_platform() {
+        let p = test_abs("/home/u/x");
+        assert!(p.is_absolute(), "test_abs must be absolute: {p:?}");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_abs_windows_uses_drive_root() {
+        let p = test_abs("/home/u/x");
+        assert_eq!(p, std::path::PathBuf::from(r"C:\home\u\x"));
+        assert!(p.is_absolute(), "test_abs must be absolute: {p:?}");
+    }
+}

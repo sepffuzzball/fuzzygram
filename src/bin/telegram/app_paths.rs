@@ -211,30 +211,39 @@ mod tests {
         }
     }
 
+    /// A POSIX-literal absolute path mapped to a valid absolute path on this host
+    /// (drive-absolute on Windows), as a String for injecting into env closures.
+    fn abs_str(p: &str) -> String {
+        crate::telegram::test_abs(p).to_string_lossy().into_owned()
+    }
+
     #[test]
     fn data_dir_linux_prefers_absolute_xdg() {
-        let env = xdg_only("/home/u/.local/share");
+        let xdg = abs_str("/home/u/.local/share");
+        let env = xdg_only(&xdg);
         assert_eq!(
             data_dir(Os::Linux, env),
-            Some(PathBuf::from("/home/u/.local/share/fuzzygram"))
+            Some(crate::telegram::test_abs("/home/u/.local/share/fuzzygram"))
         );
     }
 
     #[test]
     fn data_dir_linux_falls_back_to_home() {
-        let env = home_only("/home/u");
+        let home = abs_str("/home/u");
+        let env = home_only(&home);
         assert_eq!(
             data_dir(Os::Linux, env),
-            Some(PathBuf::from("/home/u/.local/share/fuzzygram"))
+            Some(crate::telegram::test_abs("/home/u/.local/share/fuzzygram"))
         );
     }
 
     #[test]
     fn data_dir_macos_application_support() {
-        let env = home_only("/Users/u");
+        let home = abs_str("/Users/u");
+        let env = home_only(&home);
         assert_eq!(
             data_dir(Os::Macos, env),
-            Some(PathBuf::from(
+            Some(crate::telegram::test_abs(
                 "/Users/u/Library/Application Support/Fuzzygram"
             ))
         );
@@ -242,12 +251,16 @@ mod tests {
 
     #[test]
     fn data_dir_windows_appdata() {
-        // The APPDATA value must be absolute on the host that runs the test, so a
-        // root-relative path is used (it is absolute on every supported platform).
-        let env = appdata_only("/home/u/AppData/Roaming");
+        // The APPDATA value must be absolute on the host that runs the test, so it
+        // is mapped through `test_abs` (it is a valid absolute path on every
+        // supported platform).
+        let appdata = abs_str("/home/u/AppData/Roaming");
+        let env = appdata_only(&appdata);
         assert_eq!(
             data_dir(Os::Windows, env),
-            Some(PathBuf::from("/home/u/AppData/Roaming/Fuzzygram"))
+            Some(crate::telegram::test_abs(
+                "/home/u/AppData/Roaming/Fuzzygram"
+            ))
         );
     }
 
