@@ -58674,6 +58674,42 @@ mod tests {
         }
     }
 
+    /// Test-only failure context for the real-encode video tests: the observed
+    /// `VideoState`, the recorder's own sample-count duration while recording, the
+    /// session notice (which carries the `VideoRecordError` text when `stop` failed),
+    /// and the resolved `ffmpeg` path. Makes a CI failure self-explaining without
+    /// touching product code.
+    fn video_failure_diag(session: &TelegramSession) -> String {
+        let state = match &session.video {
+            VideoState::None => "none".to_string(),
+            VideoState::Recording { recorder } => {
+                format!(
+                    "recording(samples={}s, mp4_exists={})",
+                    recorder.duration_secs(),
+                    recorder.temp_path().join("video.mp4").is_file()
+                )
+            }
+            VideoState::Preview { clip, .. } => {
+                format!(
+                    "preview(duration={}s, mp4_len={})",
+                    clip.duration_secs,
+                    std::fs::metadata(clip.mp4_path())
+                        .map(|m| m.len())
+                        .unwrap_or(0)
+                )
+            }
+        };
+        let notice = session
+            .forward_notice
+            .as_ref()
+            .map(|(text, _)| text.clone())
+            .unwrap_or_else(|| "<none>".to_string());
+        format!(
+            "state={state} notice={notice:?} ffmpeg={}",
+            voice_record::ffmpeg_path().display()
+        )
+    }
+
     #[test]
     fn video_eligibility_is_fail_closed() {
         let fake = FakeClient::new();
@@ -58749,8 +58785,16 @@ mod tests {
         assert!(matches!(session.video, VideoState::Recording { .. }));
         session.stop_video_recording(false);
         match &session.video {
-            VideoState::Preview { clip, .. } => assert!(clip.duration_secs >= 2),
-            _ => panic!("expected a two-second preview"),
+            VideoState::Preview { clip, .. } => assert!(
+                clip.duration_secs >= 2,
+                "expected a two-second preview, got {}s ({})",
+                clip.duration_secs,
+                video_failure_diag(&session)
+            ),
+            _ => panic!(
+                "expected a two-second preview ({})",
+                video_failure_diag(&session)
+            ),
         }
     }
 
@@ -58806,7 +58850,8 @@ mod tests {
         }
         assert!(
             previewed,
-            "the session must auto-stop into a Preview on its own"
+            "the session must auto-stop into a Preview on its own ({})",
+            video_failure_diag(&session)
         );
     }
 
@@ -58844,7 +58889,11 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert!(saw_frame, "preview must publish a frame before stop");
+        assert!(
+            saw_frame,
+            "preview must publish a frame before stop ({})",
+            video_failure_diag(&session)
+        );
         session.stop_video_recording(false);
         match &session.video {
             VideoState::Preview { frame, .. } => {
@@ -58925,7 +58974,11 @@ mod tests {
         );
         assert!(matches!(session.video, VideoState::Recording { .. }));
         session.stop_video_recording(false);
-        assert!(matches!(session.video, VideoState::Preview { .. }));
+        assert!(
+            matches!(session.video, VideoState::Preview { .. }),
+            "stop must move the recording into a Preview ({})",
+            video_failure_diag(&session)
+        );
         session.send_video();
         assert!(matches!(session.video, VideoState::None));
         let bodies = handle.sent_bodies_of_type("sendMessage");
