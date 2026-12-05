@@ -120,7 +120,10 @@ pub enum VideoInput {
 
 impl VideoInput {
     /// The argument fragment that declares this input (the `-f ... -i <url>` triple, plus the
-    /// fixed capture format for a `v4l2` device).
+    /// fixed capture format for a `v4l2` device). Deliberately carries no
+    /// `-thread_queue_size`: ffmpeg 9.x rejects that option on these inputs
+    /// ("cannot be applied to input url ..."), and the recorder's dedicated
+    /// reader threads keep both packet queues drained without it.
     fn input_args(&self) -> Vec<String> {
         match self {
             VideoInput::V4l2 { device } => vec![
@@ -310,13 +313,16 @@ pub fn video_ffmpeg_args(input: &VideoInput, device_rate: u32, out: &Path) -> Ve
         "-loglevel".to_string(),
         "error".to_string(),
     ];
-    // Dedicated thread queues so the two live inputs never deadlock on each other.
-    args.push("-thread_queue_size".to_string());
-    args.push("512".to_string());
+    // NOTE: no per-input `-thread_queue_size`: ffmpeg 9.x rejects the option on the
+    // lavfi/pipe inputs ("Option thread_queue_size ... cannot be applied to input url
+    // ... you are trying to apply an input option to an output file or vice versa",
+    // CI run 47577054469). The default per-stream packet queue is sufficient here: both
+    // inputs are consumed by dedicated threads that never block on the muxer (the audio
+    // writer is fed from a bounded channel and only writes; the preview reader drains
+    // stdout continuously), so the inter-input deadlock the option guards against on
+    // device captures cannot arise. See `VideoInput::input_args`.
     args.extend(input.input_args());
     args.extend([
-        "-thread_queue_size".to_string(),
-        "512".to_string(),
         "-f".to_string(),
         "s16le".to_string(),
         "-ar".to_string(),
@@ -1168,6 +1174,13 @@ mod tests {
         // The video and audio inputs are declared.
         assert!(args.iter().any(|a| a == "lavfi"));
         assert!(args.iter().any(|a| a == "pipe:0"));
+        // No `-thread_queue_size` anywhere: ffmpeg 9.x rejects it on these inputs
+        // ("cannot be applied to input url ..."), and the reader threads keep the
+        // default per-stream packet queues drained.
+        assert!(
+            !args.iter().any(|a| a == "-thread_queue_size"),
+            "input-side -thread_queue_size breaks ffmpeg 9.x argv parsing: {args:?}"
+        );
         // The MP4 output is the second-to-last-token container with the correct codecs.
         let mp4_pos = args.iter().position(|a| a == "mp4").unwrap();
         assert_eq!(args[mp4_pos], "mp4");
