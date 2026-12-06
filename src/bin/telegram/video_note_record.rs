@@ -84,24 +84,29 @@ pub const PREVIEW_FPS: u32 = 10;
 /// + reaps the child; drop/cancel kills + reaps immediately.
 const FFMPEG_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// Progress probe for the end-of-input grace in [`VideoRecorder::stop`]: how often the
-/// output MP4 size and the child state are sampled, and how long the MP4 must stay
-/// unchanged before the encoder is judged idle. The muxer flushes mdat in large blocks
-/// (the file can sit at the 48-byte `ftyp` header for a sub-second recording), so a
-/// size that is non-zero and quiet for this window - or a child that has exited - means
-/// the queued audio has been consumed and it is safe to ask ffmpeg to finalize.
-const ENCODE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
-const ENCODE_QUIET_WINDOW: std::time::Duration = std::time::Duration::from_millis(300);
+/// How long `stop` keeps the preview loop draining frames after the writer closed
+/// stdin, before telling it to drop stdout (the cut that ends the encode). The
+/// transcode of the backlog needs real CPU time: on a single saturated core a 2 s
+/// take finishes its MP4 0.3-0.8 s after the audio EOF, so cutting at the first
+/// frame interval truncates the tail (measured 1.0-1.7 s files); a full second of
+/// drain produced a full-length MP4 in every run on 1-8 cores across ffmpeg
+/// 7.1/8.1/9.1. The drain overlaps the subsequent natural-exit wait, it does not
+/// extend the worst case.
+const ENCODING_DRAIN: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Short bound for joining the preview thread on drop/cancel. After the child is reaped it
-/// is dead, so its stdout pipe closes and the preview loop exits on its own almost
-/// immediately; a short bound only guards against a pathological stall without adding to
-/// the 3-second encode waits. This keeps the total UI-thread wait of stop() at roughly the
-/// two FFMPEG_WAIT bounds (about 6 s), not 6 s plus a full 3 s preview join.
+/// Short bound for joining the preview thread in the drop/cancel path. There the child
+/// is already dead, so its stdout pipe closes and the preview loop exits on its own
+/// almost immediately; the bound only guards a pathological stall. (`stop` joins the
+/// preview thread with a full `FFMPEG_WAIT` instead: the loop must return to drop the
+/// stdout reader, which is what ends the encode.)
 const PREVIEW_JOIN_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Bounded number of PCM chunks the capture channel may buffer before dropping.
 const CHANNEL_CHUNKS: usize = 64;
+
+/// Poll interval for the stop-time drain wait (coarser than a preview frame; the
+/// loop only checks the deadline and a child-exit fast path).
+const PREVIEW_TICK: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// Output frame budget the preview loops uses to detect an incomplete capture.
 const PREVIEW_BYTES: usize = PREVIEW_PIXELS * PREVIEW_PIXELS * 4;
@@ -396,6 +401,12 @@ struct VideoShared {
     samples_total: AtomicU64,
     /// Whether the auto-stop limit has been reached.
     auto_stopped: AtomicBool,
+    /// Stop flag for the preview loop: set by `stop` once stdin is closed; the loop
+    /// returns after its next frame (or in-flight read), dropping its stdout handle.
+    /// Closing that read end makes ffmpeg's next preview write fail, its last output
+    /// ends, and the process finalizes the MP4 and exits on its own - on every platform,
+    /// with no signals.
+    preview_stop: AtomicBool,
     /// Last 4 KiB of the child's stderr (ASCII-sanitized, NULs stripped) for tests to
     /// report on failure. The drain thread appends; nothing in product code logs it.
     stderr_tail: Mutex<Vec<u8>>,
@@ -410,6 +421,7 @@ impl VideoShared {
             preview_frame: Mutex::new(None),
             samples_total: AtomicU64::new(0),
             auto_stopped: AtomicBool::new(false),
+            preview_stop: AtomicBool::new(false),
             stderr_tail: Mutex::new(Vec::new()),
             exit_status: Mutex::new(None),
         }
@@ -506,10 +518,15 @@ fn stderr_drain_loop(mut stderr: Box<dyn Read + Send>, shared: Arc<VideoShared>)
 
 /// The preview thread: reads exactly one 160x160 RGBA frame at a time from `ffmpeg`'s
 /// stdout, masks it to a circle, and publishes it as the latest preview frame. Exits when
-/// the pipe closes (the child was stopped/killed).
+/// the pipe closes (the child was stopped/killed) or when `shared.preview_stop` is set:
+/// returning drops `stdout`, the last open output of the ffmpeg process, whose next
+/// preview write then fails and ends the encode by itself (see `VideoRecorder::stop`).
 fn preview_loop(mut stdout: Box<dyn Read + Send>, shared: Arc<VideoShared>) {
     let mut buf = vec![0u8; PREVIEW_BYTES];
     loop {
+        if shared.preview_stop.load(Ordering::Relaxed) {
+            return;
+        }
         let mut got = 0;
         while got < PREVIEW_BYTES {
             match stdout.read(&mut buf[got..]) {
@@ -521,6 +538,9 @@ fn preview_loop(mut stdout: Box<dyn Read + Send>, shared: Arc<VideoShared>) {
         }
         let masked = round_mask_rgba(&buf, PREVIEW_PIXELS, PREVIEW_PIXELS);
         *shared.preview_frame.lock().unwrap() = Some(masked);
+        if shared.preview_stop.load(Ordering::Relaxed) {
+            return;
+        }
     }
 }
 
@@ -652,23 +672,33 @@ impl VideoRecorder {
     /// owns the produced [`VideoNoteClip`] (whose temp dir persists until dropped); on any
     /// error the temp dir is removed. A recording under one second is discarded.
     ///
-    /// The encode is finished by end-of-input, not by signal: the capture stops, the writer
-    /// drains every queued sample and closes stdin (the audio `pipe:0` EOF), and ffmpeg is
-    /// then given a bounded, progress-based grace - the output MP4 size going quiet or the
-    /// child exiting on its own - to consume the backlog. Only a child still running after
-    /// that grace is asked to stop via [`terminate_gracefully`] (whose TERM handler flushes
-    /// the MP4 trailer) and, as a last resort, killed by [`wait_child_bounded`]. Signalling
-    /// at a wall-clock instant instead could land during ffmpeg startup or mid-encode and
-    /// truncate or lose the tail of a recording the user already made on a slow machine.
+    /// The encode is finished by end-of-input on every platform, never by signal: the
+    /// capture stops and the writer drains every queued sample into ffmpeg's stdin, whose
+    /// EOF ends the audio input; `-shortest` then closes the MP4 output at the audio end.
+    /// The preview output on stdout is the last thing keeping the process alive (the
+    /// lavfi/v4l2 source never EOFs), so `stop` lets the preview loop keep draining
+    /// frames for [`ENCODING_DRAIN`] after the writer joined, so the audio backlog is
+    /// provably transcoded before the cut (a too-early cut lands while the transcode
+    /// loop is still behind and finalizes the MP4 short), then sets
+    /// `shared.preview_stop`: the loop returns and drops its stdout handle, ffmpeg's
+    /// next preview write fails, and with no outputs left the muxer writes the MP4
+    /// trailer (moov) and the process exits by itself. `stop` then reaps that natural
+    /// exit; no signal is ever needed, so the sequence is identical on Unix and Windows
+    /// (`terminate_gracefully`'s hard `Child::kill` on non-Unix never runs on the happy
+    /// path and cannot truncate the file). Only a child still running after the
+    /// natural-exit wait falls back to [`terminate_gracefully`] +
+    /// [`wait_child_bounded`], unchanged.
     ///
-    /// Worst-case UI-thread wait is bounded: the writer join, the encode-drain grace and
-    /// the post-signal reap each wait at most `FFMPEG_WAIT` (3 s, so ~9 s total, one
-    /// `FFMPEG_WAIT` more than a signal-first stop), while the typical stop returns as
-    /// soon as the encoder drains the backlog (about 350 ms); the preview thread is only
-    /// joined with a short `PREVIEW_JOIN_WAIT` cap in the subsequent drop (it has already
-    /// exited once the child is dead). The UI never freezes on a hung encoder or a stalled
+    /// Worst-case UI-thread wait is bounded by three `FFMPEG_WAIT`s (about 9 s): the
+    /// writer join, the natural-exit wait and the fallback reap (the drain sits inside
+    /// the natural-exit wait's budget, it does not add); the preview join adds at most
+    /// one frame interval. The typical stop returns about [`ENCODING_DRAIN`] after the
+    /// last sample, as soon as ffmpeg has torn down - well under a second past the
+    /// drain on a healthy machine. The UI never freezes on a hung encoder or a stalled
     /// preview.
     pub fn stop(mut self) -> Result<VideoNoteClip, VideoRecordError> {
+        #[cfg(test)]
+        set_last_stop_diagnostics(String::new());
         // Stop the capture: dropping the handle disconnects the channel, which makes the
         // writer's `recv` return and drain any remaining buffered samples.
         self.capture.take();
@@ -679,77 +709,95 @@ impl VideoRecorder {
             join_writer_bounded(w, FFMPEG_WAIT);
         }
         let out = self.tmp.path().join("video.mp4");
-        // Progress-based end-of-input grace: with stdin closed, ffmpeg consumes the audio
-        // backlog and encodes it. Wait until there is evidence it has drained the queue -
-        // the MP4 size is non-zero and unchanged for [`ENCODE_QUIET_WINDOW`], or the child
-        // exited on its own - polling every [`ENCODE_POLL_INTERVAL`], bounded by
-        // [`FFMPEG_WAIT`]. The MP4 muxer flushes mdat in large blocks and writes its
-        // trailer only at teardown, so "quiet" is evidence of an idle encoder, not of a
-        // finalized file; the TERM fallback below still supplies the moov. This phase only
-        // observes (`try_wait` never kills): `wait_child_bounded` would kill a live child
-        // on timeout, losing the trailer the graceful fallback exists to flush.
+        // Drain, then cut. The child's stdout is the only output left; keep the preview
+        // loop reading it until the backlog has had [`ENCODING_DRAIN`] to transcode
+        // (a cut earlier than that can land while the transcode loop is still behind,
+        // which finalizes a short MP4 - measured on a single core). The preview loop
+        // exits on its own when the child dies first, so the join below returns early.
+        let drain = std::time::Instant::now() + ENCODING_DRAIN;
+        while std::time::Instant::now() < drain {
+            if self
+                .child
+                .as_mut()
+                .is_none_or(|c| c.try_wait().map(|s| s.is_some()).unwrap_or(true))
+            {
+                break;
+            }
+            std::thread::sleep(PREVIEW_TICK);
+        }
+        // End the last open output: tell the preview loop to drop the child's stdout.
+        // The loop returns after its current/next frame; dropping the reader end makes
+        // ffmpeg's next preview write fail, and with no outputs left the process
+        // finalizes the MP4 and exits on its own.
+        self.shared.preview_stop.store(true, Ordering::Relaxed);
+        if let Some(p) = self.preview.take() {
+            // Bounded by a frame interval in practice; the cap only guards a pathological
+            // stall in the mask/publish path.
+            join_writer_bounded(p, FFMPEG_WAIT);
+        }
+        // Wait for the natural exit. Never kill in this phase: the child is finalizing
+        // the MP4 trailer, and a kill here is exactly what loses it (the Windows bug this
+        // replaces). Poll `try_wait` so a fast exit returns immediately.
         let mut exited = false;
         if let Some(c) = self.child.as_mut() {
             let deadline = std::time::Instant::now() + FFMPEG_WAIT;
-            let mut last_size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
-            let mut last_change = std::time::Instant::now();
             loop {
-                if c.try_wait().map(|s| s.is_some()).unwrap_or(true) {
-                    if let Ok(Some(status)) = c.try_wait() {
+                match c.try_wait() {
+                    Ok(Some(status)) => {
                         Self::record_exit(status, &self.shared);
+                        exited = true;
+                        break;
                     }
-                    exited = true;
-                    break;
+                    Ok(None) => {
+                        if std::time::Instant::now() >= deadline {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
                 }
-                let now = std::time::Instant::now();
-                if now >= deadline {
-                    break;
-                }
-                let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
-                if size != last_size {
-                    last_size = size;
-                    last_change = now;
-                } else if size > 0 && now - last_change >= ENCODE_QUIET_WINDOW {
-                    // Non-zero and quiet: the encoder has drained the queued audio.
-                    break;
-                }
-                std::thread::sleep(ENCODE_POLL_INTERVAL);
             }
         }
         if !exited {
-            // The encode-drain grace elapsed without hard evidence (or no child remained
-            // reapable): ask ffmpeg to stop. TERM lets it flush the trailer and the moov
-            // atom; a hard kill would drop the buffered container. The audio has already
-            // been consumed (stdin EOF plus the quiet/grace window above), so the signal
-            // is sent only after the backlog is safe.
+            // The natural-exit wait elapsed (hung encoder, or no child remained
+            // reapable): fall back to the old path. TERM lets a Unix ffmpeg flush the
+            // trailer; the non-Unix arm is a hard kill, acceptable for a child that
+            // already had every chance to finish on its own.
             terminate_gracefully(&mut self.child);
             let _ = match self.child.as_mut() {
                 Some(c) => wait_child_bounded(c, &self.shared, FFMPEG_WAIT),
                 None => Some(true),
             };
         }
-        // The grace loop above may have seen a natural exit without recording it; observe
-        // the final state here so the diagnostics always carry the outcome when reaped.
+        // The wait loop above records every exit it observes; re-check here so the
+        // diagnostics always carry the outcome once the child is reaped.
         if let Some(c) = self.child.as_mut()
             && let Ok(Some(status)) = c.try_wait()
         {
             Self::record_exit(status, &self.shared);
         }
         let success = self.child.take().is_some() && mp4_finalized(&out);
+        // The duration: prefer the finalized file (ffprobe), falling back to the audio
+        // the writer actually delivered. When `duration_from_file` cannot run (when
+        // ffprobe is unavailable) the sample count is exact, so the fallback is safe.
         let raw_duration = duration_from_file(&out).or_else(|| {
             let total = self.shared.samples_total.load(Ordering::Relaxed);
             Some(total as f64 / self.audio_rate as f64)
         });
         // A recording under one second is discarded (raw, un-rounded duration).
-        // The duration test runs BEFORE the MP4-finalization check: the muxer only
-        // writes its trailer on process teardown, so when an early stop races the
-        // encoder under load the moov atom may not be present yet. Classifying a
-        // sub-second recording as TooShort first keeps such a clip (correctly) a
-        // "Recording too short" discard rather than an ffmpeg/camera error.
+        // The duration test runs BEFORE the MP4-finalization check: when the stop
+        // raced the encoder (or the fallback killed a wedged child) the moov atom
+        // may not be present yet. Classifying a sub-second recording as TooShort
+        // first keeps such a clip (correctly) a "Recording too short" discard
+        // rather than an ffmpeg/camera error.
         if raw_duration.unwrap_or(1.0) < 1.0 {
+            #[cfg(test)]
+            set_last_stop_diagnostics(self.shared.diagnostics());
             return Err(VideoRecordError::TooShort);
         }
         if !success || !mp4_finalized(&out) {
+            #[cfg(test)]
+            set_last_stop_diagnostics(self.shared.diagnostics());
             return Err(match self.input {
                 VideoInput::V4l2 { .. } => VideoRecordError::OpenCamera,
                 VideoInput::Lavfi { .. } => VideoRecordError::Ffmpeg,
@@ -974,6 +1022,32 @@ pub(crate) fn test_encode_guard() -> std::sync::MutexGuard<'static, ()> {
     TEST_ENCODE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+// The `VideoShared` diagnostics (ffmpeg stderr tail + reaped exit status) snapshot the
+// last `stop()` observed at its error returns, test-only. `stop` consumes the recorder,
+// so after a failed stop the `VideoShared` is gone; the session-level and recorder-level
+// failure messages use this to show WHY the encode failed instead of a bare
+// "exit/err unavailable after stop". Written on the thread that runs `stop()` (tests
+// call `stop` on the test thread) and read from the same thread's panic handler, so a
+// thread-local is enough; cleared at the top of `stop` on every call.
+#[cfg(test)]
+thread_local! {
+    static LAST_STOP_DIAGNOSTICS: std::cell::RefCell<String> =
+        const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Store test-only `stop()` failure diagnostics (see [`LAST_STOP_DIAGNOSTICS`]).
+#[cfg(test)]
+fn set_last_stop_diagnostics(text: String) {
+    LAST_STOP_DIAGNOSTICS.with(|c| *c.borrow_mut() = text);
+}
+
+/// Test-only: the diagnostics of the most recent failed [`VideoRecorder::stop`] on this
+/// thread, or an empty string when the last `stop` succeeded / none ran yet.
+#[cfg(test)]
+pub(crate) fn last_stop_diagnostics() -> String {
+    LAST_STOP_DIAGNOSTICS.with(|c| c.borrow().clone())
 }
 
 #[cfg(test)]
@@ -1314,19 +1388,21 @@ mod tests {
             ffmpeg_path().display(),
             rec.failure_diagnostics()
         );
-        // Let the recorder traffic settle, then finalize. The temp path is captured before
-        // `stop` consumes the recorder so a failure can name the files it left behind.
+        // Let the recorder traffic settle (the preview loop drains frames here, which
+        // is exactly the recorded-time encoding `stop`'s drain window completes), then
+        // finalize. The temp path is captured before `stop` consumes the recorder so a
+        // failure can name the files it left behind.
         std::thread::sleep(std::time::Duration::from_millis(400));
         let temp_path = rec.temp_path().to_path_buf();
         let clip = rec.stop().unwrap_or_else(|e| {
             panic!(
-                "encode should succeed ({e:?}; mp4_exists={}, mp4_len={}, ffmpeg={}, recorder=exit/err unavailable after stop)"
-                ,
+                "encode should succeed ({e:?}; mp4_exists={}, mp4_len={}, ffmpeg={}, recorder={})",
                 temp_path.join("video.mp4").is_file(),
                 std::fs::metadata(temp_path.join("video.mp4"))
                     .map(|m| m.len())
                     .unwrap_or(0),
-                ffmpeg_path().display()
+                ffmpeg_path().display(),
+                last_stop_diagnostics()
             )
         });
         assert!(

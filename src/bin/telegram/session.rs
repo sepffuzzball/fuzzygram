@@ -58677,8 +58677,9 @@ mod tests {
     /// Test-only failure context for the real-encode video tests: the observed
     /// `VideoState`, the recorder's own sample-count duration while recording, the
     /// session notice (which carries the `VideoRecordError` text when `stop` failed),
-    /// and the resolved `ffmpeg` path. Makes a CI failure self-explaining without
-    /// touching product code.
+    /// the recorder's stderr tail + reaped exit status (`stop_diag`, snapshotted by
+    /// the failed `stop` itself), and the resolved `ffmpeg` path. Makes a CI failure
+    /// self-explaining without touching product code.
     fn video_failure_diag(session: &TelegramSession) -> String {
         let state = match &session.video {
             VideoState::None => "none".to_string(),
@@ -58704,9 +58705,14 @@ mod tests {
             .as_ref()
             .map(|(text, _)| text.clone())
             .unwrap_or_else(|| "<none>".to_string());
+        // After a failed `stop` the recorder (and its `VideoShared`) is consumed, so
+        // `recorder_diagnostics` is empty; the failed `stop` stashes the same tail and
+        // exit status in the test-only thread-local, and the `stop_diag=` field carries
+        // it so the report still shows WHY the encode failed.
         format!(
-            "state={state} notice={notice:?} {} ffmpeg={}",
+            "state={state} notice={notice:?} {} stop_diag={} ffmpeg={}",
             recorder_diagnostics(session),
+            video_note_record::last_stop_diagnostics(),
             voice_record::ffmpeg_path().display()
         )
     }
@@ -58909,10 +58915,11 @@ mod tests {
             VideoState::Preview { frame, .. } => {
                 assert!(
                     frame.is_some(),
-                    "Preview must preserve the last masked frame"
+                    "Preview must preserve the last masked frame ({})",
+                    video_failure_diag(&session)
                 );
             }
-            _ => panic!("expected a Preview"),
+            _ => panic!("expected a Preview ({})", video_failure_diag(&session)),
         }
         // reset_video drops the preview back to idle and clears the captured frame/texture.
         session.reset_video();
