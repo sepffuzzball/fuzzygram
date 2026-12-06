@@ -10,9 +10,11 @@
 # It uses vcpkg (at $VCPKG_INSTALLATION_ROOT, which GitHub Windows runners set)
 # with the x64-windows-static triplet for OpenSSL/zlib/gperf, and forces a static
 # MSVC runtime (MultiThreaded + CMP0091=NEW) so tdjson.dll is self-contained
-# (no vcruntime import). It shallow-fetches the pinned commit, does a Release
-# build of the `tdjson` target, and copies tdjson.dll and LICENSE_1_0.txt to
-# OUTDIR. Credential-free: the only network is the git clone and vcpkg.
+# (no vcruntime import). The Visual Studio generator is resolved at runtime from
+# whatever `vswhere` reports (no hardcoded VS year). It shallow-fetches the
+# pinned commit, does a Release build of the `tdjson` target, and copies
+# tdjson.dll and LICENSE_1_0.txt to OUTDIR. Credential-free: the only network is
+# the git clone and vcpkg.
 set -euo pipefail
 
 # Pinned TDLib revision (see docs/tdlib-testing.md).
@@ -57,10 +59,27 @@ git -C "$srcdir" remote add origin https://github.com/tdlib/td.git
 git -C "$srcdir" fetch --quiet --depth 1 origin "$TDLIB_COMMIT"
 git -C "$srcdir" checkout --quiet FETCH_HEAD
 
+# --- visual studio generator selection ------------------------------------------
+# The runner image decides which Visual Studio is installed (windows-latest
+# moved to VS 18 / 2026, dropping VS 17 / 2022), so never hardcode the
+# generator: ask vswhere for the latest installed version and map its major
+# version to the matching CMake Visual Studio generator name.
+vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+[[ -x "$vswhere" ]] || fail "vswhere not found at $vswhere"
+vs_major="$("$vswhere" -latest -products '*' \
+    -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 \
+    -property installationVersion 2>/dev/null | head -n1 | cut -d. -f1)"
+case "$vs_major" in
+    17) vs_generator="Visual Studio 17 2022" ;;
+    18) vs_generator="Visual Studio 18 2026" ;;
+    *)  fail "no CMake generator known for Visual Studio major version '$vs_major' (vswhere installationVersion); add a mapping to build-tdlib-windows.sh" ;;
+esac
+echo "build-tdlib-windows.sh: using generator '$vs_generator' (VS major $vs_major)"
+
 # --- build ----------------------------------------------------------------------
 builddir="$srcdir/build"
 cmake -S "$srcdir" -B "$builddir" \
-    -G "Visual Studio 17 2022" -A x64 \
+    -G "$vs_generator" -A x64 \
     -DCMAKE_TOOLCHAIN_FILE="$vcpkg_root/scripts/buildsystems/vcpkg.cmake" \
     -DVCPKG_TARGET_TRIPLET="$triplet" \
     -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded \

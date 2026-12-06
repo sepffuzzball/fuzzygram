@@ -85,6 +85,11 @@ jobs:
     name: Linux (.deb)
     runs-on: ubuntu-latest
     container: debian:bookworm
+    # Container jobs default to `sh -e` (dash): `set -o pipefail` and `[[ ]]`
+    # fail there. debian:bookworm ships bash, so force it for every run step.
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 90
     needs: meta
     env:
@@ -180,6 +185,11 @@ jobs:
     name: Arch Linux (.pkg.tar.zst)
     runs-on: ubuntu-latest
     container: archlinux:latest
+    # Container jobs default to `sh -e` (dash): `set -o pipefail` and `[[ ]]`
+    # fail there. archlinux:latest ships bash, so force it for every run step.
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 60
     needs: [linux-build, meta]
     steps:
@@ -351,6 +361,11 @@ jobs:
     name: Smoke the Debian package
     runs-on: ubuntu-latest
     container: debian:bookworm
+    # Container jobs default to `sh -e` (dash): `set -o pipefail` and `[[ ]]`
+    # fail there. debian:bookworm ships bash, so force it for every run step.
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 20
     needs: [linux-build, meta]
     env:
@@ -389,6 +404,11 @@ jobs:
     name: Smoke the Arch package
     runs-on: ubuntu-latest
     container: archlinux:latest
+    # Container jobs default to `sh -e` (dash): `set -o pipefail` and `[[ ]]`
+    # fail there. archlinux:latest ships bash, so force it for every run step.
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 20
     needs: [arch-package, meta]
     env:
