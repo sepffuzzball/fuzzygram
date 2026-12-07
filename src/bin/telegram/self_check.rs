@@ -455,19 +455,19 @@ mod tests {
         let items = [
             Item::Ok("tdjson"),
             Item::Fail("ffmpeg_opus", "sine decode failed".to_string()),
-            Item::Info("version", "0.1.0".to_string()),
+            Item::Info("version", "0.1.1".to_string()),
         ];
         let text = render(&items);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[0], "tdjson: ok");
         assert_eq!(lines[1], "ffmpeg_opus: FAIL sine decode failed");
-        assert_eq!(lines[2], "version: 0.1.0");
+        assert_eq!(lines[2], "version: 0.1.1");
         assert!(!is_all_ok(&items), "a FAIL line must force a nonzero exit");
 
         let ok = [
             Item::Ok("tdjson"),
             Item::Ok("ffmpeg_opus"),
-            Item::Info("version", "0.1.0".to_string()),
+            Item::Info("version", "0.1.1".to_string()),
         ];
         assert!(is_all_ok(&ok), "all-ok with only info lines must exit 0");
     }
