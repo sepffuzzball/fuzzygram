@@ -11,12 +11,18 @@
 # app-local VC runtime / UCRT DLL that is copied into STAGE from the given
 # redist dir. VCRUNTIME140*, MSVCP140* and UCRTBASE are intentionally NOT
 # allowlisted - they must be deployed app-local. The script exits 1 if any
-# import cannot be resolved. It also verifies, via the same lister, that every
-# PE file in the stage (including any runtime DLLs copied in) is an x64 image.
+# import cannot be resolved, if a lister fails or prints nothing parsable, or
+# if a PE reports zero imports (every real Windows PE imports at least
+# kernel32 or an api-ms-* CRT stub). It also verifies, via the same lister,
+# that every PE file in the stage (including any runtime DLLs copied in) is an
+# x64 image.
 #
 # Windows-only tooling (it runs in Git Bash on windows-latest). The dependency
 # lister is dumpbin (located through the VS install found by vswhere) when
-# available, otherwise objdump -p - whichever it picks is reported.
+# available, otherwise objdump -p - whichever it picks is reported. dumpbin is
+# invoked with dash options (-nologo) and with MSYS path conversion disabled:
+# under Git Bash, slash-form flags are rewritten to Windows paths and dumpbin
+# then prints nothing usable.
 set -euo pipefail
 
 stage_dir=""
@@ -69,15 +75,65 @@ fi
 [[ -n "$lister" ]] || fail "no PE dependency lister available (dumpbin/objdump)"
 echo "check-pe-deps.sh: dependency lister: $lister"
 
-list_imports() {
-    local file="$1"
-    if [[ "$lister" == "dumpbin" || "$lister" == *dumpbin* ]]; then
-        "$lister" /nologo /dependents "$file" 2>/dev/null \
-            | grep -oiE '[A-Za-z0-9_.-]+\.dll' | sort -u
-    else
-        "$lister" -p "$file" 2>/dev/null \
-            | sed -n 's/^[[:space:]]*DLL Name:[[:space:]]*\(.*\)/\1/p' | tr -d '\r'
+if [[ "$lister" == "dumpbin" || "$lister" == *dumpbin* ]]; then
+    # Belt and braces against MSYS argument munging of the dash options.
+    export MSYS_NO_PATHCONV=1
+    export MSYS2_ARG_CONV_EXCL='*'
+    run_list="list_imports_dumpbin"
+    run_machine="machine_dumpbin"
+else
+    run_list="list_imports_objdump"
+    run_machine="machine_objdump"
+fi
+
+# show_list_fail: dump the head of a failed/unparsable lister capture so the
+# CI log says why, instead of silently reporting zero imports.
+show_list_fail() {
+    local file="$1" out="$2"
+    echo "    (lister output head; see above for the error):"
+    printf '%s\n' "$out" | head -n 20 | sed 's/^/        /'
+}
+
+list_imports_dumpbin() {
+    local file="$1" out rc
+    out="$("$lister" -nologo -dependents "$file" 2>&1)"
+    rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+        echo "check-pe-deps.sh: dumpbin exited $rc for $file:" >&2
+        printf '%s\n' "$out" | head -n 20 | sed 's/^/    /' >&2
+        return 1
     fi
+    printf '%s\n' "$out" | grep -oiE '[A-Za-z0-9_.-]+\.dll' | sort -u
+    rc=${PIPESTATUS[0]}
+    if [[ "$rc" -ne 0 ]]; then
+        echo "check-pe-deps.sh: grep/sort failed ($rc) on dumpbin output for $file:" >&2
+        printf '%s\n' "$out" | head -n 20 | sed 's/^/    /' >&2
+        return 1
+    fi
+    return 0
+}
+
+list_imports_objdump() {
+    local file="$1" out rc
+    out="$("$lister" -p "$file" 2>&1)"
+    rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+        echo "check-pe-deps.sh: objdump exited $rc for $file:" >&2
+        printf '%s\n' "$out" | head -n 20 | sed 's/^/    /' >&2
+        return 1
+    fi
+    printf '%s\n' "$out" | sed -n 's/^[[:space:]]*DLL Name:[[:space:]]*\(.*\)/\1/p' | tr -d '\r'
+    rc=${PIPESTATUS[0]}
+    if [[ "$rc" -ne 0 ]]; then
+        echo "check-pe-deps.sh: sed/tr failed ($rc) on objdump output for $file:" >&2
+        printf '%s\n' "$out" | head -n 20 | sed 's/^/    /' >&2
+        return 1
+    fi
+    return 0
+}
+
+list_imports() {
+    "$run_list" "$1"
 }
 
 # Exact Windows system DLLs that a self-contained binary may import (lowercase).
@@ -137,28 +193,56 @@ copy_runtime() {
     return 0
 }
 
-# is_x64: whether a staged PE is an x64 (AMD64) image. Uses the lister already
-# picked: dumpbin /headers prints "machine (x64)" for x64 and "machine (ARM64)"
-# for arm64; objdump -f prints "file format pei-x86-64" for x64 and pei-i386 /
-# pei-aarch64 for the others. Anything that cannot be proven x64 is rejected.
-is_x64() {
-    local file="$1" out desc
-    if [[ "$lister" == "dumpbin" || "$lister" == *dumpbin* ]]; then
-        out="$("$lister" /nologo /headers "$file" 2>/dev/null || true)"
-        desc="$(printf '%s\n' "$out" | sed -n 's/^[[:space:]]*machine[[:space:]]*(\(.*\))/\1/p' \
-            | head -n1 | tr -d '\r')"
-        [[ "$desc" == "x64" || "$desc" == "AMD64" ]] && return 0
+# is_x64: whether a staged PE is an x64 (AMD64) image, proven by the same
+# lister. dumpbin /headers prints e.g. "            8664 machine (x64)"
+# (possibly CRLF-terminated); objdump -f prints "file format pei-x86-64".
+# A lister failure or an unparsable header counts as not-x64 and is reported.
+machine_dumpbin() {
+    local file="$1" out rc desc
+    out="$("$lister" -nologo -headers "$file" 2>&1)"
+    rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+        echo "check-pe-deps.sh: dumpbin -headers exited $rc for $file:" >&2
+        printf '%s\n' "$out" | head -n 20 | sed 's/^/    /' >&2
         return 1
     fi
-    out="$("$lister" -f "$file" 2>/dev/null || true)"
-    printf '%s\n' "$out" | grep -q 'pei-x86-64' && return 0
+    desc="$(printf '%s\n' "$out" | sed -En 's/.*machine[[:space:]]+\((.*)\).*/\1/p' \
+        | head -n1 | tr -d '\r' | tr '[:upper:]' '[:lower:]')"
+    if [[ -z "$desc" ]]; then
+        echo "check-pe-deps.sh: no 'machine (...)' header line found for $file; dumpbin said:" >&2
+        printf '%s\n' "$out" | head -n 20 | sed 's/^/    /' >&2
+        return 1
+    fi
+    [[ "$desc" == "x64" || "$desc" == "amd64" ]] && return 0
     return 1
+}
+
+machine_objdump() {
+    local file="$1" out rc
+    out="$("$lister" -f "$file" 2>&1)"
+    rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+        echo "check-pe-deps.sh: objdump -f exited $rc for $file:" >&2
+        printf '%s\n' "$out" | head -n 20 | sed 's/^/    /' >&2
+        return 1
+    fi
+    if ! printf '%s\n' "$out" | grep -q 'pei-x86-64'; then
+        echo "check-pe-deps.sh: no pei-x86-64 header for $file; objdump said:" >&2
+        printf '%s\n' "$out" | head -n 5 | sed 's/^/    /' >&2
+        return 1
+    fi
+    return 0
+}
+
+is_x64() {
+    "$run_machine" "$1"
 }
 
 pe_count=0
 import_count=0
 bad_count=0
 machine_bad=0
+list_bad=0
 
 echo "check-pe-deps.sh: scanning $stage_dir"
 echo ""
@@ -166,9 +250,15 @@ echo ""
 while IFS= read -r -d '' pe; do
     pe_count=$((pe_count + 1))
     echo "--- $pe"
+    if ! imports="$(list_imports "$pe")"; then
+        list_bad=$((list_bad + 1))
+        continue
+    fi
+    n_imports=0
     while IFS= read -r imp; do
         [[ -z "$imp" ]] && continue
         imp="${imp%$'\r'}"
+        n_imports=$((n_imports + 1))
         import_count=$((import_count + 1))
         if is_present "$imp"; then
             echo "    (in stage) $imp"
@@ -185,7 +275,12 @@ while IFS= read -r -d '' pe; do
             echo "    (MISSING) $imp"
             bad_count=$((bad_count + 1))
         fi
-    done < <(list_imports "$pe")
+    done < <(printf '%s\n' "$imports")
+    if [[ "$n_imports" -eq 0 ]]; then
+        echo "    (NO IMPORTS) lister printed no imports for $pe; a real Windows PE imports at least kernel32 or an api-ms-* CRT DLL"
+        show_list_fail "$pe" "$imports"
+        bad_count=$((bad_count + 1))
+    fi
 done < <(find "$stage_dir" -type f \( -iname '*.exe' -o -iname '*.dll' \) -print0)
 
 # --- machine type: every staged PE (including any runtime DLLs copied above) --
@@ -199,10 +294,10 @@ while IFS= read -r -d '' pe; do
 done < <(find "$stage_dir" -type f \( -iname '*.exe' -o -iname '*.dll' \) -print0)
 
 echo ""
-echo "summary: $pe_count PE file(s), $import_count import(s), $bad_count unresolved, $machine_bad non-x64 PE file(s)"
+echo "summary: $pe_count PE file(s), $import_count import(s), $bad_count unresolved, $list_bad lister failure(s), $machine_bad non-x64 PE file(s)"
 
-if [[ "$bad_count" -gt 0 || "$machine_bad" -gt 0 ]]; then
-    echo "check-pe-deps.sh: FAIL ($bad_count unresolved import(s), $machine_bad non-x64 PE file(s))"
+if [[ "$bad_count" -gt 0 || "$list_bad" -gt 0 || "$machine_bad" -gt 0 ]]; then
+    echo "check-pe-deps.sh: FAIL ($bad_count unresolved import(s), $list_bad lister failure(s), $machine_bad non-x64 PE file(s))"
     exit 1
 fi
 echo "check-pe-deps.sh: PASS"
