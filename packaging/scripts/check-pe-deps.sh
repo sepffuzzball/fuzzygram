@@ -137,11 +137,16 @@ list_imports() {
 }
 
 # Exact Windows system DLLs that a self-contained binary may import (lowercase).
+# The d2d1..mswsock names are System32 DLLs present on every supported
+# Windows 10/11 install.
 allowed_exact=(
     kernel32.dll user32.dll gdi32.dll advapi32.dll shell32.dll ole32.dll oleaut32.dll
     ws2_32.dll crypt32.dll bcrypt.dll ntdll.dll secur32.dll iphlpapi.dll winmm.dll
     dwmapi.dll uxtheme.dll imm32.dll comdlg32.dll comctl32.dll shlwapi.dll version.dll
     dbghelp.dll userenv.dll powrprof.dll propsys.dll avrt.dll opengl32.dll dxgi.dll
+    avicap32.dll cfgmgr32.dll dnsapi.dll dwrite.dll msimg32.dll normaliz.dll
+    rpcrt4.dll usp10.dll bcryptprimitives.dll d2d1.dll ncrypt.dll combase.dll
+    mmdevapi.dll msdmo.dll mswsock.dll
 )
 
 deployed=()
