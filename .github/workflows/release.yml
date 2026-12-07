@@ -360,7 +360,10 @@ jobs:
           mkdir -p win-dist
           stage_win="$(cygpath -w "$PWD/win-stage")"
           dist_win="$(cygpath -w "$PWD/win-dist")"
-          "$iscc" \
+          # $stage_win / $dist_win are already Windows-form (C:\...) via cygpath -w
+          # above, and the script arg is a relative path, so nothing here needs
+          # MSYS conversion; disable it so the /D options survive as options.
+          MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' "$iscc" \
             "/DAppVersion=${{ needs.meta.outputs.version }}" \
             "/DStageDir=$stage_win" \
             "/DOutputDir=$dist_win" \

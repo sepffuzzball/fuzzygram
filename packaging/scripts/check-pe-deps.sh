@@ -137,7 +137,7 @@ list_imports() {
 }
 
 # Exact Windows system DLLs that a self-contained binary may import (lowercase).
-# The d2d1..mswsock names are System32 DLLs present on every supported
+# The avicap32..mswsock names are System32 DLLs present on every supported
 # Windows 10/11 install.
 allowed_exact=(
     kernel32.dll user32.dll gdi32.dll advapi32.dll shell32.dll ole32.dll oleaut32.dll
