@@ -19,7 +19,7 @@ variables, and only touch the directory they are told to.
 | `scripts/build-arch.sh` | Build an Arch `.pkg.tar.zst` | `--stage`, `--version`, `--out` `[--syncdeps]` | `fuzzygram-<version>-1-x86_64.pkg.tar.zst` |
 | `scripts/stage-windows.sh` | Assemble a Windows stage (Inno Setup) | `--exe`, `--tdjson-dir`, `--ntgcalls-dir`, `--ffmpeg-dir`, `--icons`, `--licenses`, `--out` | a Windows stage dir |
 | `scripts/fetch-ntgcalls.sh` | Download pinned NTgCalls v3.0.7 shared lib | `linux\|windows`, `OUTDIR` | extracted lib, printed path |
-| `scripts/fetch-ffmpeg-windows.sh` | Download pinned BtbN FFmpeg LGPL win64 static build | `OUTDIR` | `bin/` with `ffmpeg.exe` / `ffprobe.exe`, `licenses-ffmpeg/` |
+| `scripts/fetch-ffmpeg-windows.sh` | Download pinned BtbN FFmpeg GPL win64 static build | `OUTDIR` | `bin/` with `ffmpeg.exe` / `ffprobe.exe`, `licenses-ffmpeg/` |
 | `scripts/build-tdlib-linux.sh` | Build the pinned TDLib `tdjson` shared lib for Linux | `OUTDIR` | `libtdjson.so`, `LICENSE_1_0.txt` |
 | `scripts/build-tdlib-windows.sh` | Build the pinned TDLib `tdjson.dll` for Windows (MSVC x64, static CRT) | `OUTDIR` | `tdjson.dll`, `LICENSE_1_0.txt` |
 | `scripts/collect-licenses.sh` | Gather every required third-party license / notice into one dir | `linux\|windows`, `OUT`, `[extra dirs...]` | license files under `OUT` |
@@ -132,8 +132,19 @@ same resolution rule is enforced by `check-elf-deps.sh`, which treats the staged
   `docs/ntgcalls-spike.md`; Windows hash computed locally in this repo's
   history (see `fetch-ntgcalls.sh`).
 - FFmpeg BtbN build, tag `autobuild-2026-12-04-12-45`, asset
-  `ffmpeg-n8.1.4-3-gdda796fddf-win64-lgpl-8.1.zip`. The static LGPL win64 build
-  is self-contained (no DLL beside `ffmpeg.exe`/`ffprobe.exe`) and its compiled
-  configuration enables `--enable-libopus` and `--enable-libvpx` (needed for
-  libopus encode, ogg mux, libvpx-vp9 decode). The hash is in
-  `fetch-ffmpeg-windows.sh`.
+  `ffmpeg-n9.1-10-g918444b930-win64-gpl-9.1.zip`. The static GPL win64 build is
+  self-contained (no DLL beside `ffmpeg.exe`/`ffprobe.exe`) and its compiled
+  configuration enables `--enable-gpl --enable-version3 --enable-libx264
+  --enable-libopus` and `--enable-libvpx` (needed for libx264 video-note and
+  animation encodes, libopus encode, ogg mux, libvpx-vp9 decode); it is
+  licensed GPLv3-or-later and ships as a separate unmodified executable next to
+  the app (the GPL text ships as `licenses/ffmpeg-LICENSE.txt`). The hash is in
+  `fetch-ffmpeg-windows.sh`. BtbN prunes autobuild releases (the last 14 daily
+  builds plus the last build of each month are kept), so the pinned tag can
+  disappear from upstream. To cover that, the release workflow's `mirror-ffmpeg`
+  job keeps the binary zip mirrored to this repository's `deps-ffmpeg` release:
+  on every run it uploads the pinned zip unless the asset is already there, and
+  `fetch-ffmpeg-windows.sh` falls back to that mirror automatically when the
+  BtbN download fails. The `publish` job additionally re-attaches the exact
+  FFmpeg sources and BtbN build scripts to each app release for GPL
+  correspondence.

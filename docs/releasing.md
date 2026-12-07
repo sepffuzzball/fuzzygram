@@ -76,8 +76,14 @@ workflow. No assets need manual cleanup; the run rewrites `SHA256SUMS`.
   `packaging/scripts/fetch-ntgcalls.sh`, and the version in
   `packaging/licenses/THIRD_PARTY_NOTICES.md`.
 - FFmpeg (Windows): change the `release_tag`, asset, and `sha256sums` in
-  `packaging/scripts/fetch-ffmpeg-windows.sh`, and the build/asset/version text in
-  `packaging/licenses/THIRD_PARTY_NOTICES.md`.
+  `packaging/scripts/fetch-ffmpeg-windows.sh`, the build/asset/version text in
+  `packaging/licenses/THIRD_PARTY_NOTICES.md`, and (if the FFmpeg or BtbN
+  commit moved) the `ffmpeg_commit` / `btbn_commit` shas plus their
+  `ffmpeg_sha` / `btbn_sha` checksum pins in the `publish` job of
+  `.github/workflows/release.yml` (the release must re-attach matching
+  `ffmpeg-sources.tar.gz` / `ffmpeg-build-scripts.tar.gz`). The release
+  workflow's `mirror-ffmpeg` job uploads the new zip asset to the `deps-ffmpeg`
+  mirror release automatically on the next run.
 
 ## Known limits
 

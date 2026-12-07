@@ -70,20 +70,42 @@ mkdir -p "$out"
 
 # --- required assets ----------------------------------------------------------
 [[ -f "$exe" ]] || fail "--exe missing: $exe"
+
+# tdjson.dll sits at the top of the TDLib OUTDIR (build-tdlib-windows.sh copies
+# it next to LICENSE_1_0.txt).
 [[ -f "$tdjson_dir/tdjson.dll" ]] || fail "tdjson.dll not found in --tdjson-dir: $tdjson_dir"
-[[ -f "$ntgcalls_dir/ntgcalls.dll" ]] || fail "ntgcalls.dll not found in --ntgcalls-dir: $ntgcalls_dir"
 [[ -f "$icons/fuzzygram.ico" ]] || fail "fuzzygram.ico not found in --icons: $icons"
 
+# The NTgCalls archive extracts into a lib/ subdir (ntg/lib/ntgcalls.dll), so
+# locate the DLL anywhere under --ntgcalls-dir instead of assuming the top
+# level, and refuse ambiguous inputs.
+ntgcalls_dll="$(find "$ntgcalls_dir" -type f -name ntgcalls.dll -print -quit)"
+ntgcalls_count="$(find "$ntgcalls_dir" -type f -name ntgcalls.dll | wc -l)"
+if [[ -z "$ntgcalls_dll" ]]; then
+    fail "ntgcalls.dll not found under --ntgcalls-dir: $ntgcalls_dir"
+fi
+if [[ "$ntgcalls_count" -ne 1 ]]; then
+    fail "expected exactly one ntgcalls.dll under --ntgcalls-dir, found $ntgcalls_count: $ntgcalls_dir"
+fi
+ntgcalls_dir="$(dirname "$ntgcalls_dll")"
+
 locate_ffmpeg_bin() {
-    # Returns the directory holding ffmpeg.exe/ffprobe.exe. Accepts either the
-    # BtbN extracted root (which has bin/) or a direct bin dir.
-    local root="$1"
-    if [[ -f "$root/ffmpeg.exe" && -f "$root/ffprobe.exe" ]]; then
-        printf '%s' "$root"
-    elif [[ -f "$root/bin/ffmpeg.exe" && -f "$root/bin/ffprobe.exe" ]]; then
-        printf '%s' "$root/bin"
+    # Returns the directory holding ffmpeg.exe/ffprobe.exe. The BtbN zip
+    # extracts into a single nested root (ffmpeg-n*-win64-gpl-*/), with the
+    # executables in <root>/bin/, so search recursively and accept either the
+    # extracted root (bin/ directly under it) or the bin dir itself. Refuse
+    # ambiguous inputs.
+    local root="$1" hit count
+    hit="$(find "$root" -type f -name ffmpeg.exe -print -quit)"
+    count="$(find "$root" -type f -name ffmpeg.exe | wc -l)"
+    if [[ "$count" -ne 1 || -z "$hit" ]]; then
+        printf ''
+        return 0
+    fi
+    if [[ -f "$(dirname "$hit")/ffprobe.exe" ]]; then
+        printf '%s' "$(dirname "$hit")"
     else
-        printf '' 
+        printf ''
     fi
 }
 

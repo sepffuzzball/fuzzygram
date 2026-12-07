@@ -326,7 +326,7 @@ packaging scripts and a release flow are committed on `main`. B0-B3 shipped:
 - **B2a `88d2fac`:** MIT OR Apache-2.0 dual licensing, and the hidden
   `--export-icons` / `--self-check` modes used by packaging.
 - **B2b `68b7145`:** committed `packaging/` scripts and staged layouts (Debian,
-  Arch, Windows Inno Setup) with pinned TDLib, NTgCalls and LGPL FFmpeg
+  Arch, Windows Inno Setup) with pinned TDLib, NTgCalls and FFmpeg
   downloads, license collection, and ELF / PE dependency checks.
 - **B3 `e68aa63`:** `.github/workflows/release.yml` - the release workflow that
   builds TDLib (cached), the app and the Arch / Debian / Windows installers,

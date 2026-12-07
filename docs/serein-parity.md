@@ -149,7 +149,7 @@ an installed-package launch and self-check on each platform (see
 
 - **Installers:** a Debian `.deb`, an Arch `.pkg.tar.zst`, and a Windows Inno
   Setup installer are built from the committed `packaging/` scripts (staged
-  layouts, pinned TDLib / NTgCalls / LGPL FFmpeg, ELF and PE dependency checks).
+  layouts, pinned TDLib / NTgCalls / GPL FFmpeg, ELF and PE dependency checks).
   macOS is not built.
 - **Release flow:** `.github/workflows/release.yml` builds TDLib (cached), the
   app and the three installers, smoke-tests each installed package with

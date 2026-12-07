@@ -2,7 +2,10 @@
 
 Fuzzygram is distributed under the MIT OR Apache-2.0 license. It bundles or
 links the following third-party components. The corresponding source for the
-copyleft (LGPL) components is available at the source links below.
+copyleft components is available at the source links below; for the
+GPL-licensed FFmpeg build the exact sources are additionally attached to each
+release as the `ffmpeg-sources.tar.gz` and `ffmpeg-build-scripts.tar.gz`
+assets.
 
 ## Fuzzygram
 
@@ -36,14 +39,24 @@ NTgCalls is used as a shared library, loaded at runtime (libntgcalls / ntgcalls.
 
 FFmpeg is shipped as separate, unmodified executables (ffmpeg.exe / ffprobe.exe)
 only in the Windows installer. Linux packages use the distribution's ffmpeg
-binary as a declared dependency.
+binary as a declared dependency. The executables are used as separate programs
+invoked by the app, and are distributed unmodified.
 
 - Component: FFmpeg
+- Version: n9.1-10-g918444b930 (FFmpeg commit 918444b930d1a89176b21e131d013d26c53748c9)
 - Build: BtbN FFmpeg-Builds, tag autobuild-2026-12-04-12-45
-- Asset: ffmpeg-n8.1.4-3-gdda796fddf-win64-lgpl-8.1.zip
-- FFmpeg version string: n8.1.4-3-gdda796fddf
-- License: GNU Lesser General Public License (LGPL) build
-- Source: https://github.com/FFmpeg/FFmpeg
-- Build scripts: https://github.com/BtbN/FFmpeg-Builds/tree/autobuild-2026-12-04-12-45
-- Correspondence of source: https://github.com/FFmpeg/FFmpeg and
-  https://github.com/BtbN/FFmpeg-Builds/tree/autobuild-2026-12-04-12-45
+- Asset: ffmpeg-n9.1-10-g918444b930-win64-gpl-9.1.zip
+- License: GNU General Public License version 3 or later (GPLv3-or-later). The
+  build is configured `--enable-gpl --enable-version3`, which makes the
+  combined work licensable under "GPL version 3 or later"; the shipped
+  `ffmpeg-LICENSE.txt` is the GPLv3 text and applies to the binaries as
+  distributed. Fuzzygram itself remains MIT OR Apache-2.0: it invokes ffmpeg
+  as a separate unmodified executable and does not link FFmpeg code.
+- Source: https://github.com/FFmpeg/FFmpeg (exact revision
+  918444b930d1a89176b21e131d013d26c53748c9, attached to each release as the
+  `ffmpeg-sources.tar.gz` asset)
+- Build scripts: https://github.com/BtbN/FFmpeg-Builds (snapshot commit
+  451e14d68f79cb7aa7916ff7f50961fc306ffb1f behind tag autobuild-2026-12-04-12-45,
+  attached to each release as the `ffmpeg-build-scripts.tar.gz` asset)
+- Correspondence of source: the two release assets above carry the exact
+  FFmpeg revision and build-script snapshot behind the shipped binaries.

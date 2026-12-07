@@ -98,18 +98,19 @@ ntg_notices="$(find_in_dirs "THIRD_PARTY_NOTICES.md")" \
 copy_one "$ntg_notices" "ntgcalls-THIRD_PARTY_NOTICES.md"
 
 if [[ "$platform" == "windows" ]]; then
-    ffmpeg_lic="$(find_in_dirs "LICENSE.txt")" || true
-    if [[ -z "$ffmpeg_lic" ]]; then
-        for d in "${extra_dirs[@]}"; do
-            hit="$(find "$d" -path '*licenses-ffmpeg/LICENSE.txt' -print -quit 2>/dev/null || true)"
-            if [[ -n "$hit" ]]; then
-                ffmpeg_lic="$hit"
-                break
-            fi
-        done
-    fi
+    # FFmpeg's license comes only from the licenses-ffmpeg/ dir that
+    # fetch-ffmpeg-windows.sh writes next to the extraction; do not fall back
+    # to any other LICENSE.txt, which could be a different project's.
+    ffmpeg_lic=""
+    for d in "${extra_dirs[@]}"; do
+        hit="$(find "$d" -type f -path '*/licenses-ffmpeg/LICENSE.txt' -print -quit 2>/dev/null || true)"
+        if [[ -n "$hit" ]]; then
+            ffmpeg_lic="$hit"
+            break
+        fi
+    done
     [[ -n "$ffmpeg_lic" ]] \
-        || fail "FFmpeg LICENSE.txt not found (run fetch-ffmpeg-windows.sh first and pass its OUTDIR)"
+        || fail "FFmpeg licenses-ffmpeg/LICENSE.txt not found (run fetch-ffmpeg-windows.sh first and pass its OUTDIR)"
     copy_one "$ffmpeg_lic" "ffmpeg-LICENSE.txt"
 fi
 

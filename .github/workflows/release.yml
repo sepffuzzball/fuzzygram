@@ -109,7 +109,8 @@ jobs:
         with:
           persist-credentials: false
       - name: Restore TDLib cache
-        uses: actions/cache@v4
+        id: tdlib-cache
+        uses: actions/cache/restore@v4
         with:
           path: tdlib-linux
           key: tdlib-linux-${{ env.TDLIB_COMMIT }}-${{ hashFiles('packaging/scripts/build-tdlib-linux.sh') }}
@@ -121,6 +122,15 @@ jobs:
           else
             packaging/scripts/build-tdlib-linux.sh tdlib-linux
           fi
+      - name: Save TDLib cache
+        # actions/cache only saves in its post step when the whole job
+        # succeeds; save right after the build so a later failure cannot lose
+        # an expensive TDLib build (a re-run of the same key is a no-op).
+        if: steps.tdlib-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: tdlib-linux
+          key: tdlib-linux-${{ env.TDLIB_COMMIT }}-${{ hashFiles('packaging/scripts/build-tdlib-linux.sh') }}
       - name: Install Rust
         run: |
           set -euo pipefail
@@ -227,7 +237,7 @@ jobs:
       run:
         shell: bash
     timeout-minutes: 120
-    needs: meta
+    needs: [meta, mirror-ffmpeg]
     env:
       FUZZYGRAM_BUILD_API_ID: ${{ secrets.FUZZYGRAM_API_ID }}
       FUZZYGRAM_BUILD_API_HASH: ${{ secrets.FUZZYGRAM_API_HASH }}
@@ -248,7 +258,8 @@ jobs:
         with:
           persist-credentials: false
       - name: Restore TDLib cache
-        uses: actions/cache@v4
+        id: tdlib-cache
+        uses: actions/cache/restore@v4
         with:
           path: tdlib-windows
           key: tdlib-windows-${{ env.TDLIB_COMMIT }}-${{ hashFiles('packaging/scripts/build-tdlib-windows.sh') }}
@@ -260,6 +271,15 @@ jobs:
           else
             packaging/scripts/build-tdlib-windows.sh tdlib-windows
           fi
+      - name: Save TDLib cache
+        # actions/cache only saves in its post step when the whole job
+        # succeeds; save right after the build so a later failure cannot lose
+        # an expensive TDLib build (a re-run of the same key is a no-op).
+        if: steps.tdlib-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: tdlib-windows
+          key: tdlib-windows-${{ env.TDLIB_COMMIT }}-${{ hashFiles('packaging/scripts/build-tdlib-windows.sh') }}
       - name: Install Rust
         run: |
           set -euo pipefail
@@ -356,6 +376,61 @@ jobs:
         with:
           name: windows-setup
           path: fuzzygram-*-windows-x64-setup*.exe
+
+  mirror-ffmpeg:
+    name: Mirror the pinned FFmpeg zip
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: meta
+    # Writes the deps-ffmpeg release asset that windows-build's
+    # fetch-ffmpeg-windows.sh falls back to when BtbN prunes the pinned
+    # autobuild tag; runs on every trigger so the mirror never goes stale.
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read the pin and skip if the mirror already has the asset
+        run: |
+          set -euo pipefail
+          read -r pin_tag pin_asset pin_sha < <(bash packaging/scripts/fetch-ffmpeg-windows.sh --print-pin)
+          echo "pin: tag=$pin_tag asset=$pin_asset sha256=$pin_sha"
+          echo "PIN_ASSET=$pin_asset" >> "$GITHUB_ENV"
+          echo "PIN_SHA=$pin_sha" >> "$GITHUB_ENV"
+          if gh release view deps-ffmpeg --repo "$GH_REPO" --json assets --jq ".[].name" 2>/dev/null | grep -Fx "$pin_asset"; then
+            echo "deps-ffmpeg already carries $pin_asset; nothing to do"
+            echo "MIRROR_NEEDED=false" >> "$GITHUB_ENV"
+          else
+            echo "MIRROR_NEEDED=true" >> "$GITHUB_ENV"
+          fi
+      - name: Download the pinned zip from BtbN and verify it
+        if: env.MIRROR_NEEDED == 'true'
+        run: |
+          set -euo pipefail
+          base="${FUZZYGRAM_FFMPEG_UPSTREAM_BASE:-https://github.com/BtbN/FFmpeg-Builds/releases/download}"
+          mkdir -p mirror
+          curl -fsSL --retry 2 --proto =https \
+            -o "mirror/$PIN_ASSET" "$base/$(bash packaging/scripts/fetch-ffmpeg-windows.sh --print-pin release_tag)/$PIN_ASSET"
+          actual="$(sha256sum "mirror/$PIN_ASSET" | awk '{print $1}')"
+          [[ "$actual" == "$PIN_SHA" ]] \
+            || { echo "::error:: sha256 mismatch for $PIN_ASSET (expected $PIN_SHA, got $actual)"; exit 1; }
+      - name: Create the deps-ffmpeg release if missing and upload the asset
+        if: env.MIRROR_NEEDED == 'true'
+        run: |
+          set -euo pipefail
+          if ! gh release view deps-ffmpeg --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release create deps-ffmpeg --repo "$GH_REPO" \
+              --prerelease \
+              --latest=false \
+              --target "$GITHUB_SHA" \
+              --title "Pinned dependency mirror" \
+              --notes "Mirror of pinned third-party build artifacts (e.g. the BtbN FFmpeg win64 zip) pinned in packaging/scripts/fetch-ffmpeg-windows.sh, kept because upstream prunes old autobuild releases. Managed by this workflow's mirror-ffmpeg job; safe to delete and let the next run recreate."
+          fi
+          gh release upload deps-ffmpeg --repo "$GH_REPO" "mirror/$PIN_ASSET" --clobber
 
   smoke-debian:
     name: Smoke the Debian package
@@ -480,6 +555,23 @@ jobs:
             grep -q '^api_credentials: baked$' "$report_posix" \
               || { echo "::error:: api_credentials not baked"; exit 1; }
           fi
+      - name: Verify the installed ffmpeg encoders (x264 / aac)
+        run: |
+          set -euo pipefail
+          # The bundled ffmpeg.exe must carry the encoders the app's video-note
+          # and animation encodes need: libx264 (GPL build) and the native aac
+          # encoder. Matches whole rows of `ffmpeg -encoders`, accepting any
+          # six-character flags column (`V....D`, `A....D`, ...), so a substring
+          # elsewhere cannot satisfy the check.
+          ffmpeg="$RUNNER_TEMP/fuzzygram-install/ffmpeg.exe"
+          [[ -f "$ffmpeg" ]] || { echo "::error:: $ffmpeg not found in the install dir"; exit 1; }
+          encoders="$(MSYS_NO_PATHCONV=1 "$ffmpeg" -hide_banner -encoders 2>/dev/null)" \
+            || { echo "::error:: ffmpeg.exe -encoders failed"; exit 1; }
+          echo "$encoders" | grep -E '^[[:space:]]*A[.A-Z]{5}[[:space:]]+aac([[:space:]]|$)' >/dev/null \
+            || { echo "::error:: aac encoder missing from the installed ffmpeg"; echo "$encoders" | grep -i 'aac' | head -5; exit 1; }
+          echo "$encoders" | grep -E '^[[:space:]]*V[.A-Z]{5}[[:space:]]+libx264([[:space:]]|$)' >/dev/null \
+            || { echo "::error:: libx264 encoder missing from the installed ffmpeg"; echo "$encoders" | grep -i 'x264' | head -5; exit 1; }
+          echo "installed ffmpeg carries the aac and libx264 encoders"
       - name: Upload report
         uses: actions/upload-artifact@v4
         with:
@@ -546,6 +638,32 @@ jobs:
             echo "::error:: a release for $tag already exists; delete the draft and rerun"
             exit 1
           fi
+      - name: Fetch the pinned FFmpeg / build-script sources
+        run: |
+          set -euo pipefail
+          # GPL correspondence of source: the exact FFmpeg revision behind the
+          # bundled BtbN binaries and a snapshot of the BtbN build scripts that
+          # produced them, pinned by commit sha. Both archives are verified by
+          # sha256 so a release never republishes different bytes for the same
+          # pin; the hashes match the URLs referenced in
+          # packaging/licenses/THIRD_PARTY_NOTICES.md.
+          ffmpeg_commit='918444b930d1a89176b21e131d013d26c53748c9'
+          btbn_commit='451e14d68f79cb7aa7916ff7f50961fc306ffb1f'
+          ffmpeg_sha='7a774ad12d2653831091d9bdfce9e16ea7469b2dea23848a8decc6a9303ceb8c'
+          btbn_sha='5be93bc3eb7be9bb2000ef2094dc53ac0e05232bae72e26bab094549b3b52c54'
+          mkdir -p rel
+          curl -fsSL --retry 2 -o rel/ffmpeg-sources.tar.gz \
+            "https://github.com/FFmpeg/FFmpeg/archive/${ffmpeg_commit}.tar.gz"
+          curl -fsSL --retry 2 -o rel/ffmpeg-build-scripts.tar.gz \
+            "https://codeload.github.com/BtbN/FFmpeg-Builds/tar.gz/${btbn_commit}"
+          echo "ffmpeg-sources.tar.gz      $(sha256sum rel/ffmpeg-sources.tar.gz | awk '{print $1}')"
+          echo "ffmpeg-build-scripts.tar.gz $(sha256sum rel/ffmpeg-build-scripts.tar.gz | awk '{print $1}')"
+          actual_ffmpeg="$(sha256sum rel/ffmpeg-sources.tar.gz | awk '{print $1}')"
+          actual_btbn="$(sha256sum rel/ffmpeg-build-scripts.tar.gz | awk '{print $1}')"
+          [[ "$actual_ffmpeg" == "$ffmpeg_sha" ]] \
+            || { echo "::error:: ffmpeg-sources.tar.gz sha256 mismatch (expected $ffmpeg_sha, got $actual_ffmpeg)"; exit 1; }
+          [[ "$actual_btbn" == "$btbn_sha" ]] \
+            || { echo "::error:: ffmpeg-build-scripts.tar.gz sha256 mismatch (expected $btbn_sha, got $actual_btbn)"; exit 1; }
       - name: Create the draft release and upload assets
         run: |
           set -euo pipefail
@@ -582,7 +700,11 @@ jobs:
           Run the installer. Windows SmartScreen may warn that the app and the
           installer are unsigned: choose "More info" then "Run anyway". Fuzzygram
           is not code-signed yet. The installer places TDLib, NTgCalls and FFmpeg
-          next to the application.
+          next to the application. FFmpeg is a separate, unmodified program
+          licensed GPLv3-or-later; its exact sources are attached to this
+          release as \`ffmpeg-sources.tar.gz\` and
+          \`ffmpeg-build-scripts.tar.gz\` (see the license files in the
+          install dir).
           EOF
           gh release create "$tag" \
             --repo "$GITHUB_REPOSITORY" \
@@ -593,6 +715,8 @@ jobs:
             "rel/fuzzygram_${version}_amd64.deb" \
             "rel/fuzzygram-${version}-1-x86_64.pkg.tar.zst" \
             "rel/fuzzygram-${version}-windows-x64-setup.exe" \
+            "rel/ffmpeg-sources.tar.gz" \
+            "rel/ffmpeg-build-scripts.tar.gz" \
             "rel/SHA256SUMS"
       - name: Publish the release (un-draft)
         run: |
