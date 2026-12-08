@@ -238,6 +238,12 @@ pub fn paint_tail(
         egui::Stroke::NONE,
     ));
 }
+/// The frame for the left chat rail panel: the side-top-panel look with a slim 2px
+/// horizontal inner margin, leaving `rail_width - 4` = 64px of content width for the
+/// 64px folder-rail tiles so they are never clipped.
+pub fn rail_panel_frame(style: &egui::Style) -> egui::Frame {
+    egui::Frame::side_top_panel(style).inner_margin(egui::Margin::symmetric(2, 2))
+}
 /// User-facing appearance preferences, persisted as JSON.
 ///
 /// `bubble_max_width_pct`, `font_size_pt` and the enums are clamped/fixed on load

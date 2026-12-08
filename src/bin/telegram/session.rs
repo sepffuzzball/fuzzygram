@@ -364,6 +364,37 @@ const FOLDER_ICON_CHOICES: [&str; 24] = [
     "❤️", "🏠", "😀", "🐱", "👑", "🌸", "🎭", "🔒",
 ];
 const PAGE_LIMIT: i64 = 50;
+
+/// The label for a rail unread pill: the count, capped at "999+".
+fn rail_pill_text(unread: u32) -> String {
+    if unread > 999 {
+        "999+".to_string()
+    } else {
+        unread.to_string()
+    }
+}
+
+/// Shift `pill` inside `bounds` (right/left, then bottom/top) so it lies fully within,
+/// for the rail's top-right unread pill at narrow panel widths.
+fn clamped_pill_rect(pill: egui::Rect, bounds: egui::Rect) -> egui::Rect {
+    let mut min = pill.min;
+    let max_x = bounds.right() - pill.width();
+    let max_y = bounds.bottom() - pill.height();
+    if min.x > max_x {
+        min.x = max_x;
+    }
+    if min.y > max_y {
+        min.y = max_y;
+    }
+    if min.x < bounds.left() {
+        min.x = bounds.left();
+    }
+    if min.y < bounds.top() {
+        min.y = bounds.top();
+    }
+    egui::Rect::from_min_size(min, pill.size())
+}
+
 /// Prefetch lead (px) inside the viewport at which the drawer starts fetching an older
 /// page (near the top) or a newer page (near the bottom), rather than only at the exact
 /// edge. This is a bounded lead so history is prefetched before the user hits the edge
@@ -3158,6 +3189,18 @@ pub struct TelegramSession {
     /// `Some(glyph)` for a custom emoji or `None` to clear back to the default. Consumed by
     /// [`TelegramSession::take_folder_icon_change`].
     pending_folder_icon_change: Option<(String, Option<String>)>,
+    /// Test-only record of the unread-pill rects drawn by the last `folder_rail_ui`
+    /// frame, so headless tests can assert panel containment. Never read in production.
+    #[cfg(test)]
+    folder_rail_test_pills: Vec<egui::Rect>,
+    /// Test-only record of the tile rects drawn by the last `folder_rail_ui` frame
+    /// (after centering), so headless tests can assert rail centering.
+    #[cfg(test)]
+    folder_rail_test_tiles: Vec<egui::Rect>,
+    /// Test-only record of the hit-test (`resp`) rects for the tiles drawn by the last
+    /// `folder_rail_ui` frame, so tests can assert painted == hit-test geometry.
+    #[cfg(test)]
+    folder_rail_test_tile_resps: Vec<egui::Rect>,
     /// A pending scroll restore to be applied in the chat view on the next frame.
     pending_scroll_restore: Option<ScrollRestore>,
     /// The appearance preferences (density, bubble shape/size, wallpapers). `Arc`
@@ -4217,6 +4260,12 @@ impl TelegramSession {
             wallpaper_cache: WallpaperCache::default(),
             pending_wallpaper_change: None,
             pending_folder_icon_change: None,
+            #[cfg(test)]
+            folder_rail_test_pills: Vec::new(),
+            #[cfg(test)]
+            folder_rail_test_tiles: Vec::new(),
+            #[cfg(test)]
+            folder_rail_test_tile_resps: Vec::new(),
             pending_scroll_restore: None,
             appearance: std::sync::Arc::new(AppearancePrefs::default()),
             slot: String::new(),
@@ -4865,11 +4914,25 @@ impl TelegramSession {
     }
     /// The left folder rail, Telegram-Desktop style: each entry is a tile with a large
     /// icon glyph (about 24pt), a small elided name (about 10.5pt), and an unread pill
-    /// overlapping the top-right of the icon (capped at 99+). The selected entry gets a
+    /// overlapping the top-right of the icon (capped at 999+). The selected entry gets a
     /// highlight. Right-clicking a folder entry opens a "Change icon…" grid (about 24 emoji
     /// plus "Default"). A click switches the current list (sending the correlated
     /// `loadChats` / archive refresh as needed).
     pub fn folder_rail_ui(&mut self, ui: &mut egui::Ui) {
+        #[cfg(test)]
+        {
+            self.folder_rail_test_pills.clear();
+            self.folder_rail_test_tiles.clear();
+            self.folder_rail_test_tile_resps.clear();
+        }
+        // Center the whole rail body (tiles and any separators the host adds above) in the
+        // panel: the allocation itself is centered, so hit areas match the painted rects.
+        ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+            self.folder_rail_tiles_ui(ui);
+        });
+    }
+    /// The tile grid shared by `folder_rail_ui`; drawn centered by the caller.
+    fn folder_rail_tiles_ui(&mut self, ui: &mut egui::Ui) {
         // The real lists: All chats + user folders in server order (from `rail_entries`),
         // then the built-in Archive. The Hidden-chats entry is a pseudo entry that toggles
         // the hidden surface rather than a chat list.
@@ -4913,6 +4976,10 @@ impl TelegramSession {
                 egui::vec2(FOLDER_RAIL_TILE_W, FOLDER_RAIL_TILE_H),
                 egui::Sense::click(),
             );
+            #[cfg(test)]
+            self.folder_rail_test_tiles.push(rect);
+            #[cfg(test)]
+            self.folder_rail_test_tile_resps.push(resp.rect);
             let resp = resp.on_hover_text(if selected {
                 format!("Viewing {}", entry.label)
             } else {
@@ -5000,19 +5067,21 @@ impl TelegramSession {
                 self.palette.text,
             );
             if unread > 0 {
-                let pill_text = if unread > 99 {
-                    "99+".to_string()
-                } else {
-                    unread.to_string()
-                };
+                let pill_text = rail_pill_text(unread);
                 let font = egui::FontId::proportional(9.0);
                 let pill_pos = egui::pos2(rect.right() - 3.0, rect.top() + 3.0);
                 let me = painter.layout_no_wrap(pill_text.clone(), font.clone(), self.palette.text);
-                let pill_rect =
-                    egui::Rect::from_center_size(pill_pos, egui::vec2(me.size().x + 8.0, 15.0));
+                let pill_rect = clamped_pill_rect(
+                    egui::Rect::from_center_size(pill_pos, egui::vec2(me.size().x + 8.0, 15.0)),
+                    ui.max_rect(),
+                );
                 painter.rect_filled(pill_rect, egui::CornerRadius::same(8), self.palette.accent);
+                #[cfg(test)]
+                {
+                    self.folder_rail_test_pills.push(pill_rect);
+                }
                 painter.text(
-                    pill_pos,
+                    pill_rect.center(),
                     egui::Align2::CENTER_CENTER,
                     pill_text,
                     font,
@@ -5036,6 +5105,10 @@ impl TelegramSession {
                 egui::vec2(FOLDER_RAIL_TILE_W, FOLDER_RAIL_TILE_H),
                 egui::Sense::click(),
             );
+            #[cfg(test)]
+            self.folder_rail_test_tiles.push(rect);
+            #[cfg(test)]
+            self.folder_rail_test_tile_resps.push(resp.rect);
             let painter = ui.painter();
             if shown_hidden {
                 painter.rect_filled(rect, egui::CornerRadius::same(6), self.palette.selection);
@@ -5065,26 +5138,26 @@ impl TelegramSession {
                 self.palette.text,
             );
             if hidden_unread > 0 {
-                let pill_text = if hidden_unread > 99 {
-                    "99+".to_string()
-                } else {
-                    hidden_unread.to_string()
-                };
+                let pill_text = rail_pill_text(hidden_unread);
                 let font = egui::FontId::proportional(9.0);
                 let pill_pos = egui::pos2(rect.right() - 3.0, rect.top() + 3.0);
                 let me = painter.layout_no_wrap(pill_text.clone(), font.clone(), self.palette.text);
-                painter.rect_filled(
+                let pill_rect = clamped_pill_rect(
                     egui::Rect::from_center_size(pill_pos, egui::vec2(me.size().x + 8.0, 15.0)),
-                    egui::CornerRadius::same(8),
-                    self.palette.accent,
+                    ui.max_rect(),
                 );
+                painter.rect_filled(pill_rect, egui::CornerRadius::same(8), self.palette.accent);
                 painter.text(
-                    pill_pos,
+                    pill_rect.center(),
                     egui::Align2::CENTER_CENTER,
                     pill_text,
                     font,
                     self.palette.on_accent,
                 );
+                #[cfg(test)]
+                {
+                    self.folder_rail_test_pills.push(pill_rect);
+                }
             }
             let resp = resp.on_hover_text(format!("Hidden chats: {hidden_count}"));
             if resp.clicked() {
@@ -5101,6 +5174,10 @@ impl TelegramSession {
             egui::vec2(FOLDER_RAIL_TILE_W, FOLDER_RAIL_TILE_H),
             egui::Sense::click(),
         );
+        #[cfg(test)]
+        self.folder_rail_test_tiles.push(rect);
+        #[cfg(test)]
+        self.folder_rail_test_tile_resps.push(resp.rect);
         let painter = ui.painter();
         painter.text(
             egui::pos2(rect.center().x, rect.top() + 20.0),
@@ -38725,6 +38802,130 @@ mod tests {
                     session.folder_rail_ui(ui);
                 });
             },
+        );
+    }
+    /// Rail geometry, measured against the real production containers: the `tg_rail`
+    /// `SidePanel` with `rail_panel_frame` (2px horizontal margin, so 68 - 2*2 = 64px of
+    /// content) and the `ScrollArea::vertical().auto_shrink([false, false])` the host wraps
+    /// the rail in. Every tile must be centered in the scroll viewport, every tile and every
+    /// unread pill (999+ cap included, via a 12345-unread chat) must lie inside that
+    /// viewport, painted rects must equal hit-test rects, and the panel must keep its exact
+    /// `rail_width`.
+    #[test]
+    fn egui_rail_tiles_centered_and_pills_inside_panel() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        establish_identity(&mut session, &handle);
+        // Two folders plus the built-in All/Archive entries.
+        let mut folders = folder_set();
+        folders
+            .folders
+            .push(crate::telegram::chat_folders::ChatFolder {
+                id: 6,
+                title: "Second".to_string(),
+                icon_name: None,
+                color_id: 1,
+            });
+        session.apply(TgEvent::ChatFolders(folders));
+        // One chat with a huge unread count, present in the Main list (a full chat
+        // snapshot carries its positions) so its unread lands on the All-chats pill.
+        session.apply(regular_user(1));
+        session.apply(chat_event(1, 12345, ChatKind::Private, None, "Big"));
+        session.apply(TgEvent::Chat(
+            crate::telegram::model::ChatUpdate::Positions {
+                chat_id: 1,
+                positions: vec![(
+                    crate::telegram::chat_folders::ChatListId::Main,
+                    Some(100),
+                    false,
+                )],
+            },
+        ));
+        let rail_width = crate::ui::appearance::Density::default()
+            .metrics()
+            .rail_width;
+        assert_eq!(rail_width, 68.0, "production rail width must be 68px");
+        let ctx = egui::Context::default();
+        let viewport_rect = std::cell::RefCell::new(egui::Rect::NOTHING);
+        let panel_rect = std::cell::RefCell::new(egui::Rect::NOTHING);
+        for _frame in 0..3 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    // Exactly the production `tg_rail` stack: panel frame from
+                    // `rail_panel_frame`, exact width, then the full-width ScrollArea.
+                    let panel = egui::SidePanel::left("tg_rail")
+                        .frame(crate::ui::appearance::rail_panel_frame(&ctx.style()))
+                        .exact_width(rail_width)
+                        .resizable(false)
+                        .show(ctx, |ui| {
+                            let scroll = egui::ScrollArea::vertical()
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| session.folder_rail_ui(ui));
+                            *viewport_rect.borrow_mut() = scroll.inner_rect;
+                        });
+                    *panel_rect.borrow_mut() = panel.response.rect;
+                },
+            );
+        }
+        let viewport = viewport_rect.into_inner();
+        let panel = panel_rect.into_inner();
+        let tiles = &session.folder_rail_test_tiles;
+        assert!(
+            tiles.len() >= 4,
+            "two folders + All + Archive (+ new-folder) must render, got {}",
+            tiles.len()
+        );
+        let viewport_center_x = (viewport.min.x + viewport.max.x) * 0.5;
+        for (i, tile) in tiles.iter().enumerate() {
+            let drift = (tile.center().x - viewport_center_x).abs();
+            assert!(
+                drift <= 1.0,
+                "tile {i} center x {} must be within 1px of the viewport center {} (drift {drift})",
+                tile.center().x,
+                viewport_center_x
+            );
+            let holder = viewport.expand(0.5);
+            assert!(
+                holder.contains_rect(*tile),
+                "tile {i} {tile:?} must lie inside the scroll viewport {viewport:?}"
+            );
+        }
+        let tile_resps = &session.folder_rail_test_tile_resps;
+        assert_eq!(
+            tile_resps.len(),
+            tiles.len(),
+            "every tile must record a matching hit-test rect"
+        );
+        for (i, (painted, hit)) in tiles.iter().zip(tile_resps.iter()).enumerate() {
+            assert_eq!(
+                painted, hit,
+                "tile {i} painted rect must equal its hit-test rect"
+            );
+        }
+        let pills = &session.folder_rail_test_pills;
+        assert!(
+            !pills.is_empty(),
+            "the 12345-unread chat must produce a pill"
+        );
+        for (i, pill) in pills.iter().enumerate() {
+            let holder = viewport.expand(0.5);
+            assert!(
+                holder.contains_rect(*pill),
+                "pill {i} {pill:?} must lie inside the scroll viewport {viewport:?}"
+            );
+        }
+        assert!(
+            (panel.width() - rail_width).abs() <= 0.5,
+            "panel width {} must equal rail_width {rail_width} (within 0.5)",
+            panel.width()
         );
     }
     #[test]

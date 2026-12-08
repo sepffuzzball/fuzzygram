@@ -6161,7 +6161,7 @@ impl eframe::App for TelegramApp {
         let mut rail_switched = false;
         if ready && !narrow {
             egui::SidePanel::left("tg_rail")
-                .frame(egui::Frame::side_top_panel(&ctx.style()).fill(palette.panel))
+                .frame(crate::ui::appearance::rail_panel_frame(&ctx.style()).fill(palette.panel))
                 .exact_width(metrics.rail_width)
                 .resizable(false)
                 .show(ctx, |ui| {
