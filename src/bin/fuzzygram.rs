@@ -1784,6 +1784,12 @@ struct TelegramApp {
     /// Geometry of the Settings "Check now" button, captured for tests.
     #[cfg(test)]
     update_check_now_rect: Option<egui::Rect>,
+    /// Scroll output of the settings-modal nav ScrollArea, captured for tests.
+    #[cfg(test)]
+    settings_nav_scroll: Option<egui::scroll_area::ScrollAreaOutput<()>>,
+    /// Scroll output of the settings-modal body ScrollArea, captured for tests.
+    #[cfg(test)]
+    settings_body_scroll: Option<egui::scroll_area::ScrollAreaOutput<()>>,
 }
 
 /// Whether a staged "copy packs to another account" `target` slot may be used as the
@@ -2085,6 +2091,10 @@ impl TelegramApp {
                     update_notice_download_rect: None,
                     #[cfg(test)]
                     update_check_now_rect: None,
+                    #[cfg(test)]
+                    settings_nav_scroll: None,
+                    #[cfg(test)]
+                    settings_body_scroll: None,
                     base_config: config,
                 }
             }
@@ -2208,6 +2218,10 @@ impl TelegramApp {
             update_notice_download_rect: None,
             #[cfg(test)]
             update_check_now_rect: None,
+            #[cfg(test)]
+            settings_nav_scroll: None,
+            #[cfg(test)]
+            settings_body_scroll: None,
             base_config: config.clone(),
         })
     }
@@ -3080,6 +3094,10 @@ impl TelegramApp {
             update_notice_download_rect: None,
             #[cfg(test)]
             update_check_now_rect: None,
+            #[cfg(test)]
+            settings_nav_scroll: None,
+            #[cfg(test)]
+            settings_body_scroll: None,
             base_config,
         };
         // Load the local-chats store (and any defaults) from the session dir. No
@@ -3112,29 +3130,61 @@ impl TelegramApp {
             // Leave room for the heading and the Done row.
             let body_h = (modal_h - 90.0).max(200.0);
             ui.horizontal(|ui| {
-                ui.set_height(body_h);
-                // Left: searchable sidebar.
-                ui.vertical(|ui| {
-                    ui.set_width((modal_w * 0.24).clamp(160.0, 260.0));
-                    ui.set_height(body_h);
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            // The sidebar owns the query + section selection; any row
-                            // click is reflected directly in `settings_nav`.
-                            let _ = SettingsNav::show_sidebar(ui, &mut self.settings_nav);
-                        });
-                });
+                // The columns are sized explicitly (`allocate_ui`) because a
+                // `set_height` before a ScrollArea pins the cursor and leaves the
+                // scroll viewport no room.
+                // Left: searchable sidebar, scrolling independently.
+                ui.allocate_ui(
+                    egui::vec2((modal_w * 0.24).clamp(160.0, 260.0), body_h),
+                    |ui| {
+                        // The sidebar owns the query + section selection; any row
+                        // click is reflected directly in `settings_nav`.
+                        let nav = egui::ScrollArea::vertical()
+                            .id_salt("settings-nav")
+                            .max_height(body_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let _ = SettingsNav::show_sidebar(ui, &mut self.settings_nav);
+                            });
+                        #[cfg(test)]
+                        {
+                            self.settings_nav_scroll = Some(egui::scroll_area::ScrollAreaOutput {
+                                inner: (),
+                                id: nav.id,
+                                state: nav.state,
+                                content_size: nav.content_size,
+                                inner_rect: nav.inner_rect,
+                            });
+                        }
+                        let _ = nav;
+                    },
+                );
                 ui.separator();
-                // Right: sectioned rows, gated by `entry_visible`.
-                ui.vertical(|ui| {
-                    ui.set_height(body_h);
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            self.settings_rows_ui(ui, &theme_ids, &mut logout_slot);
-                        });
-                });
+                // Right: sectioned rows, gated by `entry_visible`, filling the
+                // remaining width and scrolling independently.
+                ui.with_layout(
+                    egui::Layout::top_down_justified(egui::Align::Center),
+                    |ui| {
+                        let body = egui::ScrollArea::vertical()
+                            .id_salt("settings-body")
+                            .max_height(body_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                self.settings_rows_ui(ui, &theme_ids, &mut logout_slot);
+                            });
+                        #[cfg(test)]
+                        {
+                            self.settings_body_scroll = Some(egui::scroll_area::ScrollAreaOutput {
+                                inner: (),
+                                id: body.id,
+                                state: body.state,
+                                content_size: body.content_size,
+                                inner_rect: body.inner_rect,
+                            });
+                        }
+                        let _ = body;
+                    },
+                );
             });
             ui.separator();
             if ui.button("Done").clicked() {
@@ -9663,6 +9713,62 @@ mod tests {
         assert!(
             text.contains("Check for updates automatically"),
             "rows must render when the check is enabled: {text}"
+        );
+    }
+
+    /// Settings modal scrollability: the body ScrollArea must keep a real viewport
+    /// (its height close to the `body_h` budget) with content taller than itself, and
+    /// nav/body must scroll independently under distinct ids.
+    #[test]
+    fn settings_modal_body_scrollarea_has_room_and_distinct_ids() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 0);
+        app.settings_open = true;
+        let ctx = egui::Context::default();
+        // A short window so the default settings rows overflow the modal body.
+        ctx.set_visuals(egui::Visuals::light());
+        ctx.all_styles_mut(|styles| styles.spacing.item_spacing = egui::vec2(8.0, 8.0));
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 500.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.settings_ui(ctx),
+        );
+        // The test hook stores the last frame's ScrollArea outputs on the app.
+        let nav = app
+            .settings_nav_scroll
+            .expect("the nav ScrollArea must render and report via the test hook");
+        let body = app
+            .settings_body_scroll
+            .expect("the body ScrollArea must render and report via the test hook");
+        let body_h = (500.0_f32 * 0.85).clamp(320.0, 960.0);
+        let body_h = (body_h - 90.0).max(200.0);
+        let viewport_h = body.inner_rect.height();
+        assert!(
+            viewport_h > 100.0,
+            "the body ScrollArea viewport must be taller than 100 px, got {viewport_h}"
+        );
+        let nav_h = nav.inner_rect.height();
+        assert!(
+            nav_h > 100.0,
+            "the nav ScrollArea viewport must be taller than 100 px, got {nav_h}"
+        );
+        assert!(
+            (viewport_h - body_h).abs() < 30.0,
+            "viewport {viewport_h} must be close to the body budget {body_h}"
+        );
+        assert!(
+            body.content_size.y > viewport_h,
+            "body content {:?} must be taller than the viewport {viewport_h}",
+            body.content_size
+        );
+        assert_ne!(
+            nav.id, body.id,
+            "nav and body ScrollAreas must not share one id"
         );
     }
 }
