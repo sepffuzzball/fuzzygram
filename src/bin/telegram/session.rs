@@ -602,7 +602,7 @@ enum RasterStatus {
 /// distinct enum so a `messageSenderChat` chat id is never confused with a user id,
 /// and the resolved title/initials are looked up from already-known chats only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum AvatarTarget {
+pub(crate) enum AvatarTarget {
     User(i64),
     Chat(i64),
 }
@@ -22046,7 +22046,12 @@ impl TelegramSession {
     /// than the target's current avatar, the cached texture is stale: drop it so
     /// the next frame re-arms a fresh request for the current file. Otherwise the
     /// `request_avatar` guard would keep showing the old photo forever.
-    fn ensure_avatar(&mut self, target: AvatarTarget, file_id: Option<i32>, priority: i32) {
+    pub(crate) fn ensure_avatar(
+        &mut self,
+        target: AvatarTarget,
+        file_id: Option<i32>,
+        priority: i32,
+    ) {
         let Some(file_id) = file_id else {
             return;
         };
@@ -25641,8 +25646,21 @@ impl TelegramSession {
     }
     /// The account's own user id (from the validated `getMe` identity), used to detect the
     /// Saved Messages chat. `None` while unauthenticated.
-    fn self_user_id(&self) -> Option<i64> {
+    pub(crate) fn self_user_id(&self) -> Option<i64> {
         self.identity.map(|a| a.as_i64())
+    }
+
+    /// Test-only seam: give the session a confirmed `getMe` identity so the host can
+    /// exercise the real-profile-photo avatar path without a live client.
+    #[cfg(test)]
+    pub(crate) fn set_test_self_id(&mut self, id: i64) {
+        self.identity = AccountId::new(id);
+    }
+
+    /// Test-only seam: populate the chat-folder set so a test can render a tall rail.
+    #[cfg(test)]
+    pub(crate) fn set_test_folders(&mut self, folders: FolderSet) {
+        self.folders = folders;
     }
     /// A short, safe label for the account's own identity, used in the UI (never a secret,
     /// never a path). Prefers the own-user display name; falls back to `@username`; and
@@ -33972,7 +33990,7 @@ impl TelegramSession {
     }
     /// Paint a user/chat avatar at an explicit center with a circular initials
     /// fallback, overlaying the photo when it is ready.
-    fn paint_avatar(
+    pub(crate) fn paint_avatar(
         &mut self,
         ui: &mut egui::Ui,
         target: AvatarTarget,
@@ -35668,7 +35686,7 @@ fn add_action_menu(ui: &mut egui::Ui, m: &Message, action: &mut Option<MessageAc
 /// generic list preview instead of the raw (often very long) service text.
 const TG_SERVICE_USER: i64 = 777_000;
 /// Two-letter initials derived from a name (first letters of the first two words).
-fn initials(title: &str) -> String {
+pub(crate) fn initials(title: &str) -> String {
     let mut words = title.split_whitespace();
     let first = words.next().and_then(|w| w.chars().next()).unwrap_or('?');
     let second = words.next().and_then(|w| w.chars().next());
@@ -35681,7 +35699,7 @@ fn initials(title: &str) -> String {
 }
 /// A deterministic, saturated avatar color for a given name (no fake photos; it only tells
 /// circles apart without images). Always dark enough for white initials.
-fn avatar_color(title: &str) -> egui::Color32 {
+pub(crate) fn avatar_color(title: &str) -> egui::Color32 {
     const COLORS: [egui::Color32; 8] = [
         egui::Color32::from_rgb(196, 92, 72),
         egui::Color32::from_rgb(90, 130, 200),

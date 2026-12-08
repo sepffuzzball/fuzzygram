@@ -101,6 +101,7 @@ const KW_ACCOUNT_COLOR: &[&str] = &["color", "accent", "avatar"];
 const KW_ACCOUNT_THEME: &[&str] = &["theme", "dark", "light", "override"];
 const KW_ACCOUNT_ORDER: &[&str] = &["order", "reorder", "sort", "swap", "up", "down"];
 const KW_ACCOUNT_SHORTCUTS: &[&str] = &["ctrl", "hotkey", "keyboard", "switch", "1", "2", "3"];
+const KW_ACCOUNT_REMOVE: &[&str] = &["remove", "delete", "delete account", "remove account"];
 const KW_NOTIFICATIONS_MUTE: &[&str] = &["mute", "quiet", "do not disturb", "notify"];
 const KW_NOTIFICATION_SOUND: &[&str] = &["sound", "ring", "tone", "bell"];
 const KW_NOTIFICATION_SCOPE_PRIVATE: &[&str] = &[
@@ -294,7 +295,7 @@ const KW_MESSAGE_MENU: &[&str] = &[
 ///
 /// The host renders each row by `id`; nothing here depends on how the row is
 /// actually implemented.
-pub static ENTRIES: [SettingEntry; 62] = [
+pub static ENTRIES: [SettingEntry; 63] = [
     // ------------------------------------------------------------- Appearance
     SettingEntry {
         id: "theme",
@@ -453,6 +454,12 @@ pub static ENTRIES: [SettingEntry; 62] = [
         section: SettingsSection::Accounts,
         title: "Account shortcuts",
         keywords: KW_ACCOUNT_SHORTCUTS,
+    },
+    SettingEntry {
+        id: "account_remove",
+        section: SettingsSection::Accounts,
+        title: "Remove this account",
+        keywords: KW_ACCOUNT_REMOVE,
     },
     // ---------------------------------------------------------- Notifications
     SettingEntry {
@@ -1021,7 +1028,7 @@ mod tests {
         // The Media section is part of the canonical set and the catalog grew by 5.
         assert!(SettingsSection::ALL.contains(&SettingsSection::Media));
         assert_eq!(SettingsSection::ALL.len(), 10);
-        assert_eq!(ENTRIES.len(), 62);
+        assert_eq!(ENTRIES.len(), 63);
     }
 
     #[test]

@@ -40,7 +40,7 @@ use telegram::privacy_prefs::{
     FilterAction, FilterRule, FilterScope, KeywordAlert, MAX_FILTERS, MAX_KEYWORD_ALERTS,
     MAX_PATTERN_CHARS, NotificationRedaction, PrivacyPrefs,
 };
-use telegram::session::{PackCopyTarget, TelegramSession};
+use telegram::session::{AvatarTarget, PackCopyTarget, TelegramSession, avatar_color, initials};
 use telegram::settings_presets::{self, PresetsUi, SettingsSnapshot};
 use telegram::settings_search::{SettingsNav, SettingsSection};
 use telegram::shortcuts::{self, ShortcutAction};
@@ -63,6 +63,21 @@ use ui::{
 
 /// Shown at the top of every view so nobody mistakes this for a live client.
 const LOCAL_ONLY_NOTE: &str = "Local metadata only — no Telegram connection, no media playback.";
+
+/// The radius (px) of the round active-account avatar button. 18 px fits the 64 px
+/// rail content width (68 px rail minus the 2 px inner margin on each side).
+const ACCOUNT_AVATAR_RADIUS: f32 = 18.0;
+
+/// One entry in the active-account avatar popup menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AccountMenuEntry {
+    /// Switch to the account slot.
+    Switch(u32),
+    /// Register a new account (shown only while under the hard cap).
+    AddAccount,
+    /// Open the settings modal.
+    Settings,
+}
 
 /// Build the notification-service plumbing: the tap channel and the shared state,
 /// and spawn the `fznotify` worker thread. Returns the shared state and the
@@ -1790,6 +1805,24 @@ struct TelegramApp {
     /// Scroll output of the settings-modal body ScrollArea, captured for tests.
     #[cfg(test)]
     settings_body_scroll: Option<egui::scroll_area::ScrollAreaOutput<()>>,
+    /// Geometry of the active-account avatar button drawn this frame, captured for
+    /// tests so a click can be simulated and placement can be asserted.
+    #[cfg(test)]
+    last_account_avatar_rect: Option<egui::Rect>,
+    /// Whether the avatar button this frame was drawn in the left rail (true) or
+    /// in the toolbar (false).
+    #[cfg(test)]
+    last_account_avatar_in_rail: bool,
+    /// Inner rect of the `tg_rail` panel on the last frame it was drawn, captured
+    /// so tests can assert the avatar is horizontally centered and pinned near the
+    /// panel bottom.
+    #[cfg(test)]
+    last_rail_inner_rect: Option<egui::Rect>,
+    /// Rect of the Settings > Accounts "Remove this account" button on the last frame
+    /// it was drawn (None when hidden), captured so tests can assert the gating and
+    /// simulate a click.
+    #[cfg(test)]
+    last_account_remove_rect: Option<egui::Rect>,
 }
 
 /// Whether a staged "copy packs to another account" `target` slot may be used as the
@@ -2095,6 +2128,14 @@ impl TelegramApp {
                     settings_nav_scroll: None,
                     #[cfg(test)]
                     settings_body_scroll: None,
+                    #[cfg(test)]
+                    last_account_avatar_rect: None,
+                    #[cfg(test)]
+                    last_account_avatar_in_rail: false,
+                    #[cfg(test)]
+                    last_rail_inner_rect: None,
+                    #[cfg(test)]
+                    last_account_remove_rect: None,
                     base_config: config,
                 }
             }
@@ -2222,6 +2263,14 @@ impl TelegramApp {
             settings_nav_scroll: None,
             #[cfg(test)]
             settings_body_scroll: None,
+            #[cfg(test)]
+            last_account_avatar_rect: None,
+            #[cfg(test)]
+            last_account_avatar_in_rail: false,
+            #[cfg(test)]
+            last_rail_inner_rect: None,
+            #[cfg(test)]
+            last_account_remove_rect: None,
             base_config: config.clone(),
         })
     }
@@ -2395,7 +2444,7 @@ impl TelegramApp {
             .unwrap_or(0)
     }
 
-    /// The switcher entry text for `id`: the account label, marked "Signing out…"
+    /// The avatar-menu entry text for `id`: the account label, marked "Signing out…"
     /// while a server-side sign-out is in flight, plus the unread badge.
     fn account_switcher_text(&self, id: u32) -> String {
         let label = self.account_label(id);
@@ -2841,94 +2890,151 @@ impl TelegramApp {
         );
     }
 
-    /// Render the account switcher in the status bar. Shows a per-account label
-    /// with its unread badge, an add button (gated by the cap) and a remove button
-    /// (only when more than one account exists, so the last is never removable).
-    fn account_switcher_ui(&mut self, ui: &mut egui::Ui) {
-        let active = self.registry.active();
-        let mut chosen = active;
-        // Show a color dot (when the account has an accent color) next to the label,
-        // both in the collapsed selector and in each dropdown item.
-        let accent = |id| {
-            self.registry
-                .color_rgb(id)
-                .map(|[r, g, b]| egui::Color32::from_rgb(r, g, b))
-        };
-        if let Some(color) = accent(active) {
-            egui::ComboBox::from_id_salt("account-switcher")
-                .selected_text(
-                    egui::RichText::new(format!("● {}", self.account_switcher_text(active)))
-                        .color(color),
-                )
-                .show_ui(ui, |ui| {
-                    for slot in self.registry.slots().to_vec() {
-                        let dot = match accent(slot.id) {
-                            Some(c) => egui::RichText::new("●").color(c),
-                            None => egui::RichText::new("○"),
-                        };
-                        ui.horizontal(|ui| {
-                            ui.label(dot);
-                            ui.selectable_value(
-                                &mut chosen,
-                                slot.id,
-                                self.account_switcher_text(slot.id),
-                            );
-                        });
-                    }
-                });
-        } else {
-            egui::ComboBox::from_id_salt("account-switcher")
-                .selected_text(self.account_switcher_text(active))
-                .show_ui(ui, |ui| {
-                    for slot in self.registry.slots().to_vec() {
-                        let dot = match accent(slot.id) {
-                            Some(c) => egui::RichText::new("●").color(c),
-                            None => egui::RichText::new("○"),
-                        };
-                        ui.horizontal(|ui| {
-                            ui.label(dot);
-                            ui.selectable_value(
-                                &mut chosen,
-                                slot.id,
-                                self.account_switcher_text(slot.id),
-                            );
-                        });
-                    }
-                });
+    /// The popup-menu entries for the active-account avatar button: one per
+    /// registered account (switch, the active one shown selected), then "Add
+    /// account" while under the hard cap, then "Settings". Nothing else.
+    fn account_menu_entries(&self) -> Vec<AccountMenuEntry> {
+        let mut entries = Vec::new();
+        for slot in self.registry.slots() {
+            entries.push(AccountMenuEntry::Switch(slot.id));
         }
-        if chosen != active {
-            self.switch_account(chosen);
-            // The new account's per-account theme (or the global fallback) takes
-            // effect immediately through the single theme path; the store is not
-            // re-saved (switch already saved).
-            self.install_theme(ui.ctx());
+        if (self.registry.slots().len() as u32) < accounts::MAX_ACCOUNTS {
+            entries.push(AccountMenuEntry::AddAccount);
         }
-        // Add is allowed only while under the hard cap.
-        if (self.registry.slots().len() as u32) < accounts::MAX_ACCOUNTS && ui.button("+").clicked()
-        {
-            match self.add_account() {
-                Ok(id) => self.set_notice(format!("Added account {id}.")),
-                Err(e) => self.set_notice(e),
+        entries.push(AccountMenuEntry::Settings);
+        entries
+    }
+
+    /// Perform the action for a chosen avatar-menu entry. Switching goes through the
+    /// same registry/active-slot path as every other switcher; "Add account" reuses
+    /// the existing add path (gated by the cap) and "Settings" opens the modal.
+    fn account_menu_dispatch(&mut self, entry: AccountMenuEntry, ctx: &egui::Context) {
+        match entry {
+            AccountMenuEntry::Switch(id) => {
+                if id != self.registry.active() {
+                    self.switch_account(id);
+                    self.install_theme(ctx);
+                }
             }
+            AccountMenuEntry::AddAccount => match self.add_account() {
+                Ok(slot) => self.set_notice(format!("Added account {slot}.")),
+                Err(e) => self.set_notice(e),
+            },
+            AccountMenuEntry::Settings => self.settings_open = true,
         }
-        // Remove is armed (destructive confirmation) and only offered for a
-        // non-root account when there is more than one account, so the single
-        // remaining account (always slot 0) is never dropped. While any account
-        // change (remove/log-out) is in flight, the remove button is disabled, so a
-        // second destructive action is never queued — except for the slot being
-        // removed, so the in-flight modal (Retry / Force remove / Keep) stays
-        // reachable.
+    }
+
+    /// Draw one row of the avatar popup menu, dispatching on click.
+    fn account_menu_row_ui(&mut self, ui: &mut egui::Ui, entry: AccountMenuEntry) {
+        let clicked = match entry {
+            AccountMenuEntry::Switch(id) => ui
+                .selectable_label(id == self.registry.active(), self.account_switcher_text(id))
+                .clicked(),
+            AccountMenuEntry::AddAccount => ui.button("Add account").clicked(),
+            AccountMenuEntry::Settings => ui.button("Settings").clicked(),
+        };
+        if clicked {
+            self.account_menu_dispatch(entry, ui.ctx());
+        }
+    }
+
+    /// Draw the round active-account avatar button and its popup menu. When a
+    /// session for the active slot knows its own user id, the real profile photo is
+    /// painted (fetched lazily exactly as the other avatar call sites do); otherwise
+    /// a deterministic initials circle is shown. The popup opens on a primary click
+    /// and lists every account, "Add account" (while under the cap) and "Settings".
+    fn account_avatar_button_ui(&mut self, ui: &mut egui::Ui, radius: f32, _in_rail: bool) {
+        let active = self.registry.active();
+        let label = self.account_label(active);
+
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(radius * 2.0, radius * 2.0), egui::Sense::click());
+        #[cfg(test)]
+        {
+            self.last_account_avatar_rect = Some(rect);
+            self.last_account_avatar_in_rail = _in_rail;
+        }
+
+        // Prefer the active session's own profile photo; fall back to a deterministic
+        // initials circle when the account is not ready or its identity is unknown.
+        let self_uid = self
+            .sessions
+            .get(&active)
+            .and_then(|s| s.is_authenticated().then(|| s.self_user_id()).flatten());
+        if let Some(uid) = self_uid
+            && let Some(session) = self.sessions.get_mut(&active)
+        {
+            session.paint_avatar(ui, AvatarTarget::User(uid), rect.center(), radius);
+            if !session.privacy().sfw_mode {
+                let file_id = session
+                    .state
+                    .users
+                    .get(&uid)
+                    .and_then(|u| u.avatar.as_ref())
+                    .map(|a| a.file_id);
+                session.ensure_avatar(
+                    AvatarTarget::User(uid),
+                    file_id,
+                    crate::telegram::raster::AUTO_PRIORITY,
+                );
+            }
+        } else {
+            // The finished slot's registry accent colour (when set) fills the initials
+            // circle first; otherwise fall back to the deterministic label hash.
+            let color = self
+                .registry
+                .color_rgb(active)
+                .map(|[r, g, b]| egui::Color32::from_rgb(r, g, b))
+                .unwrap_or_else(|| avatar_color(&label));
+            let painter = ui.painter();
+            painter.circle_filled(rect.center(), radius, color);
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                initials(&label),
+                egui::FontId::proportional(radius * 0.7),
+                egui::Color32::WHITE,
+            );
+        }
+
+        let response = response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(label);
+        egui::Popup::menu(&response).show(|ui| {
+            for entry in self.account_menu_entries() {
+                self.account_menu_row_ui(ui, entry);
+            }
+        });
+    }
+
+    /// The Settings > Accounts "Remove this account" row. Mirrors the exact gating of
+    /// the removed status-bar switcher's "−" control: it is shown only for a non-root
+    /// account when more than one account exists, and is disabled (with the same
+    /// hover text) while any account remove/log-out is in flight, except for the slot
+    /// being removed. Clicking it arms the same destructive-confirmation modal.
+    fn account_remove_button_ui(&mut self, ui: &mut egui::Ui) {
+        let active = self.registry.active();
+        if self.registry.slots().len() <= 1 || active == 0 {
+            #[cfg(test)]
+            {
+                self.last_account_remove_rect = None;
+            }
+            return;
+        }
         let removal_here = self.removing.is_some_and(|r| r.slot == active);
         let disable_remove = (self.removing.is_some() || self.logout.is_some()) && !removal_here;
-        if disable_remove {
-            ui.add_enabled(false, egui::Button::new("−"))
-                .on_disabled_hover_text("An account change is in progress.");
-        } else if self.registry.slots().len() > 1 && active != 0 && ui.button("−").clicked() {
+        let response = ui.add_enabled(!disable_remove, egui::Button::new("Remove this account"));
+        #[cfg(test)]
+        {
+            self.last_account_remove_rect = Some(response.rect);
+        }
+        if response
+            .on_disabled_hover_text("An account change is in progress.")
+            .clicked()
+        {
             self.remove_arm = Some(active);
         }
-        if let Some((text, _)) = &self.account_notice {
-            ui.weak(text);
-        }
+        ui.add_space(6.0);
     }
 
     /// The armed remove-account confirmation modal.
@@ -3098,6 +3204,14 @@ impl TelegramApp {
             settings_nav_scroll: None,
             #[cfg(test)]
             settings_body_scroll: None,
+            #[cfg(test)]
+            last_account_avatar_rect: None,
+            #[cfg(test)]
+            last_account_avatar_in_rail: false,
+            #[cfg(test)]
+            last_rail_inner_rect: None,
+            #[cfg(test)]
+            last_account_remove_rect: None,
             base_config,
         };
         // Load the local-chats store (and any defaults) from the session dir. No
@@ -4030,6 +4144,9 @@ impl TelegramApp {
                 ));
             }
             ui.add_space(6.0);
+        }
+        if self.settings_nav.entry_visible("account_remove") {
+            self.account_remove_button_ui(ui);
         }
     }
 
@@ -5961,38 +6078,6 @@ impl TelegramApp {
             }
         }
     }
-
-    /// Compact account selector for the left rail. Reuses the same registry-backed
-    /// switch path as [`Self::account_switcher_ui`] (colour dot, switch, theme).
-    fn rail_account_switcher_ui(&mut self, ui: &mut egui::Ui) {
-        // A single account is already covered by the status-bar switcher.
-        if self.registry.slots().len() < 2 {
-            return;
-        }
-        let active = self.registry.active();
-        let mut chosen = active;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
-            ui.spacing_mut().button_padding = egui::vec2(3.0, 1.0);
-            for slot in self.registry.slots().to_vec() {
-                let selected = slot.id == active;
-                let text = format!("● {}", self.account_label(slot.id));
-                let label = match self.registry.color_rgb(slot.id) {
-                    Some([r, g, b]) => {
-                        egui::RichText::new(text).color(egui::Color32::from_rgb(r, g, b))
-                    }
-                    None => egui::RichText::new(text),
-                };
-                if ui.selectable_label(selected, label).clicked() {
-                    chosen = slot.id;
-                }
-            }
-        });
-        if chosen != active {
-            self.switch_account(chosen);
-            self.install_theme(ui.ctx());
-        }
-    }
 }
 
 impl eframe::App for TelegramApp {
@@ -6062,6 +6147,15 @@ impl eframe::App for TelegramApp {
             .fill(palette.panel)
             .inner_margin(egui::Margin::symmetric(10, 4));
         let active = self.registry.active();
+        // The left rail is only drawn for a wide, ready window; when it is not drawn
+        // (narrow, or the active account not ready) the account avatar is shown at the
+        // left end of the toolbar instead. It is never in both places in one frame.
+        let rail_visible = self
+            .sessions
+            .get(&active)
+            .is_some_and(|s| s.is_authenticated())
+            && !narrow;
+        let mut account_avatar_drawn = false;
 
         // A leftover shortcut-capture from a previously-closed Settings dialog must never
         // block account switching: clear it as soon as the dialog is not open.
@@ -6120,8 +6214,16 @@ impl eframe::App for TelegramApp {
                         session.drawer_toggle_ui(ui);
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.label(egui::RichText::new("Fuzzygram").strong().size(16.0));
-                        self.account_switcher_ui(ui);
+                        if !rail_visible {
+                            self.account_avatar_button_ui(ui, ACCOUNT_AVATAR_RADIUS, false);
+                            account_avatar_drawn = true;
+                        }
+                        // The transient account notice (add success / errors) lives in the
+                        // toolbar, on the left where the avatar sits when it is here; it is
+                        // shown whether or not the avatar is drawn in the toolbar.
+                        if let Some((text, _)) = &self.account_notice {
+                            ui.weak(text);
+                        }
                         if let Some(session) = self.sessions.get_mut(&active) {
                             if let Some(delay) = session.next_repaint_after() {
                                 ctx.request_repaint_after(delay);
@@ -6170,27 +6272,40 @@ impl eframe::App for TelegramApp {
                 .exact_width(metrics.rail_width)
                 .resizable(false)
                 .show(ctx, |ui| {
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            if self.registry.slots().len() >= 2 {
-                                self.rail_account_switcher_ui(ui);
-                                ui.separator();
-                            }
-                            // Re-resolve the active slot in case the rail switcher just
-                            // changed it, so the folder rail never draws a stale account.
-                            let now = self.registry.active();
-                            rail_switched = now != pre_rail_active;
-                            if let Some(session) = self.sessions.get_mut(&now) {
-                                session.set_palette(palette);
-                                session.set_appearance(self.appearance.clone(), &now.to_string());
-                                session.set_privacy(self.privacy.clone());
-                                session.set_media_prefs(self.media.clone());
-                                session.set_message_prefs(self.message_prefs.clone());
-                                session.set_language_prefs(self.language_prefs.clone());
-                                session.folder_rail_ui(ui);
-                            }
+                    #[cfg(test)]
+                    {
+                        self.last_rail_inner_rect = Some(ui.max_rect());
+                    }
+                    // Pin the active-account avatar to the bottom of the rail; the folder
+                    // rail scroll area fills the space above it and still scrolls.
+                    ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                        if !account_avatar_drawn {
+                            self.account_avatar_button_ui(ui, ACCOUNT_AVATAR_RADIUS, true);
+                            ui.separator();
+                        }
+                        ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+                            egui::ScrollArea::vertical()
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    // Re-resolve the active slot in case the avatar menu just
+                                    // changed it, so the folder rail never draws a stale account.
+                                    let now = self.registry.active();
+                                    rail_switched = now != pre_rail_active;
+                                    if let Some(session) = self.sessions.get_mut(&now) {
+                                        session.set_palette(palette);
+                                        session.set_appearance(
+                                            self.appearance.clone(),
+                                            &now.to_string(),
+                                        );
+                                        session.set_privacy(self.privacy.clone());
+                                        session.set_media_prefs(self.media.clone());
+                                        session.set_message_prefs(self.message_prefs.clone());
+                                        session.set_language_prefs(self.language_prefs.clone());
+                                        session.folder_rail_ui(ui);
+                                    }
+                                });
                         });
+                    });
                 });
         }
         if rail_switched {
@@ -6909,6 +7024,7 @@ mod tests {
         }
     }
     use super::*;
+    use crate::telegram::chat_folders::{ChatFolder, FolderSet};
     use crate::telegram::chat_mute::ChatNotificationSettings;
     use crate::telegram::desktop_notify::RecordingToasts;
     use crate::telegram::local_chats::LocalChats;
@@ -6917,6 +7033,7 @@ mod tests {
         NotificationBody, NotificationGroupKind, NotificationItem, TgEvent,
     };
     use crate::telegram::notifications::SoundPlayer;
+    use eframe::App;
     use eframe::Storage;
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
@@ -9363,6 +9480,28 @@ mod tests {
         collect_text(&output.shapes)
     }
 
+    /// Like [`run_app_frame`], but with an explicit window size so tests can exercise
+    /// the narrow (< 720 pt) layout.
+    fn run_app_frame_sized(
+        app: &mut TelegramApp,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        size: egui::Vec2,
+        mut render: impl FnMut(&mut TelegramApp, &egui::Context) -> String,
+    ) -> String {
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                render(app, ctx);
+            },
+        );
+        collect_text(&output.shapes)
+    }
+
     fn collect_text(shapes: &[egui::epaint::ClippedShape]) -> String {
         fn walk(shape: &egui::epaint::Shape, out: &mut String) {
             match shape {
@@ -9776,6 +9915,313 @@ mod tests {
         assert_ne!(
             nav.id, body.id,
             "nav and body ScrollAreas must not share one id"
+        );
+    }
+
+    // ------------------------------------------------ account avatar button
+
+    /// Make slot 0 ready (authenticated, identified) and give it several folders so
+    /// the rail is drawn; the other slots stay unauthenticated.
+    fn make_ready_many_folders(app: &mut TelegramApp) {
+        let session = app.sessions.get_mut(&0).unwrap();
+        session.state.auth = AuthState::Ready;
+        session.set_test_self_id(777_000_123);
+        session.set_test_folders(FolderSet {
+            folders: (1..=8)
+                .map(|i| ChatFolder {
+                    id: i,
+                    title: format!("Folder {i}"),
+                    icon_name: None,
+                    color_id: 0,
+                })
+                .collect(),
+            main_position: 0,
+            tags_enabled: false,
+        });
+    }
+
+    /// Run one full `update` frame at the default 1000x800 size.
+    fn run_update_frame(app: &mut TelegramApp, ctx: &egui::Context) -> String {
+        let mut frame = eframe::Frame::_new_kittest();
+        run_app_frame(app, ctx, vec![], |a, c| {
+            a.update(c, &mut frame);
+            String::new()
+        })
+    }
+
+    /// Run one full `update` frame at a custom window size.
+    fn run_update_frame_sized(
+        app: &mut TelegramApp,
+        ctx: &egui::Context,
+        size: egui::Vec2,
+    ) -> String {
+        let mut frame = eframe::Frame::_new_kittest();
+        run_app_frame_sized(app, ctx, vec![], size, |a, c| {
+            a.update(c, &mut frame);
+            String::new()
+        })
+    }
+
+    /// Run one full `update` frame (1000x800) injecting pointer events.
+    fn run_update_frame_events(
+        app: &mut TelegramApp,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> String {
+        let mut frame = eframe::Frame::_new_kittest();
+        run_app_frame(app, ctx, events, |a, c| {
+            a.update(c, &mut frame);
+            String::new()
+        })
+    }
+
+    #[test]
+    fn toolbar_no_longer_renders_fuzzygram_title() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 0);
+        let ctx = egui::Context::default();
+        let text = run_update_frame(&mut app, &ctx);
+        assert!(
+            !text.contains("Fuzzygram\n"),
+            "the toolbar must not render a standalone Fuzzygram title: {text}"
+        );
+    }
+
+    #[test]
+    fn account_avatar_is_centered_and_pinned_in_rail_when_ready() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 1);
+        make_ready_many_folders(&mut app);
+        let ctx = egui::Context::default();
+        run_update_frame(&mut app, &ctx);
+
+        let avatar = app.last_account_avatar_rect.expect("avatar button rect");
+        assert!(
+            app.last_account_avatar_in_rail,
+            "a ready wide window must pin the avatar to the rail"
+        );
+        let rail = app.last_rail_inner_rect.expect("rail inner rect");
+        let avatar_center = avatar.center();
+        assert!(
+            rail.contains_rect(avatar),
+            "avatar {avatar:?} must sit inside the rail panel {rail:?}"
+        );
+        assert!(
+            (avatar_center.x - rail.center().x).abs() <= 1.0,
+            "avatar must be horizontally centered: center {avatar_center:?} vs rail {}",
+            rail.center()
+        );
+        assert!(
+            (rail.bottom() - avatar.bottom()).abs() <= 10.0,
+            "avatar must be pinned near the rail bottom: avatar {:.1} vs rail {:.1}",
+            avatar.bottom(),
+            rail.bottom()
+        );
+    }
+
+    #[test]
+    fn account_avatar_moves_to_toolbar_when_narrow() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 0);
+        make_ready_many_folders(&mut app);
+        let ctx = egui::Context::default();
+        run_update_frame_sized(&mut app, &ctx, egui::vec2(600.0, 800.0));
+        assert!(app.last_account_avatar_rect.is_some());
+        assert!(
+            !app.last_account_avatar_in_rail,
+            "a narrow window draws the avatar in the toolbar, not the rail"
+        );
+    }
+
+    #[test]
+    fn account_avatar_moves_to_toolbar_when_not_ready() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 0);
+        let ctx = egui::Context::default();
+        run_update_frame(&mut app, &ctx);
+        assert!(app.last_account_avatar_rect.is_some());
+        assert!(
+            !app.last_account_avatar_in_rail,
+            "a not-ready account draws the avatar in the toolbar, not the rail"
+        );
+    }
+
+    #[test]
+    fn account_menu_entries_are_exact() {
+        let temp = tempfile::tempdir().unwrap();
+        // Two slots: under the hard cap, so "Add account" is offered.
+        let (app, _) = test_app_with_slots(&temp, 1);
+        assert_eq!(
+            app.account_menu_entries(),
+            vec![
+                AccountMenuEntry::Switch(0),
+                AccountMenuEntry::Switch(1),
+                AccountMenuEntry::AddAccount,
+                AccountMenuEntry::Settings,
+            ]
+        );
+        // Three slots: at the cap, so "Add account" is hidden.
+        let (app, _) = test_app_with_slots(&temp, 2);
+        assert_eq!(
+            app.account_menu_entries(),
+            vec![
+                AccountMenuEntry::Switch(0),
+                AccountMenuEntry::Switch(1),
+                AccountMenuEntry::Switch(2),
+                AccountMenuEntry::Settings,
+            ]
+        );
+    }
+
+    #[test]
+    fn account_menu_dispatch_switches_adds_and_opens_settings() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 1);
+        let ctx = egui::Context::default();
+        assert_eq!(app.registry.active(), 0);
+        app.account_menu_dispatch(AccountMenuEntry::Switch(1), &ctx);
+        assert_eq!(app.registry.active(), 1);
+        // Switching to the already-active account is a no-op.
+        app.account_menu_dispatch(AccountMenuEntry::Switch(1), &ctx);
+        assert_eq!(app.registry.active(), 1);
+        // Settings opens the modal.
+        app.account_menu_dispatch(AccountMenuEntry::Settings, &ctx);
+        assert!(app.settings_open);
+        // Add account (under the cap) registers a new slot.
+        let before = app.registry.slots().len();
+        app.account_menu_dispatch(AccountMenuEntry::AddAccount, &ctx);
+        assert_eq!(app.registry.slots().len(), before + 1);
+    }
+
+    #[test]
+    fn account_avatar_menu_opens_and_lists_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 1);
+        make_ready_many_folders(&mut app);
+        let ctx = egui::Context::default();
+        run_update_frame(&mut app, &ctx);
+        let rect = app.last_account_avatar_rect.expect("avatar button rect");
+        let pos = rect.center();
+        // Click the avatar in the rail to toggle its popup open.
+        run_update_frame_events(&mut app, &ctx, vec![egui::Event::PointerMoved(pos)]);
+        run_update_frame_events(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let release = run_update_frame_events(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        // Give the popup one more frame to settle before inspecting its text.
+        let settle = run_update_frame_events(&mut app, &ctx, vec![]);
+        let text = format!("{release}\n{settle}");
+        assert!(
+            text.contains("Add account"),
+            "the popup must offer Add account: {text}"
+        );
+        assert!(
+            text.contains("Settings"),
+            "the popup must offer Settings: {text}"
+        );
+        assert!(
+            text.contains("Account 1"),
+            "the popup must list every account: {text}"
+        );
+    }
+
+    #[test]
+    fn add_account_notice_renders_in_toolbar() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 0);
+        let ctx = egui::Context::default();
+        app.account_menu_dispatch(AccountMenuEntry::AddAccount, &ctx);
+        assert!(app.account_notice.is_some(), "add must set a notice");
+        let text = run_update_frame(&mut app, &ctx);
+        assert!(
+            text.contains("Added account"),
+            "the toolbar must render the add-account notice: {text}"
+        );
+    }
+
+    #[test]
+    fn account_remove_button_renders_only_when_removable() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 1); // slots 0 and 1
+        let ctx = egui::Context::default();
+        app.settings_open = true;
+        app.settings_nav.selected_section = Some(SettingsSection::Accounts);
+        // Active slot is the root (0): removal is not offered.
+        run_update_frame(&mut app, &ctx);
+        assert!(
+            app.last_account_remove_rect.is_none(),
+            "the root account in a multi-account window must not offer removal"
+        );
+        // Switch to a non-root slot: removal becomes available.
+        app.account_menu_dispatch(AccountMenuEntry::Switch(1), &ctx);
+        run_update_frame(&mut app, &ctx);
+        assert!(
+            app.last_account_remove_rect.is_some(),
+            "a non-root slot in a multi-account window must offer removal"
+        );
+    }
+
+    #[test]
+    fn account_remove_button_click_arms_removal() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 1); // slots 0 and 1
+        let ctx = egui::Context::default();
+        app.settings_nav.selected_section = Some(SettingsSection::Accounts);
+        app.account_menu_dispatch(AccountMenuEntry::Switch(1), &ctx);
+        // Render only the Accounts rows in a plain central panel so the button is on
+        // screen and its rect can be targeted by a synthetic pointer click.
+        fn render_accounts(app: &mut TelegramApp, ctx: &egui::Context, events: Vec<egui::Event>) {
+            run_app_frame(app, ctx, events, |a, c| {
+                egui::CentralPanel::default().show(c, |ui| a.accounts_rows_ui(ui, &[]));
+                String::new()
+            });
+        }
+        render_accounts(&mut app, &ctx, vec![]);
+        let rect = app
+            .last_account_remove_rect
+            .expect("the remove button must be on screen");
+        let pos = rect.center();
+        render_accounts(&mut app, &ctx, vec![egui::Event::PointerMoved(pos)]);
+        render_accounts(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        render_accounts(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(
+            app.remove_arm,
+            Some(1),
+            "clicking Remove this account must arm removal for the active slot"
         );
     }
 }
