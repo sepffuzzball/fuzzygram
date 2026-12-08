@@ -27739,7 +27739,11 @@ impl TelegramSession {
             let mode = self.global_search_mode;
             ui.add(
                 egui::TextEdit::singleline(&mut self.sidebar_query)
-                    .desired_width((ui.available_width() - reserved).max(60.0))
+                    // The singleline TextEdit always adds its horizontal margin
+                    // (4 on each side) on top of `desired_width`, so reserve that
+                    // too or the header row runs 8px wider than the panel and
+                    // creeps the resizable chat-list panel every frame.
+                    .desired_width((ui.available_width() - reserved - 8.0).max(60.0))
                     .hint_text(if mode {
                         "Search all chats…"
                     } else {
@@ -38926,6 +38930,145 @@ mod tests {
             (panel.width() - rail_width).abs() <= 0.5,
             "panel width {} must equal rail_width {rail_width} (within 0.5)",
             panel.width()
+        );
+    }
+    /// Regression for the "chat view slides all the way to the right" report: the
+    /// resizable `tg_chats` side panel reuses the stored width from the previous frame
+    /// (egui `PanelState`), so a single over-wide child creeps the panel wider every
+    /// frame and squeezes the central chat view. The production host caps both side
+    /// panels with `.max_width((ctx.content_rect().width() * 0.6).max(200.0))`, and the
+    /// chat list header no longer overflows its row. This test builds the exact
+    /// production `tg_chats` stack (the builder must match fuzzygram.rs `tg_chats`) and
+    /// asserts the panel width is stable frame-over-frame, never exceeds the cap, and
+    /// never squeezes the central panel below 400px.
+    #[test]
+    fn egui_chat_list_panel_width_is_capped_and_stable() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        establish_identity(&mut session, &handle);
+        // Seed ~20 chats, several with ~300-char unbroken titles that would blow up a
+        // naive row layout width computation.
+        for i in 0..20 {
+            let title = if i % 4 == 0 {
+                "X".repeat(300)
+            } else {
+                format!("Chat {i}")
+            };
+            session.apply(TgEvent::Chat(ChatUpdate::Full(ChatInfo {
+                is_translatable: false,
+                id: i,
+                title,
+                unread_count: 0,
+                unread_mention_count: 0,
+                unread_reaction_count: 0,
+                last_message: None,
+                order: Some(100),
+                kind: ChatKind::BasicGroup,
+                supergroup_id: None,
+                user_id: None,
+                avatar: None,
+                permissions: ChatPermissions::default(),
+                message_auto_delete_time: None,
+                notification_settings: None,
+                video_chat: None,
+                positions: vec![(ChatListId::Main, Some(100), false)],
+            })));
+        }
+        // One frame of the production `tg_chats` stack + a CentralPanel, returning the
+        // panel response width and the central panel width. `default_width` is a
+        // parameter so Case B can push the stored panel state wide before shrinking
+        // the window.
+        let render = |session: &mut TelegramSession,
+                      ctx: &egui::Context,
+                      screen: egui::Vec2,
+                      default_width: f32|
+         -> (f32, f32) {
+            let out = std::cell::RefCell::new((0.0_f32, 0.0_f32));
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)),
+                    ..Default::default()
+                },
+                |ctx| {
+                    // Must match fuzzygram.rs `tg_chats`.
+                    let sidebar_cap = (ctx.content_rect().width() * 0.6).max(200.0);
+                    let panel = egui::SidePanel::left("tg_chats")
+                        .frame(egui::Frame::side_top_panel(&ctx.style()))
+                        .default_width(default_width)
+                        .min_width(200.0)
+                        .max_width(sidebar_cap)
+                        .resizable(true)
+                        .show(ctx, |ui| {
+                            egui::ScrollArea::vertical()
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| session.chat_list_ui(ui));
+                        });
+                    let panel_w = panel.response.rect.width();
+                    let central_w = egui::CentralPanel::default()
+                        .show(ctx, |_ui| {})
+                        .response
+                        .rect
+                        .width();
+                    *out.borrow_mut() = (panel_w, central_w);
+                },
+            );
+            out.into_inner()
+        };
+
+        let list_width_default = crate::ui::appearance::Density::default()
+            .metrics()
+            .list_width_default;
+
+        // Case A: 1200x800, 30 frames at the default width. The width must not creep.
+        let ctx_a = egui::Context::default();
+        let mut frame2_w = 0.0_f32;
+        let mut frame30_w = 0.0_f32;
+        for frame in 0..30 {
+            let (panel_w, _central_w) = render(
+                &mut session,
+                &ctx_a,
+                egui::vec2(1200.0, 800.0),
+                list_width_default,
+            );
+            if frame == 1 {
+                frame2_w = panel_w;
+            }
+            if frame == 29 {
+                frame30_w = panel_w;
+            }
+        }
+        assert!(
+            (frame30_w - frame2_w).abs() <= 0.5,
+            "tg_chats width must be stable: frame 2 was {frame2_w}, frame 30 was {frame30_w}"
+        );
+        assert!(
+            frame30_w <= 720.5,
+            "tg_chats width {frame30_w} must not exceed the 0.6*1200 = 720 cap"
+        );
+
+        // Case B: a fresh context, the panel pushed wide on a 3000px window, then the
+        // window shrunk to 1200px. The stored wide width must be clamped by the cap and
+        // must not squeeze the central chat view.
+        let ctx_b = egui::Context::default();
+        // Push the stored panel state wide: on a 3000px screen the cap is 1800px, so a
+        // huge default width lands the panel at the cap and stores that width.
+        for _frame in 0..3 {
+            let _ = render(&mut session, &ctx_b, egui::vec2(3000.0, 800.0), 2000.0);
+        }
+        let (panel_w, central_w) = render(
+            &mut session,
+            &ctx_b,
+            egui::vec2(1200.0, 800.0),
+            list_width_default,
+        );
+        assert!(
+            panel_w <= 720.5,
+            "tg_chats width {panel_w} must be clamped to the 0.6*1200 = 720 cap after shrinking"
+        );
+        assert!(
+            central_w >= 400.0,
+            "CentralPanel width {central_w} must stay >= 400 (chat view squeezed)"
         );
     }
     #[test]

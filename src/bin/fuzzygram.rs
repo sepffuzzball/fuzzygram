@@ -6149,6 +6149,11 @@ impl eframe::App for TelegramApp {
         let palette = self.effective_theme().resolve(ctx.theme());
         // Density metrics drive the rail and chat-list widths (classic layout).
         let metrics = self.appearance.density.metrics();
+        // Cap for the resizable chat-list and media-drawer side panels: the panels reuse
+        // the stored width from the previous frame (egui PanelState), so without a cap a
+        // single over-wide child lets the panel creep wider every frame and squeeze the
+        // chat view. A fraction of the window, never below the 200px minimum.
+        let sidebar_cap = (ctx.content_rect().width() * 0.6).max(200.0);
         // The slim left rail (account switcher + folder rail) is rendered before the
         // session borrow so the switcher can re-borrow `self` without conflict.
         let ready = self
@@ -6210,6 +6215,7 @@ impl eframe::App for TelegramApp {
                     .frame(egui::Frame::side_top_panel(&ctx.style()).fill(palette.panel))
                     .default_width(metrics.list_width_default)
                     .min_width(200.0)
+                    .max_width(sidebar_cap)
                     .resizable(true)
                     .show(ctx, |ui| {
                         egui::ScrollArea::vertical()
@@ -6224,6 +6230,7 @@ impl eframe::App for TelegramApp {
                 egui::SidePanel::right("tg_drawer")
                     .frame(egui::Frame::side_top_panel(&ctx.style()).fill(palette.panel))
                     .default_width(300.0)
+                    .max_width(sidebar_cap)
                     .resizable(true)
                     .show(ctx, |ui| {
                         egui::ScrollArea::vertical()
