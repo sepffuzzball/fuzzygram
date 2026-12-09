@@ -450,7 +450,7 @@ fn spawn_worker(
 mod tests {
     use super::*;
 
-    const CURRENT: &str = "0.1.2";
+    const CURRENT: &str = "0.1.3";
 
     fn release_json(tag: &str, url: &str, draft: bool, prerelease: bool) -> String {
         format!(
@@ -476,7 +476,7 @@ mod tests {
                 "-H",
                 "Accept: application/vnd.github+json",
                 "-H",
-                "User-Agent: fuzzygram/0.1.2",
+                "User-Agent: fuzzygram/0.1.3",
                 "https://api.github.com/repos/sepffuzzball/fuzzygram/releases/latest",
             ]
             .into_iter()
@@ -519,8 +519,8 @@ mod tests {
     #[test]
     fn parse_release_same_or_older_is_up_to_date() {
         let body = release_json(
-            "v0.1.2",
-            "https://github.com/sepffuzzball/fuzzygram/releases/tag/v0.1.2",
+            "v0.1.3",
+            "https://github.com/sepffuzzball/fuzzygram/releases/tag/v0.1.3",
             false,
             false,
         );

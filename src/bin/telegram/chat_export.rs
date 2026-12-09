@@ -1581,7 +1581,7 @@ pub fn build_chat_json(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::telegram::model::{ContentKind, ReplyRef};
+    use crate::telegram::model::{ContentKind, ReplyRef, UnreadReactionState};
 
     /// Build a minimal message for mapper/state-machine tests.
     fn msg(id: i64, chat_id: i64, date: i64, text: &str) -> Message {
@@ -1602,6 +1602,7 @@ mod tests {
             content_file_id: None,
             media_gate: Default::default(),
             reactions: None,
+            unread_reaction_state: UnreadReactionState::Unknown,
             poll: None,
             custom_emoji: Vec::new(),
             service_notice: None,

@@ -91,7 +91,9 @@ fn full(unix: i64, utc_offset: i64, fmt: TimeFormat) -> String {
 mod tests {
     use super::*;
     use crate::telegram::message_prefs::TimeFormat;
-    use crate::telegram::model::{ContentKind, ForwardOrigin, ForwardOriginKind, Message};
+    use crate::telegram::model::{
+        ContentKind, ForwardOrigin, ForwardOriginKind, Message, UnreadReactionState,
+    };
 
     /// A `DetailsNames` impl backed by fixed maps, so the builder can be tested
     /// without a session.
@@ -147,6 +149,7 @@ mod tests {
             content_file_id: None,
             media_gate: Default::default(),
             reactions: None,
+            unread_reaction_state: UnreadReactionState::Unknown,
             poll: None,
             custom_emoji: Vec::new(),
             service_notice: None,

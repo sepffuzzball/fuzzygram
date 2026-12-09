@@ -62,7 +62,7 @@ use crate::telegram::model::{
     ChatPermissions, ChatUpdate, ConnectionState, ContentKind, DeleteState, EditState,
     GroupCallInfo, GroupCallParticipantUpdate, GroupCallVideoInfo, Message, MessageAction,
     ParticipantSender, RasterPreviewRef, ReplyResult, ReplyTarget, SearchReply, SpeechResult,
-    TgEvent, TimelineMedia, UserInfo, UserKind,
+    TgEvent, TimelineMedia, UnreadReactionState, UserInfo, UserKind,
 };
 use crate::telegram::msg_time;
 use crate::telegram::ntgcalls;
@@ -233,6 +233,17 @@ struct ProfileEditorConfirm {
     discard: bool,
     /// "Remove your profile photo?" is showing.
     remove_photo: bool,
+}
+/// The narrow chat header's Back control label (left arrow + "Chats").
+const BACK_TO_CHATS: &str = "\u{2190} Chats";
+/// How the host lays out the selected-chat pane (see `TelegramSession::chat_pane_ui`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChatPaneMode {
+    /// The window has no room for a drawer side panel: an open media drawer replaces
+    /// the chat body under the header.
+    pub compact_drawer: bool,
+    /// Single-pane narrow layout: the header carries a Back control to the chat list.
+    pub narrow: bool,
 }
 /// The open "Chat settings" modal: which chat it belongs to and the active tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -423,6 +434,11 @@ const EXPORT_COLLECT_FAILED: &str = "Couldn't load this tab";
 /// Bound on stashed early send events (a send outcome that arrived before its
 /// `sendMessage` reply bound the temporary id). Bounded so it can never grow.
 const EARLY_EVENT_LIMIT: usize = 64;
+/// Bound on the stashed per-message unread-reaction states for rows that are not yet
+/// loaded (`updateMessageUnreadReactions` can arrive before the message history).
+/// Bounded so a huge reaction event storm can never grow the stash unbounded; when
+/// exceeded the whole stash is cleared (never grows forever).
+const EARLY_UNREAD_REACTIONS_LIMIT: usize = 512;
 /// Cap on cached sticker preview textures. Beyond it the cache is cleared so
 /// scrolling a long history never retains an unbounded number of GPU textures.
 const PREVIEW_TEXTURE_CAP: usize = 64;
@@ -493,7 +509,11 @@ pub struct SessionState {
     /// chat_id -> ordered message map (id -> message).
     pub messages: BTreeMap<i64, BTreeMap<i64, Message>>,
     pub read_upto: HashMap<i64, i64>,
-    pub encryption_note: String,
+    /// Per-message unread-reaction states stashed for rows that are not yet loaded:
+    /// `updateMessageUnreadReactions` can arrive before the history insert, so the
+    /// state is keyed by `(chat_id, message_id)` and consulted (then removed) on the
+    /// next row insert. Bounded by [`EARLY_UNREAD_REACTIONS_LIMIT`].
+    pub early_unread_reactions: HashMap<(i64, i64), UnreadReactionState>,
 }
 /// A pending `getMe` request awaiting a correlated reply. Bounded: the session
 /// tracks at most one at a time, and it is dropped the moment the session leaves
@@ -3429,6 +3449,16 @@ pub struct TelegramSession {
     /// (test-only, so a test can click it).
     #[cfg(test)]
     chat_settings_profile_rect: Option<egui::Rect>,
+    /// The chat header's Info control (avatar + title) rect painted last frame
+    /// (test-only, so a test can click it).
+    #[cfg(test)]
+    chat_header_info_rect: Option<egui::Rect>,
+    /// The chat header's narrow Back control rect painted last frame (test-only).
+    #[cfg(test)]
+    chat_header_back_rect: Option<egui::Rect>,
+    /// The media-drawer toggle rect painted last frame (test-only).
+    #[cfg(test)]
+    drawer_toggle_rect: Option<egui::Rect>,
     /// The filter draft's "Add" button rect painted last frame (test-only, so a test can
     /// click it).
     #[cfg(test)]
@@ -4149,13 +4179,6 @@ const AUTH_EXTRA: &str = "auth-input";
 const AUTH_ERROR_NOTE: &str = "That didn’t work — try again.";
 impl TelegramSession {
     pub fn new(client: Box<dyn TgClient>, config: &TdConfig) -> Self {
-        // Nonempty FUZZYGRAM_TDLIB_DB_KEY is required, so the local DB is always
-        // encrypted; there is no silent unencrypted fallback.
-        let encryption_note = if config.db_key.trim().is_empty() {
-            "FUZZYGRAM_TDLIB_DB_KEY is empty; encryption still enabled.".to_string()
-        } else {
-            "Local DB encrypted with FUZZYGRAM_TDLIB_DB_KEY.".to_string()
-        };
         let autoplay = Autoplay::new(config.preview_files_root());
         // Reuse the absolute trusted playback config (ffmpeg path, files root, size
         // cap) from the autoplay lane so sponsored media decode has identical trust
@@ -4167,10 +4190,7 @@ impl TelegramSession {
         let (classify_tx, classify_rx) = mpsc::channel();
         Self {
             client,
-            state: SessionState {
-                encryption_note,
-                ..Default::default()
-            },
+            state: SessionState::default(),
             selected_chat: None,
             composer: String::new(),
             scheduled_notice: None,
@@ -4356,6 +4376,12 @@ impl TelegramSession {
             chat_settings: None,
             #[cfg(test)]
             chat_settings_profile_rect: None,
+            #[cfg(test)]
+            chat_header_info_rect: None,
+            #[cfg(test)]
+            chat_header_back_rect: None,
+            #[cfg(test)]
+            drawer_toggle_rect: None,
             #[cfg(test)]
             chat_filters_add_rect: None,
             join_link_open: false,
@@ -7288,6 +7314,7 @@ impl TelegramSession {
         self.state.messages.clear();
         self.state.users.clear();
         self.state.read_upto.clear();
+        self.state.early_unread_reactions.clear();
         self.selected_chat = None;
         self.pins = PinsCoordinator::new();
         self.pin_confirm = None;
@@ -8337,6 +8364,177 @@ impl TelegramSession {
             row.views = views;
             row.forwards = forwards;
             row.reply_count = reply_count;
+        }
+    }
+    /// Apply the per-message unread-reaction state reported by TDLib. The chat-level
+    /// count is always stored (server-authoritative; never guessed locally) regardless of
+    /// whether the row is loaded yet. The per-message state is written only when the row
+    /// is loaded, never replacing any other field; a loaded row's state is replaced
+    /// outright because TDLib's event supersedes any `Acknowledging` optimism. When the
+    /// row is not loaded, the state is stashed (bounded) and consulted on the next insert.
+    fn apply_message_unread_reactions(
+        &mut self,
+        chat_id: i64,
+        message_id: i64,
+        has_unread_reactions: bool,
+        unread_reaction_count: Option<i64>,
+    ) {
+        // The chat badge is server-authoritative; store it verbatim and independently of
+        // whether the per-message row is loaded. A missing/malformed count (`None`) leaves
+        // the existing badge untouched (never fabricates 0).
+        if let Some(count) = unread_reaction_count {
+            self.state
+                .chats
+                .entry(chat_id)
+                .or_insert_with(|| empty_chat(chat_id))
+                .unread_reaction_count = count;
+        }
+        let state = if has_unread_reactions {
+            UnreadReactionState::Unread
+        } else {
+            UnreadReactionState::Clear
+        };
+        if let Some(row) = self
+            .state
+            .messages
+            .get_mut(&chat_id)
+            .and_then(|bucket| bucket.get_mut(&message_id))
+        {
+            row.unread_reaction_state = state;
+        } else {
+            // Row is not loaded yet: stash the authoritative state (bounded) so it can
+            // be applied when the history actually arrives.
+            self.stash_early_unread_reaction(chat_id, message_id, state, true);
+        }
+    }
+    /// Consult and remove any stashed early unread-reaction state for a freshly inserted
+    /// row, applying the more recent authoritative event state to it. No-op when there is
+    /// no stash entry or the row is still absent.
+    fn apply_stashed_unread_to_row(&mut self, chat_id: i64, message_id: i64) {
+        let Some(stashed) = self
+            .state
+            .early_unread_reactions
+            .remove(&(chat_id, message_id))
+        else {
+            return;
+        };
+        if let Some(row) = self
+            .state
+            .messages
+            .get_mut(&chat_id)
+            .and_then(|bucket| bucket.get_mut(&message_id))
+        {
+            row.unread_reaction_state = stashed;
+        }
+    }
+    /// Store an early per-message unread-reaction state for a row that is not yet loaded,
+    /// bounded by [`EARLY_UNREAD_REACTIONS_LIMIT`]. When `replace` is `false` an existing
+    /// entry (a newer authoritative event state) is preserved rather than overwritten; used
+    /// when preserving an `Acknowledging` state across a window clear. When `replace` is
+    /// `true` the new authoritative event state overwrites any existing entry.
+    fn stash_early_unread_reaction(
+        &mut self,
+        chat_id: i64,
+        message_id: i64,
+        state: UnreadReactionState,
+        replace: bool,
+    ) {
+        if !replace
+            && self
+                .state
+                .early_unread_reactions
+                .contains_key(&(chat_id, message_id))
+        {
+            return;
+        }
+        if self.state.early_unread_reactions.len() >= EARLY_UNREAD_REACTIONS_LIMIT {
+            self.state.early_unread_reactions.clear();
+        }
+        self.state
+            .early_unread_reactions
+            .insert((chat_id, message_id), state);
+    }
+    /// Merge a freshly received server snapshot into an already-cached row, without
+    /// replacing user-visible/edited content. Shared by every path that merges a snapshot
+    /// into an existing row (timeline inserts and the unread-jump cached-snapshot path).
+    ///
+    /// - A content-update placeholder (`date <= 0`) is hydrated with the snapshot's
+    ///   direction, date and topic id, without replacing its edited content.
+    /// - A snapshot's `Clear`/`Unread` unread-reaction state is imported ONLY when the
+    ///   cached state is `Unknown`; a known `Clear`/`Unread`/`Acknowledging` is preserved.
+    /// - Every other field (edited text, media, entities, ...) is never replaced.
+    fn merge_snapshot_into_row(row: &mut Message, snapshot: &Message) {
+        if row.date <= 0 && snapshot.date > 0 {
+            row.is_outgoing = snapshot.is_outgoing;
+            row.date = snapshot.date;
+            row.topic_id = snapshot.topic_id;
+        }
+        if row.unread_reaction_state == UnreadReactionState::Unknown
+            && matches!(
+                snapshot.unread_reaction_state,
+                UnreadReactionState::Clear | UnreadReactionState::Unread
+            )
+        {
+            row.unread_reaction_state = snapshot.unread_reaction_state;
+        }
+    }
+    /// Install a server snapshot into the timeline, merging it into an existing row when one
+    /// is already cached (see [`Self::merge_snapshot_into_row`]). Returns `true` when a new
+    /// row was inserted. The caller is responsible for consuming any stashed early event
+    /// afterwards.
+    fn occupy_timeline_row(&mut self, snapshot: &Message) -> bool {
+        self.maybe_fetch_sender(snapshot);
+        let chat_id = snapshot.chat_id;
+        let message_id = snapshot.id;
+        let bucket = self.state.messages.entry(chat_id).or_default();
+        match bucket.entry(message_id) {
+            std::collections::btree_map::Entry::Vacant(v) => {
+                v.insert(snapshot.clone());
+                true
+            }
+            std::collections::btree_map::Entry::Occupied(mut e) => {
+                Self::merge_snapshot_into_row(e.get_mut(), snapshot);
+                false
+            }
+        }
+    }
+    /// Occupied-only merge (never inserts). Used when a search hit must not enter the
+    /// timeline unless its row is already cached. Returns `true` if a cached row was merged.
+    fn merge_occupied_row_if_present(&mut self, snapshot: &Message) -> bool {
+        let chat_id = snapshot.chat_id;
+        let message_id = snapshot.id;
+        let Some(row) = self
+            .state
+            .messages
+            .get_mut(&chat_id)
+            .and_then(|bucket| bucket.get_mut(&message_id))
+        else {
+            return false;
+        };
+        Self::merge_snapshot_into_row(row, snapshot);
+        true
+    }
+    /// Before a chat history window is cleared (a pin jump that replaces the window, or a
+    /// failed pin jump that falls back to the latest window), preserve every `Acknowledging`
+    /// per-message unread-reaction state in the bounded early map so a re-loaded row is
+    /// disarmed instead of re-submitted. Never overwrites a newer authoritative entry.
+    fn preserve_acknowledging_before_clear(&mut self, chat_id: i64) {
+        let acknowledging: Vec<i64> = self
+            .state
+            .messages
+            .get(&chat_id)
+            .into_iter()
+            .flat_map(|bucket| bucket.iter())
+            .filter(|(_, row)| row.unread_reaction_state == UnreadReactionState::Acknowledging)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in acknowledging {
+            self.stash_early_unread_reaction(
+                chat_id,
+                id,
+                UnreadReactionState::Acknowledging,
+                false,
+            );
         }
     }
     /// Apply the lead's authoritative poll update to every loaded message with a matching poll id.
@@ -11227,6 +11425,17 @@ impl TelegramSession {
                 views,
                 forwards,
                 reply_count,
+            ),
+            TgEvent::MessageUnreadReactions {
+                chat_id,
+                message_id,
+                has_unread_reactions,
+                unread_reaction_count,
+            } => self.apply_message_unread_reactions(
+                chat_id,
+                message_id,
+                has_unread_reactions,
+                unread_reaction_count,
             ),
             TgEvent::PollUpdated(poll) => self.apply_poll_updated(poll),
             TgEvent::Transfer(raw) => self.apply_transfer(raw),
@@ -20464,10 +20673,12 @@ impl TelegramSession {
     }
     /// Insert a confirmed message into the chat timeline (de-duplicated by id).
     fn insert_confirmed(&mut self, message: Message) {
-        self.maybe_fetch_sender(&message);
         let chat_id = message.chat_id;
-        let bucket = self.state.messages.entry(chat_id).or_default();
-        bucket.entry(message.id).or_insert(message);
+        let message_id = message.id;
+        self.occupy_timeline_row(&message);
+        // A stashed early unread-reaction event for this id is authoritative over the
+        // snapshot's own parse; apply (and remove) it now the row exists.
+        self.apply_stashed_unread_to_row(chat_id, message_id);
     }
     /// Fetch the profile of an unknown sender so group-message sender names resolve without
     /// the app leaking chat content. Only fires when the sender id is not yet known.
@@ -21736,6 +21947,7 @@ impl TelegramSession {
                         content_file_id: None,
                         media_gate: Default::default(),
                         reactions: None,
+                        unread_reaction_state: UnreadReactionState::Unknown,
                         poll,
                         custom_emoji,
                         service_notice: None,
@@ -21752,6 +21964,9 @@ impl TelegramSession {
                         speech,
                     },
                 );
+                // A stashed early unread-reaction event for this synthetic row is
+                // authoritative; apply (and remove) it now the row exists.
+                self.apply_stashed_unread_to_row(chat_id, message_id);
             }
         }
         self.speech_tracker.settle(chat_id, message_id);
@@ -22311,6 +22526,11 @@ impl TelegramSession {
                 bucket.remove(id);
             }
         }
+        // A deleted message can never leave a stale per-message unread-reaction state
+        // behind (neither a loaded row nor a stashed early entry).
+        for id in message_ids {
+            self.state.early_unread_reactions.remove(&(chat_id, *id));
+        }
         // Per the schema, a sending message can be irrecoverably deleted instead of
         // failing; treat such a pending message as failed.
         for entry in self.outbox.iter_mut() {
@@ -22478,6 +22698,7 @@ impl TelegramSession {
                                     "Couldn’t find that message — showing latest.".to_string(),
                                 );
                                 self.scroll_to_message = None;
+                                self.preserve_acknowledging_before_clear(chat);
                                 if let Some(bucket) = self.state.messages.get_mut(&chat) {
                                     bucket.clear();
                                 }
@@ -22579,10 +22800,12 @@ impl TelegramSession {
     /// Insert a message into the local timeline store, fetching its sender first so a
     /// later display never has to reach back past the store for a name.
     fn insert_message(&mut self, message: Message) {
-        self.maybe_fetch_sender(&message);
         let chat = message.chat_id;
-        let bucket = self.state.messages.entry(chat).or_default();
-        bucket.entry(message.id).or_insert(message);
+        let message_id = message.id;
+        self.occupy_timeline_row(&message);
+        // A stashed early unread-reaction event for this id is authoritative over the
+        // snapshot's own parse; apply (and remove) it now the row exists.
+        self.apply_stashed_unread_to_row(chat, message_id);
         // A live update on a pin-jumped chat must not silently bridge a pin-to-latest gap:
         // if it arrives beyond the loaded window, reopen the forward direction so paging
         // fills the middle (anchored at the contiguous tail) instead of skipping it.
@@ -22602,8 +22825,19 @@ impl TelegramSession {
             }
         }
     }
-    /// Submit only the incoming rows intersecting the focused view. Telegram
-    /// determines how the conversation's read position advances.
+    /// Submit only the rows intersecting the focused view for a read acknowledgement.
+    /// Telegram determines how the conversation's read position advances.
+    ///
+    /// Two kinds of candidate are submitted in one deduplicated batch:
+    /// - normal unread *incoming* rows above the local inbox watermark, which are the
+    ///   only ids that advance that watermark; and
+    /// - visible rows whose per-message `unread_reaction_state` is `Unread`, in any
+    ///   direction and at any position, which are submitted to clear the unread
+    ///   reactions (never fabricating the chat badge).
+    ///
+    /// Submitted reaction candidates are transitioned to `Acknowledging` so they are
+    /// not re-submitted on idle frames; a subsequent TDLib per-message event
+    /// supersedes that state (to `Clear` or `Unread`) and re-arms the logic.
     fn mark_visible_read(&mut self, chat_id: i64, visible: &[i64]) {
         if self.selected_chat != Some(chat_id) {
             return;
@@ -22612,15 +22846,35 @@ impl TelegramSession {
             return;
         };
         let watermark = *self.state.read_upto.get(&chat_id).unwrap_or(&0);
-        let ids: Vec<i64> = visible
-            .iter()
-            .copied()
-            .filter(|id| *id > watermark && bucket.get(id).is_some_and(|m| !m.is_outgoing))
-            .collect();
+        let mut normal: Vec<i64> = Vec::new();
+        let mut reaction: Vec<i64> = Vec::new();
+        for id in visible {
+            let Some(m) = bucket.get(id) else {
+                continue;
+            };
+            // A normal (watermark-advancing) candidate must be a confirmed incoming row
+            // above the local watermark. A content-update placeholder (`date <= 0`) has no
+            // known direction/date yet, so it must never advance the inbox watermark; it can
+            // still be a reaction-only candidate below.
+            if !m.is_outgoing && m.date > 0 && *id > watermark {
+                normal.push(*id);
+            }
+            if m.unread_reaction_state == UnreadReactionState::Unread {
+                reaction.push(*id);
+            }
+        }
+        // One deduplicated batch: normal incoming ids first, then reaction ids that are
+        // not already included (an above-watermark incoming row can be both).
+        let mut seen: HashSet<i64> = HashSet::new();
+        let mut ids: Vec<i64> = Vec::new();
+        for id in normal.iter().chain(reaction.iter()) {
+            if seen.insert(*id) {
+                ids.push(*id);
+            }
+        }
         if ids.is_empty() {
             return;
         }
-        let max = *ids.iter().max().unwrap();
         if self.forum_chat(chat_id) {
             // A forum supergroup's read acknowledgement must be attributed to the topic source,
             // not the ordinary chat view, so per-topic read state advances for the open topic's
@@ -22632,7 +22886,22 @@ impl TelegramSession {
         } else {
             self.client.view_messages(chat_id, &ids);
         }
-        self.state.read_upto.insert(chat_id, max);
+        // Mark the submitted reaction candidates as `Acknowledging`. Never touch the
+        // chat badge (server-authoritative); never replace any other message field.
+        if let Some(bucket) = self.state.messages.get_mut(&chat_id) {
+            for id in &reaction {
+                if let Some(m) = bucket.get_mut(id)
+                    && m.unread_reaction_state == UnreadReactionState::Unread
+                {
+                    m.unread_reaction_state = UnreadReactionState::Acknowledging;
+                }
+            }
+        }
+        // The local inbox watermark advances only for the normal incoming candidates;
+        // reaction-only ids (outgoing, or already below the watermark) never move it.
+        if let Some(max) = normal.iter().max() {
+            self.state.read_upto.insert(chat_id, *max);
+        }
     }
     fn open_saved_messages(&mut self) {
         let Some(account) = self.identity.filter(|_| self.state.auth.is_ready()) else {
@@ -22962,6 +23231,7 @@ impl TelegramSession {
         let extra = self
             .client
             .get_history_around(chat_id, message_id, JUMP_WINDOW_HALF);
+        self.preserve_acknowledging_before_clear(chat_id);
         if let Some(bucket) = self.state.messages.get_mut(&chat_id) {
             bucket.clear();
         }
@@ -22972,6 +23242,7 @@ impl TelegramSession {
                 kind: HistoryKind::Jump { message_id },
             },
         );
+        let pag = self.paging.entry(chat_id).or_default();
         pag.in_flight = true;
         pag.following_in_flight = false;
         pag.following_anchor = None;
@@ -23063,6 +23334,11 @@ impl TelegramSession {
         match result {
             ReplyResult::History(messages) => {
                 if let Some(oldest) = messages.iter().min_by_key(|m| m.id) {
+                    // Merge the selected cached jump-target snapshot into its timeline row
+                    // only when that row is already present; never insert a search hit that
+                    // is not cached, so an off-window result never corrupts the contiguous
+                    // timeline.
+                    self.merge_occupied_row_if_present(oldest);
                     self.jump_to_message(req.chat_id, oldest.id);
                 }
             }
@@ -23130,20 +23406,34 @@ impl TelegramSession {
     /// top of the ordered list without disturbing the already-visible first message.
     fn merge_history(&mut self, chat_id: i64, messages: &[Message]) -> usize {
         let mut added = 0;
+        let mut new_ids: Vec<i64> = Vec::new();
         let mut unknown_senders: Vec<i64> = Vec::new();
         {
             let bucket = self.state.messages.entry(chat_id).or_default();
             for m in messages {
-                if let std::collections::btree_map::Entry::Vacant(e) = bucket.entry(m.id) {
-                    e.insert(m.clone());
-                    added += 1;
-                    if let Some(sender) = m.sender
-                        && !self.state.users.contains_key(&sender)
-                    {
-                        unknown_senders.push(sender);
+                match bucket.entry(m.id) {
+                    std::collections::btree_map::Entry::Vacant(e) => {
+                        e.insert(m.clone());
+                        added += 1;
+                        new_ids.push(m.id);
+                        if let Some(sender) = m.sender
+                            && !self.state.users.contains_key(&sender)
+                        {
+                            unknown_senders.push(sender);
+                        }
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut e) => {
+                        // An already-cached row is merged without increasing the added count
+                        // and without replacing the user's edited content.
+                        Self::merge_snapshot_into_row(e.get_mut(), m);
                     }
                 }
             }
+        }
+        // A stashed early unread-reaction event for a freshly merged row is authoritative
+        // over the snapshot's own parse; apply (and remove) it now the row exists.
+        for id in new_ids {
+            self.apply_stashed_unread_to_row(chat_id, id);
         }
         for sender in unknown_senders {
             self.client.get_user(sender);
@@ -27360,42 +27650,58 @@ impl TelegramSession {
             self.scroll_memory.remember(&self.slot, chat_id, pos);
         }
     }
-    fn status_text(&self) -> (String, bool) {
+    /// The account status worth surfacing, if any: an auth failure (as an error) or
+    /// a connection that is not online, or a session that is shutting down. A
+    /// healthy, connected account yields `None`, so nothing permanent is shown.
+    fn status_notice(&self) -> Option<(String, bool)> {
         let auth = match &self.state.auth {
-            AuthState::Ready => "Connected",
-            AuthState::Closed => "Closed",
-            AuthState::Closing => "Closing",
-            AuthState::LoggingOut => "Logging out",
-            AuthState::Failed(msg) => return (format!("Login failed: {msg}"), true),
-            AuthState::Other(other) => return (format!("Unsupported auth state: {other}"), true),
-            other => return (format!("Authenticating: {other:?}"), false),
+            AuthState::Ready => None,
+            AuthState::Closed => Some("Closed"),
+            AuthState::Closing => Some("Closing"),
+            AuthState::LoggingOut => Some("Logging out"),
+            AuthState::Failed(msg) => return Some((format!("Login failed: {msg}"), true)),
+            AuthState::Other(other) => {
+                return Some((format!("Unsupported auth state: {other}"), true));
+            }
+            // The sign-in forms already show every in-progress step.
+            _ => return None,
         };
+        if let Some(auth) = auth {
+            return Some((format!("Telegram: {auth}"), false));
+        }
         let connection = match &self.state.connection {
-            ConnectionState::Ready => "online",
+            ConnectionState::Ready => return None,
             ConnectionState::Connecting => "connecting",
             ConnectionState::Updating => "updating",
             ConnectionState::WaitingForNetwork => "waiting for network",
             ConnectionState::Other(other) => other,
         };
-        (format!("{auth} · {connection}"), false)
+        Some((format!("Telegram: {connection}"), false))
     }
     // ---------------------------------------------------------------- UI entry
-    pub fn status_ui(&self, ui: &mut egui::Ui) {
-        let (text, error) = self.status_text();
-        let color = if error {
-            egui::Color32::from_rgb(220, 90, 90)
-        } else {
-            ui.visuals().text_color()
-        };
-        ui.horizontal(|ui| {
-            ui.label("Telegram:");
-            ui.label(egui::RichText::new(text).color(color));
-        });
-        if !self.state.encryption_note.is_empty() {
-            ui.weak(&self.state.encryption_note);
+    /// Real, local status notices: an auth error or a connection that is not online,
+    /// plus the latest operation/error note with a Dismiss control. Draws nothing for
+    /// a healthy, connected account (no permanent connected/encrypted text).
+    pub fn status_notices_ui(&mut self, ui: &mut egui::Ui) {
+        let error_color = egui::Color32::from_rgb(220, 90, 90);
+        if let Some((text, error)) = self.status_notice() {
+            let text = egui::RichText::new(text).size(12.0);
+            ui.label(if error {
+                text.color(error_color)
+            } else {
+                text.weak()
+            });
         }
         if !self.note.is_empty() {
-            ui.label(egui::RichText::new(&self.note).color(egui::Color32::from_rgb(220, 90, 90)));
+            let dismiss = ui
+                .horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(&self.note).color(error_color));
+                    ui.small_button("Dismiss").clicked()
+                })
+                .inner;
+            if dismiss {
+                self.note.clear();
+            }
         }
     }
     /// Blocking auth forms shown until the session is ready. Delegates rendering and
@@ -29302,17 +29608,32 @@ impl TelegramSession {
         dispatched
     }
 
+    /// The selected-chat pane as a plain, standalone view (no compact drawer, no
+    /// narrow Back control). The host uses [`Self::chat_pane_ui`] with its layout.
     pub fn chat_view_ui(&mut self, ui: &mut egui::Ui) {
+        self.chat_pane_ui(ui, ChatPaneMode::default());
+    }
+
+    /// The selected-chat pane: a fixed header (Back when narrow, the chat's Info
+    /// control, Search, the media-drawer toggle and an overflow menu) above either
+    /// the chat body or, in the compact layout with the drawer open, the media
+    /// drawer, which replaces only the body. With no (available) chat selected a
+    /// clean fallback is shown that still keeps the drawer reachable and closeable.
+    pub fn chat_pane_ui(&mut self, ui: &mut egui::Ui, mode: ChatPaneMode) {
         // A Start/Accept secret-chat reply may have surfaced a newly-opened chat via the
         // controller's `take_opened`; open it now so the user lands in the new secret chat.
         if let Some(opened) = self.secret_chats.take_opened() {
             self.open_chat(opened.chat_id);
         }
+        // A notification Reply dismisses the compact drawer before it lands here (see
+        // the host's request drain), so its pending composer focus is consumed by the
+        // composer's normal path; nothing here consumes it.
+        let compact = mode.compact_drawer && self.drawer.open;
         // Incoming secret-chat requests are surfaced even when no chat is selected, so a
         // pending request can never be hidden behind the "select a chat" guard.
         self.secret_request_banner_ui(ui);
         let Some(chat_id) = self.selected_chat else {
-            ui.label("Select a chat on the left.");
+            self.empty_pane_ui(ui, compact);
             return;
         };
         let title = self
@@ -29321,42 +29642,52 @@ impl TelegramSession {
             .get(&chat_id)
             .map(|c| c.title.clone())
             .unwrap_or_else(|| "Chat".to_string());
-        self.membership_ui(ui, chat_id);
         if !self
             .state
             .chats
             .get(&chat_id)
             .is_some_and(|chat| self.chat_visible(chat))
         {
-            ui.weak("This chat type is not available in the preview.");
+            self.unavailable_header_ui(ui, mode);
+            // A narrow Back closed the chat: nothing of its fallback body runs.
+            if self.selected_chat != Some(chat_id) {
+                return;
+            }
+            self.status_notices_ui(ui);
+            if compact {
+                self.compact_drawer_body_ui(ui);
+            } else {
+                self.membership_ui(ui, chat_id);
+                ui.weak("This chat type is not available in the preview.");
+            }
             return;
         }
-        self.composer_surface = Some(ui.clip_rect());
-        self.composer_surface_chat = Some(chat_id);
-        self.chat_header_ui(ui, chat_id, &title);
-        // Chat wallpaper: paint the per-chat (or global) wallpaper behind the entire
-        // chat view. Failing closed, an unknown/erroring wallpaper falls back to the
-        // theme timeline automatically (see `wallpaper::paint`), so no state is left
-        // half-applied and the texture cache records any path-free error.
-        let wallpaper = self
-            .appearance
-            .wallpaper_for(&self.slot, &chat_id.to_string())
-            .clone();
-        let palette = self.palette;
-        crate::ui::wallpaper::paint(
-            ui.painter(),
-            ui.max_rect(),
-            &wallpaper,
-            &palette,
-            &mut self.wallpaper_cache,
-            ui.ctx(),
-        );
+        self.chat_header_ui(ui, chat_id, &title, mode);
+        // A narrow Back closed (or replaced) the selection inside the header: the old
+        // chat's body, drop target, read receipts and typing must not run this frame.
+        if self.selected_chat != Some(chat_id) {
+            return;
+        }
+        if !compact {
+            self.composer_surface = Some(ui.clip_rect());
+            self.composer_surface_chat = Some(chat_id);
+        }
+        self.status_notices_ui(ui);
+        if compact {
+            ui.separator();
+        } else {
+            self.membership_ui(ui, chat_id);
+            self.chat_wallpaper_backdrop_ui(ui, chat_id);
+        }
         self.secret_key_dialog_ui(ui.ctx());
         // Invite management scope (its panel lives in Chat settings > Moderation).
         self.sync_invite_scope();
         // Chat-scoped moderation bar + any armed confirmation dialog. Fails closed on
-        // unknown membership (no caps) and never sends without confirmation.
-        self.moderation_bar_ui(ui, chat_id);
+        // unknown membership (no caps) and never sends without confirmation. The bar is
+        // part of the chat body, so the compact drawer replaces it.
+        if !compact {
+            self.moderation_bar_ui(ui, chat_id);
+        }
         self.moderation_dialog_ui(ui, chat_id);
         // Pending join requests for a supergroup admin (fzjr): bind/clock every frame;
         // the panel lives in Chat settings > Moderation. Fails closed for any other chat
@@ -29369,7 +29700,7 @@ impl TelegramSession {
         // The members roster panel is rendered only while toggled open; the adapter
         // re-binds/clears externally and the panel is a no-op when the chat is no
         // longer a verified group membership for the current account.
-        if self.members_visible {
+        if self.members_visible && !compact {
             self.members_panel_ui(ui, chat_id);
         }
         let forum = self.forum_chat(chat_id);
@@ -29378,9 +29709,21 @@ impl TelegramSession {
             // Moderation).
             self.sync_forum_admin_panel(chat_id);
         }
-        // The tabbed "Chat settings" modal (opened from the header's settings glyph).
-        // Drawn before the forum branch so it is reachable in forum chats too.
+        // The tabbed "Chat settings" modal (opened from the header's Info control or
+        // overflow). Drawn before the forum branch so it is reachable in forum chats too,
+        // and in the compact drawer view.
         self.chat_settings_modal_ui(ui.ctx());
+        if compact {
+            // The drawer replaces only the body: no timeline, read receipts, typing,
+            // drop target or screenshot work runs while it is shown. Chat overlays stay
+            // reachable (drawn once, here) for ordinary chats.
+            self.compact_drawer_body_ui(ui);
+            if !forum {
+                self.chat_overlays_before_body_ui(ui.ctx());
+                self.chat_overlays_after_body_ui(ui.ctx());
+            }
+            return;
+        }
         // A forum supergroup gets a small dedicated topic panel (topic list + scoped
         // per-topic history + topic-scoped composer) instead of the generic timeline, so
         // the ordinary history/read/draft state is never touched by forum handling. It is
@@ -29407,17 +29750,7 @@ impl TelegramSession {
             self.search_bar_ui(ui);
             ui.separator();
         }
-        self.pin_confirm_ui(ui.ctx());
-        self.mini_app_consent_ui(ui.ctx());
-        self.capture_mini_app_theme(ui.ctx());
-        // Any waiting bridge popup/confirm modal renders regardless of focus; each is a
-        // timeout-free modal the lead must acknowledge exactly once.
-        self.mini_app_popup_ui(ui.ctx());
-        self.mini_app_confirm_ui(ui.ctx());
-        // A single, per-frame link-confirm dialog: any `pending_open_url` set by a chat link,
-        // bot-menu button, YouTube fallback, sponsored row or shared-media tile is validated
-        // (http/https/tg) and confirmed once here — never left stale by a keyboard-only consumer.
-        self.link_confirm_ui(ui.ctx());
+        self.chat_overlays_before_body_ui(ui.ctx());
         if self.search.is_active() {
             // While a search is active, show only its (separate) results — never a read
             // receipt, and never the timeline. Clearing the search returns to the chat.
@@ -29449,31 +29782,126 @@ impl TelegramSession {
                 self.inline_bots.cancel();
             }
         }
-        self.poll_compose_modal_ui(ui.ctx());
-        self.media_modal_ui(ui.ctx());
-        self.forward_modal_ui(ui.ctx());
-        self.reminder_modal_ui(ui.ctx());
-        self.image_viewer_ui(ui.ctx());
+        self.chat_overlays_after_body_ui(ui.ctx());
+    }
+    /// Chat wallpaper: paint the per-chat (or global) wallpaper as the backdrop of the
+    /// chat body, from the cursor (below the fixed header, secret-request banner,
+    /// notices and membership row) to the bottom of the pane, clipped to it. Those
+    /// controls were painted earlier on the same layer, so covering them would hide
+    /// them; everything the body paints afterwards lands on top. Failing closed, an
+    /// unknown/erroring wallpaper falls back to the theme timeline automatically (see
+    /// `wallpaper::paint`), so no state is left half-applied and the texture cache
+    /// records any path-free error.
+    fn chat_wallpaper_backdrop_ui(&mut self, ui: &egui::Ui, chat_id: i64) {
+        let max = ui.max_rect();
+        let body = egui::Rect::from_min_max(egui::pos2(max.left(), ui.cursor().top()), max.max);
+        let clip = body.intersect(ui.clip_rect());
+        if !clip.is_positive() {
+            return;
+        }
+        let wallpaper = self
+            .appearance
+            .wallpaper_for(&self.slot, &chat_id.to_string())
+            .clone();
+        let palette = self.palette;
+        crate::ui::wallpaper::paint(
+            &ui.painter().with_clip_rect(clip),
+            body,
+            &wallpaper,
+            &palette,
+            &mut self.wallpaper_cache,
+            ui.ctx(),
+        );
+    }
+    /// Chat-scoped modals drawn before the body: pin confirm, Mini App consent and
+    /// bridge dialogs, and the single per-frame link-confirm dialog.
+    fn chat_overlays_before_body_ui(&mut self, ctx: &egui::Context) {
+        self.pin_confirm_ui(ctx);
+        self.mini_app_consent_ui(ctx);
+        self.capture_mini_app_theme(ctx);
+        // Any waiting bridge popup/confirm modal renders regardless of focus; each is a
+        // timeout-free modal the lead must acknowledge exactly once.
+        self.mini_app_popup_ui(ctx);
+        self.mini_app_confirm_ui(ctx);
+        // A single, per-frame link-confirm dialog: any `pending_open_url` set by a chat link,
+        // bot-menu button, YouTube fallback, sponsored row or shared-media tile is validated
+        // (http/https/tg) and confirmed once here - never left stale by a keyboard-only consumer.
+        self.link_confirm_ui(ctx);
+    }
+    /// Chat-scoped windows and modals drawn after the body (on top of it).
+    fn chat_overlays_after_body_ui(&mut self, ctx: &egui::Context) {
+        self.poll_compose_modal_ui(ctx);
+        self.media_modal_ui(ctx);
+        self.forward_modal_ui(ctx);
+        self.reminder_modal_ui(ctx);
+        self.image_viewer_ui(ctx);
         // The account-level Downloads window and media-export modal are drawn from
         // `account_windows_ui` (by the host, once per frame) so they render even when no
         // chat is open; they are no longer drawn here.
-        self.reaction_picker_ui(ui.ctx());
+        self.reaction_picker_ui(ctx);
         // The shared-media panel (opened from the chat toolbar; scoped to the current chat/topic).
-        self.shared_media_panel_ui(ui.ctx());
+        self.shared_media_panel_ui(ctx);
         // The chat-history export options window / progress row (drawn as a modal).
-        self.chat_export_ui(ui.ctx());
+        self.chat_export_ui(ctx);
         // The chat-folder editor (from the rail) and its delete-confirm dialog.
-        self.folder_editor_panel_ui(ui.ctx());
-        self.folder_delete_confirm_ui(ui.ctx());
+        self.folder_editor_panel_ui(ctx);
+        self.folder_delete_confirm_ui(ctx);
         // The full-size AV media viewer (video/audio/voice/video-note).
-        self.av_viewer_ui(ui.ctx());
+        self.av_viewer_ui(ctx);
         // The full-size story viewer (independent of the selected chat).
-        self.story_viewer_ui(ui.ctx());
+        self.story_viewer_ui(ctx);
         // D4: own-story compose, interaction viewers, archive, and delete-confirm panes.
-        self.story_compose_ui(ui.ctx());
-        self.story_viewers_ui(ui.ctx());
-        self.story_archive_ui(ui.ctx());
-        self.story_delete_confirm_ui(ui.ctx());
+        self.story_compose_ui(ctx);
+        self.story_viewers_ui(ctx);
+        self.story_archive_ui(ctx);
+        self.story_delete_confirm_ui(ctx);
+    }
+    /// The media drawer in place of the chat body (compact layout).
+    fn compact_drawer_body_ui(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical()
+            .id_salt("tg_drawer_compact")
+            .auto_shrink([false, false])
+            .show(ui, |ui| self.drawer_ui(ui));
+    }
+    /// No chat selected: local controls (the media-drawer toggle, kept outside any
+    /// scroller so it stays reachable and can always close the drawer) above either
+    /// the compact drawer or the empty-state hint.
+    fn empty_pane_ui(&mut self, ui: &mut egui::Ui, compact: bool) {
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.drawer_toggle_ui(ui);
+            });
+        });
+        self.status_notices_ui(ui);
+        if compact {
+            ui.separator();
+            self.compact_drawer_body_ui(ui);
+        } else {
+            ui.label("Select a chat on the left.");
+        }
+    }
+    /// The header for a selected chat that is not available in this preview: Back
+    /// (narrow) and the media-drawer toggle only, with no chat identity or gated
+    /// actions.
+    fn unavailable_header_ui(&mut self, ui: &mut egui::Ui, mode: ChatPaneMode) {
+        let mut back = false;
+        ui.horizontal(|ui| {
+            if mode.narrow {
+                let response = ui.button(BACK_TO_CHATS);
+                #[cfg(test)]
+                {
+                    self.chat_header_back_rect = Some(response.rect);
+                }
+                back = response.clicked();
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.drawer_toggle_ui(ui);
+            });
+        });
+        ui.separator();
+        if back {
+            self.close_selected_chat();
+        }
     }
     /// Whether the in-chat search bar is shown: toggled open from the header, or kept
     /// visible by an active search (typed query, non-default filter, or results).
@@ -29483,156 +29911,97 @@ impl TelegramSession {
             || self.search_filter != MessageFilter::default()
             || self.search.is_active()
     }
-    /// A focused, single-row chat header: avatar, a title/status block (the title
-    /// truncates instead of wrapping), then right-aligned glyph buttons for Search,
-    /// Members, Shared media and a "Chat settings" button whose modal holds every rarer
-    /// action.
-    fn chat_header_ui(&mut self, ui: &mut egui::Ui, chat_id: i64, title: &str) {
-        use crate::ui::toolbar::{glyph, glyph_button};
-        let palette = self.palette;
-        let status = if self.chat_is_secret(chat_id) {
+    /// The short, already-known kind line under the chat title (no fetch).
+    fn chat_header_status(&self, chat_id: i64) -> &'static str {
+        if self.chat_is_secret(chat_id) {
             "🔒 Secret chat"
         } else if self.group_chat(chat_id) {
             "group"
         } else {
             "private chat"
-        };
+        }
+    }
+    /// Open the Chat settings modal on its Info tab for `chat_id` (never the
+    /// last-used tab), which identifies the chat and holds its profile and
+    /// administration routes.
+    fn open_chat_info(&mut self, chat_id: i64) {
+        self.chat_settings = Some(ChatSettingsState {
+            chat_id,
+            tab: ChatSettingsTab::Info,
+        });
+    }
+    /// Toggle the in-chat search bar; opening it closes a compact drawer so the bar
+    /// actually renders.
+    fn toggle_chat_search(&mut self, mode: ChatPaneMode) {
+        self.chat_search_open = !self.chat_search_open;
+        if self.chat_search_open && mode.compact_drawer {
+            self.close_drawer();
+        }
+    }
+    /// Toggle the members roster; opening it closes a compact drawer so the inline
+    /// roster actually renders.
+    fn toggle_members(&mut self, mode: ChatPaneMode) {
+        self.members_visible = !self.members_visible;
+        self.sync_members_scope();
+        if self.members_visible && mode.compact_drawer {
+            self.close_drawer();
+        }
+    }
+    /// The fixed selected-chat header: Back (narrow), one keyboard-activatable Info
+    /// control (avatar + truncated title + known kind) that opens Chat settings >
+    /// Info, then right-aligned Search, the media-drawer toggle and an overflow menu
+    /// holding every secondary action with its original gate.
+    fn chat_header_ui(&mut self, ui: &mut egui::Ui, chat_id: i64, title: &str, mode: ChatPaneMode) {
+        use crate::ui::toolbar::{glyph, glyph_button, glyph_menu_button};
+        let palette = self.palette;
+        let status = self.chat_header_status(chat_id);
         let display_title = self.chat_header_title(chat_id, title);
+        // The forum panel has no consumer for the in-chat search bar or the shared-media
+        // window, so those controls are gated off there rather than shown inert.
+        let forum = self.forum_chat(chat_id);
+        let mut back = false;
+        let mut open_info = false;
         ui.horizontal(|ui| {
-            let (circle, _) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::hover());
-            self.paint_avatar(ui, AvatarTarget::Chat(chat_id), circle.center(), 16.0);
-            ui.add_space(4.0);
+            if mode.narrow {
+                let response = ui.button(BACK_TO_CHATS);
+                #[cfg(test)]
+                {
+                    self.chat_header_back_rect = Some(response.rect);
+                }
+                back = response.clicked();
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                // Right-to-left: the Chat settings button sits at the far right. A click
-                // toggles the modal (opening on the Info tab).
-                if glyph_button(
-                    ui,
-                    glyph::SETTINGS,
-                    "Chat settings",
-                    true,
-                    self.chat_settings.is_some(),
-                )
-                .clicked()
-                {
-                    self.chat_settings = if self.chat_settings.is_some() {
-                        None
-                    } else {
-                        Some(ChatSettingsState {
-                            chat_id,
-                            tab: ChatSettingsTab::Info,
-                        })
-                    };
-                }
-                // 1:1 voice and video call buttons. ASCII labels (no emoji). Both are hidden
-                // (not disabled) for a private non-bot chat, never Saved Messages, not while a
-                // call is active, and only when the NTgCalls path exists (otherwise neither
-                // affordance is shown). "Video call" is gated by its own visibility helper
-                // (currently identical to the voice eligibility, but a distinct, testable
-                // concept) and start_call is enqueued only on an actual click; "Call" keeps
-                // the original voice behaviour.
-                if self.call_button_eligible(chat_id) {
-                    let user_id = self.state.chats.get(&chat_id).and_then(|c| c.user_id);
-                    if ui.button("Call").clicked()
-                        && let Some(user_id) = user_id
-                    {
-                        self.start_call(user_id, false);
-                    }
-                }
-                if self.video_call_button_visible(chat_id) {
-                    let user_id = self.state.chats.get(&chat_id).and_then(|c| c.user_id);
-                    if ui.button("Video call").clicked()
-                        && let Some(user_id) = user_id
-                    {
-                        self.start_call(user_id, true);
-                    }
-                }
-                // Group video chat: "Start" (create a room, admin only) when no call is
-                // bound to the chat, or "Join" when one already exists. It is hidden (never
-                // disabled) for a chat the user cannot start, so no dead control is shown.
-                if self.group_video_chat_button_visible(chat_id) {
-                    let label = self.group_video_chat_button_label(chat_id);
-                    if ui.button(label).clicked() {
-                        self.start_or_join_group_call(chat_id);
-                    }
-                }
-                // Shared-media panel. It is scoped to the chat (and to the currently
-                // open forum topic, if any) and never auto-fetches; opening it sends the
-                // count request and, if needed, a first page for the active tab.
-                if self.favorites_ready()
+                glyph_menu_button(ui, glyph::MORE, "More actions", |ui| {
+                    self.chat_header_overflow_ui(ui, chat_id, forum, mode);
+                });
+                self.drawer_toggle_ui(ui);
+                if !forum
                     && glyph_button(
                         ui,
-                        glyph::MEDIA,
-                        "Shared media",
+                        glyph::SEARCH,
+                        "Search in this chat",
                         true,
-                        self.shared_media_open,
+                        self.chat_search_bar_visible(),
                     )
                     .clicked()
                 {
-                    if self.shared_media_open {
-                        self.shared_media_open = false;
-                        self.clear_shared_media_selection();
-                        self.shared_media_export.selecting = false;
-                    } else {
-                        self.open_shared_media(chat_id, self.forum_selected_topic);
-                    }
+                    self.toggle_chat_search(mode);
                 }
-                // The members roster opens only for a chat the current account is a
-                // verified member of (a channel additionally requires the sponsorship
-                // gate to have permitted the roster). Clicking toggles the roster panel.
-                if self.members_scope().is_some()
-                    && glyph_button(ui, glyph::MEMBERS, "Members", true, self.members_visible)
-                        .clicked()
-                {
-                    self.members_visible = !self.members_visible;
-                    self.sync_members_scope();
-                }
-                if glyph_button(
-                    ui,
-                    glyph::SEARCH,
-                    "Search in this chat",
-                    true,
-                    self.chat_search_bar_visible(),
-                )
-                .clicked()
-                {
-                    self.chat_search_open = !self.chat_search_open;
-                }
-                // Chat-level "Translate chat" toggle, next to Search. Hidden in a secret
-                // chat (end-to-end encrypted content is never auto-translated). Enabling it
-                // auto-translates incoming text as drawn; disabling hides the chat's auto
-                // translations while single-message manual translations keep working.
-                if !self.chat_is_secret(chat_id) {
-                    let translating = self.translated_chats.contains(&chat_id);
-                    let label = if translating {
-                        "Stop translating chat"
-                    } else {
-                        "Translate chat"
-                    };
-                    if glyph_button(ui, glyph::TRANSLATE, label, true, translating).clicked() {
-                        self.toggle_chat_translation(chat_id);
-                    }
-                }
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(display_title)
-                                .size(15.5)
-                                .strong()
-                                .color(palette.text),
-                        )
-                        .truncate(),
-                    );
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(status).size(12.0).color(palette.muted),
-                        )
-                        .truncate(),
-                    );
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    open_info = self
+                        .chat_info_control_ui(ui, chat_id, &display_title, status, palette)
+                        .clicked();
                 });
             });
         });
+        if back {
+            self.close_selected_chat();
+            return;
+        }
+        if open_info {
+            self.open_chat_info(chat_id);
+        }
         // One-line opt-in: a translatable chat with the toggle off and the notice not
         // dismissed offers to translate the whole chat into the configured language.
         if !self.chat_is_secret(chat_id)
@@ -29685,8 +30054,11 @@ impl TelegramSession {
         self.scheduled_queue_ui(ui.ctx());
         self.message_details_ui(ui.ctx());
         self.select_text_ui(ui.ctx());
-        // Auto-fetch this chat's small photo for the header (scoped to Ready/account).
-        // SFW mode shows initials only, so skip the download.
+        self.ensure_chat_header_avatar(chat_id);
+    }
+    /// Auto-fetch this chat's small photo for the header (scoped to Ready/account).
+    /// SFW mode shows initials only, so the download is skipped.
+    fn ensure_chat_header_avatar(&mut self, chat_id: i64) {
         if !self.privacy().sfw_mode
             && let Some(file_id) = self
                 .state
@@ -29700,6 +30072,192 @@ impl TelegramSession {
                 Some(file_id),
                 raster::AUTO_PRIORITY,
             );
+        }
+    }
+    /// The chat identity as one focusable, keyboard-activatable control: the avatar,
+    /// the title (truncated to the space left by the header buttons) and the known
+    /// kind line. Clicking or pressing Enter/Space on it opens Chat settings > Info.
+    fn chat_info_control_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        chat_id: i64,
+        title: &str,
+        status: &str,
+        palette: Palette,
+    ) -> egui::Response {
+        let height = 38.0;
+        let width = ui.available_width().max(height);
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                true,
+                format!("Chat info: {title}"),
+            )
+        });
+        #[cfg(test)]
+        {
+            self.chat_header_info_rect = Some(rect);
+        }
+        if ui.is_rect_visible(rect) {
+            let visuals = ui.style().interact(&response);
+            if response.hovered() || response.has_focus() {
+                ui.painter()
+                    .rect_filled(rect, visuals.corner_radius, visuals.weak_bg_fill);
+            }
+            if response.has_focus() {
+                ui.painter().rect_stroke(
+                    rect,
+                    visuals.corner_radius,
+                    ui.visuals().selection.stroke,
+                    egui::StrokeKind::Inside,
+                );
+            }
+            let center = egui::pos2(rect.left() + 4.0 + 16.0, rect.center().y);
+            self.paint_avatar(ui, AvatarTarget::Chat(chat_id), center, 16.0);
+            let text_left = rect.left() + 4.0 + 32.0 + 8.0;
+            let text_width = (rect.right() - text_left - 4.0).max(1.0);
+            let line = |text: &str, size: f32, color: egui::Color32| {
+                let mut job = egui::text::LayoutJob::single_section(
+                    text.to_owned(),
+                    egui::TextFormat {
+                        font_id: egui::FontId::proportional(size),
+                        color,
+                        ..Default::default()
+                    },
+                );
+                job.wrap = egui::text::TextWrapping::truncate_at_width(text_width);
+                ui.painter().layout_job(job)
+            };
+            let title_galley = line(title, 15.5, palette.text);
+            let status_galley = line(status, 12.0, palette.muted);
+            let total = title_galley.size().y + status_galley.size().y;
+            let top = rect.center().y - total / 2.0;
+            ui.painter().galley(
+                egui::pos2(text_left, top),
+                title_galley.clone(),
+                palette.text,
+            );
+            ui.painter().galley(
+                egui::pos2(text_left, top + title_galley.size().y),
+                status_galley,
+                palette.muted,
+            );
+        }
+        response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Chat info")
+    }
+    /// The header overflow menu: calls, group video chat, chat translation, shared
+    /// media, members and Chat settings, each with exactly its original gate.
+    fn chat_header_overflow_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        chat_id: i64,
+        forum: bool,
+        mode: ChatPaneMode,
+    ) {
+        use crate::ui::toolbar::glyph;
+        // 1:1 voice and video call entries. ASCII labels (no emoji). Both are hidden
+        // (not disabled) for a private non-bot chat, never Saved Messages, not while a
+        // call is active, and only when the NTgCalls path exists (otherwise neither
+        // affordance is shown). "Video call" is gated by its own visibility helper and
+        // start_call is enqueued only on an actual click; "Call" keeps the original
+        // voice behaviour.
+        if self.call_button_eligible(chat_id) {
+            let user_id = self.state.chats.get(&chat_id).and_then(|c| c.user_id);
+            if ui.button("Call").clicked() {
+                ui.close();
+                if let Some(user_id) = user_id {
+                    self.start_call(user_id, false);
+                }
+            }
+        }
+        if self.video_call_button_visible(chat_id) {
+            let user_id = self.state.chats.get(&chat_id).and_then(|c| c.user_id);
+            if ui.button("Video call").clicked() {
+                ui.close();
+                if let Some(user_id) = user_id {
+                    self.start_call(user_id, true);
+                }
+            }
+        }
+        // Group video chat: "Start" (create a room, admin only) when no call is bound to
+        // the chat, or "Join" when one already exists. Hidden (never disabled) for a chat
+        // the user cannot start, so no dead control is shown.
+        if self.group_video_chat_button_visible(chat_id) {
+            let label = self.group_video_chat_button_label(chat_id);
+            if ui.button(label).clicked() {
+                ui.close();
+                self.start_or_join_group_call(chat_id);
+            }
+        }
+        // Chat-level "Translate chat" toggle. Hidden in a secret chat (end-to-end
+        // encrypted content is never auto-translated). Enabling it auto-translates
+        // incoming text as drawn; disabling hides the chat's auto translations while
+        // single-message manual translations keep working.
+        if !self.chat_is_secret(chat_id) {
+            let translating = self.translated_chats.contains(&chat_id);
+            let label = if translating {
+                "Stop translating chat"
+            } else {
+                "Translate chat"
+            };
+            if ui
+                .add(
+                    egui::Button::new(format!("{} {label}", glyph::TRANSLATE))
+                        .selected(translating),
+                )
+                .clicked()
+            {
+                ui.close();
+                self.toggle_chat_translation(chat_id);
+            }
+        }
+        // Shared-media panel. It is scoped to the chat (and to the currently open forum
+        // topic, if any) and never auto-fetches; opening it sends the count request and,
+        // if needed, a first page for the active tab. The forum panel has no consumer
+        // for the window, so it is gated off there.
+        if !forum
+            && self.favorites_ready()
+            && ui
+                .add(
+                    egui::Button::new(format!("{} Shared media", glyph::MEDIA))
+                        .selected(self.shared_media_open),
+                )
+                .clicked()
+        {
+            ui.close();
+            if self.shared_media_open {
+                self.shared_media_open = false;
+                self.clear_shared_media_selection();
+                self.shared_media_export.selecting = false;
+            } else {
+                self.open_shared_media(chat_id, self.forum_selected_topic);
+            }
+        }
+        // The members roster opens only for a chat the current account is a verified
+        // member of (a channel additionally requires the sponsorship gate to have
+        // permitted the roster). Clicking toggles the roster panel.
+        if self.members_scope().is_some()
+            && ui
+                .add(
+                    egui::Button::new(format!("{} Members", glyph::MEMBERS))
+                        .selected(self.members_visible),
+                )
+                .clicked()
+        {
+            ui.close();
+            self.toggle_members(mode);
+        }
+        ui.separator();
+        if ui
+            .button(format!("{} Chat settings", glyph::SETTINGS))
+            .clicked()
+        {
+            ui.close();
+            self.open_chat_info(chat_id);
         }
     }
     /// The chat title as the header shows it: the user's display-name override (if
@@ -29807,13 +30365,33 @@ impl TelegramSession {
             .map(|c| c.title.clone())
             .unwrap_or_else(|| "Chat".to_string());
         let subtitle = self.chat_header_title(chat_id, &raw_title);
+        let status = self.chat_header_status(chat_id);
+        let palette = self.palette;
+        // Keep the modal comfortably inside the viewport: narrower than the window
+        // with a margin, and a body that leaves room for the heading, tabs and Close.
+        let screen = ctx.content_rect();
+        let max_width = (screen.width() - 48.0).clamp(220.0, 460.0);
+        let body_height = (screen.height() - 240.0).clamp(120.0, 560.0);
         let mut close = false;
         let modal = egui::Modal::new(egui::Id::new("chat-settings")).show(ctx, |ui| {
-            ui.set_max_width(460.0);
-            ui.heading("Chat settings");
-            ui.weak(subtitle);
-            ui.add_space(6.0);
+            ui.set_max_width(max_width);
+            // The chat's identity beside the heading: avatar, display title and its
+            // known kind, in the same height the plain heading + subtitle used.
             ui.horizontal(|ui| {
+                let (circle, _) =
+                    ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
+                self.paint_avatar(ui, AvatarTarget::Chat(chat_id), circle.center(), 18.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.heading("Chat settings");
+                    ui.label(
+                        egui::RichText::new(format!("{subtitle} - {status}")).color(palette.muted),
+                    );
+                });
+            });
+            ui.add_space(6.0);
+            // Tabs wrap onto further rows instead of overflowing a narrow modal.
+            ui.horizontal_wrapped(|ui| {
                 for t in &tabs {
                     ui.selectable_value(&mut tab, *t, t.label());
                 }
@@ -29821,11 +30399,19 @@ impl TelegramSession {
             ui.separator();
             egui::ScrollArea::vertical()
                 .id_salt("chat-settings-body")
-                .max_height(380.0)
+                .max_height(body_height)
                 .show(ui, |ui| match tab {
                     ChatSettingsTab::Info => {
                         if self.chat_settings_info_ui(ui, chat_id) {
                             close = true;
+                        }
+                        // The administration route: the Moderation tab, offered with
+                        // exactly the tab's own gate.
+                        if tabs.contains(&ChatSettingsTab::Moderation) {
+                            ui.separator();
+                            if ui.button("Manage chat").clicked() {
+                                tab = ChatSettingsTab::Moderation;
+                            }
                         }
                     }
                     ChatSettingsTab::Notifications => {
@@ -31732,7 +32318,18 @@ impl TelegramSession {
             self.schedule_previews_for_message(m);
         }
         let ack = match msg {
-            DisplayMsg::Remote(m) if !m.is_outgoing && visible => Some(m.id),
+            DisplayMsg::Remote(m) if visible => {
+                // Incoming rows always participate in the normal read-ack path. An
+                // outgoing row is a read-ack candidate only when it carries unread
+                // reactions (TDLib reported a non-empty `unread_reactions` array), so a
+                // visible outgoing message can be acknowledged without ever moving the
+                // local inbox watermark.
+                if m.is_outgoing {
+                    (m.unread_reaction_state == UnreadReactionState::Unread).then_some(m.id)
+                } else {
+                    Some(m.id)
+                }
+            }
             _ => None,
         };
         RowRender {
@@ -31769,7 +32366,18 @@ impl TelegramSession {
             self.filter_reveal_rect = Some(response.rect);
         }
         let visible = response.rect.intersects(ui.clip_rect());
-        let ack = (!m.is_outgoing && visible).then_some(m.id);
+        // A concealed row still participates in the same ack policy as a normal row:
+        // incoming acks always; an outgoing row acks only when it carries unread
+        // reactions (and never moves the local inbox watermark).
+        let ack = if visible {
+            if m.is_outgoing {
+                (m.unread_reaction_state == UnreadReactionState::Unread).then_some(m.id)
+            } else {
+                Some(m.id)
+            }
+        } else {
+            None
+        };
         RowRender {
             ack,
             save: None,
@@ -32495,9 +33103,12 @@ impl TelegramSession {
                 // small text. It is not message content, so it renders even when the
                 // message is hidden by a privacy gate (the gate never hides the whole
                 // bubble). No time is shown for a pending local send (`date <= 0`).
-                let time_label = msg_time::bubble_time_label(m, utc_offset, fmt);
+                // The send and edit offsets are resolved per-instant in the computer's
+                // local timezone, with the session's TDLib offset as the fallback.
+                let resolver = msg_time::LocalOffsetResolver;
+                let time_label = msg_time::bubble_time_label(m, &resolver, utc_offset, fmt);
                 if !time_label.is_empty() {
-                    let tooltip = msg_time::time_tooltip(m, utc_offset, fmt);
+                    let tooltip = msg_time::time_tooltip(m, &resolver, utc_offset, fmt);
                     let resp = ui
                         .with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                             ui.add(
@@ -34088,7 +34699,9 @@ impl TelegramSession {
     /// A button to toggle the connected drawer (shown only when an account catalog is
     /// available). Kept separate from the drawer body so the shell can place it.
     pub fn drawer_toggle_ui(&mut self, ui: &mut egui::Ui) {
-        let enabled = self.filing.is_some() || self.favorites_ready();
+        // An open drawer can always be closed, even if its catalog went away since it
+        // was opened; opening still needs an account catalog.
+        let enabled = self.drawer.open || self.filing.is_some() || self.favorites_ready();
         // The label doubles as the hover tooltip: it must always describe what the
         // button will do next, so it cannot be a static icon-only caption.
         let label = if self.drawer.open {
@@ -34104,22 +34717,64 @@ impl TelegramSession {
             self.drawer.open,
         );
         if response.clicked() {
-            self.drawer.open = !self.drawer.open;
-            // Closing the drawer must stop any inline playback so no FFmpeg child keeps
-            // streaming; paths are kept so re-opening resumes without re-downloading.
-            if !self.drawer.open {
-                self.drawer_preview.settle();
-                self.drawer_posters.set_visible(false);
-                self.drawer_posters.clear();
-                self.drawer_preview_textures.clear();
-                self.drawer_source.reset();
-                self.local_drawer_pending.clear();
-                self.local_drawer_entries.clear();
-                self.local_drawer_unavailable.clear();
-                // A press in flight must not survive closing the drawer.
-                self.reset_drawer_gestures();
+            if self.drawer.open {
+                self.close_drawer();
+            } else {
+                self.drawer.open = true;
             }
         }
+        #[cfg(test)]
+        {
+            self.drawer_toggle_rect = Some(response.rect);
+        }
+    }
+    /// Whether the connected media drawer is open.
+    pub fn drawer_open(&self) -> bool {
+        self.drawer.open
+    }
+    /// Close the media drawer through its one cleanup path. Closing must stop any
+    /// inline playback so no FFmpeg child keeps streaming; paths are kept so
+    /// re-opening resumes without re-downloading. A no-op when already closed.
+    pub fn close_drawer(&mut self) {
+        if !self.drawer.open {
+            return;
+        }
+        self.drawer.open = false;
+        self.drawer_preview.settle();
+        self.drawer_posters.set_visible(false);
+        self.drawer_posters.clear();
+        self.drawer_preview_textures.clear();
+        self.drawer_source.reset();
+        self.local_drawer_pending.clear();
+        self.local_drawer_entries.clear();
+        self.local_drawer_unavailable.clear();
+        // A press in flight must not survive closing the drawer.
+        self.reset_drawer_gestures();
+    }
+    /// Test hooks for the host: the last-painted header Info control, narrow Back
+    /// control and media-drawer toggle rects, and the open Chat settings tab.
+    #[cfg(test)]
+    pub(crate) fn test_header_rects(
+        &self,
+    ) -> (Option<egui::Rect>, Option<egui::Rect>, Option<egui::Rect>) {
+        (
+            self.chat_header_info_rect,
+            self.chat_header_back_rect,
+            self.drawer_toggle_rect,
+        )
+    }
+    /// Test hook: forget the last-painted header rects before a frame.
+    #[cfg(test)]
+    pub(crate) fn test_clear_header_rects(&mut self) {
+        self.chat_header_info_rect = None;
+        self.chat_header_back_rect = None;
+        self.drawer_toggle_rect = None;
+    }
+    /// Test hook: whether Chat settings is open on its Info tab.
+    #[cfg(test)]
+    pub(crate) fn test_chat_info_open(&self) -> bool {
+        self.chat_settings
+            .is_some_and(|s| s.tab == ChatSettingsTab::Info)
     }
     /// The on-demand connected media drawer: browse saved GIF/sticker roots and
     /// nested folders, create folders, and accept drags to a matching root/folder.
@@ -36646,6 +37301,7 @@ mod tests {
             content_file_id: None,
             media_gate: Default::default(),
             reactions: None,
+            unread_reaction_state: UnreadReactionState::Unknown,
             poll: None,
             custom_emoji: Vec::new(),
             service_notice: None,
@@ -39906,6 +40562,7 @@ mod tests {
                 content_file_id: None,
                 media_gate: Default::default(),
                 reactions: None,
+                unread_reaction_state: UnreadReactionState::Unknown,
                 poll: None,
                 custom_emoji: Vec::new(),
                 service_notice: None,
@@ -48761,27 +49418,45 @@ mod tests {
             "re-enabling must not issue a new request for a cached message"
         );
     }
-    /// The header toggle glyph is shown for a normal chat and hidden in a secret chat.
+    /// The header overflow's Translate toggle (with its glyph) is offered for a normal
+    /// chat and hidden in a secret chat; the collapsed header never paints it.
     #[test]
     fn translate_chat_toggle_hidden_in_secret_chat() {
         let fake = FakeClient::new();
         let handle = fake.clone();
         let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
         setup_translate_supergroup(&mut session, &handle);
-        // A normal (non-secret) chat shows the toggle glyph.
-        let normal = render_collected_text(&mut session, |s, ui| s.chat_view_ui(ui));
+        let overflow = |s: &mut TelegramSession| {
+            let chat = s.selected_chat.expect("a chat is open");
+            render_collected_text(s, |s, ui| {
+                s.chat_header_overflow_ui(ui, chat, false, ChatPaneMode::default());
+            })
+        };
+        // A normal (non-secret) chat offers the toggle glyph in the overflow menu.
+        let normal = overflow(&mut session);
         assert!(
-            normal.contains(crate::ui::toolbar::glyph::TRANSLATE),
-            "the Translate toggle glyph must be present for a non-secret chat: {normal:?}"
+            normal.contains(crate::ui::toolbar::glyph::TRANSLATE)
+                && normal.contains("Translate chat"),
+            "the Translate toggle must be offered for a non-secret chat: {normal:?}"
+        );
+        let header = render_collected_text(&mut session, |s, ui| s.chat_view_ui(ui));
+        assert!(
+            header.contains(crate::ui::toolbar::glyph::MORE),
+            "the header must offer the overflow menu: {header:?}"
         );
         // Switching to a secret chat hides the toggle glyph.
         session.apply(secret_chat(9, 42, 9));
         session.open_chat(9);
         session.apply(TgEvent::NewMessage(text_message(100, 9, false, "secret")));
-        let secret = render_collected_text(&mut session, |s, ui| s.chat_view_ui(ui));
+        let secret = overflow(&mut session);
         assert!(
             !secret.contains(crate::ui::toolbar::glyph::TRANSLATE),
             "the Translate toggle glyph must be absent for a secret chat: {secret:?}"
+        );
+        let secret_view = render_collected_text(&mut session, |s, ui| s.chat_view_ui(ui));
+        assert!(
+            !secret_view.contains(crate::ui::toolbar::glyph::TRANSLATE),
+            "the Translate toggle glyph must be absent for a secret chat: {secret_view:?}"
         );
     }
     /// The Translate menu item is offered for a normal chat and hidden in a secret chat.
@@ -51035,6 +51710,453 @@ mod tests {
         );
     }
     #[test]
+    fn unread_reaction_visible_outgoing_acks_once_no_watermark() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        session.open_chat(1);
+        handle.push(TgEvent::NewMessage(text_message(1, 1, false, "incoming")));
+        let mut outgoing = text_message(2, 1, true, "mine");
+        outgoing.unread_reaction_state = UnreadReactionState::Unread;
+        handle.push(TgEvent::NewMessage(outgoing));
+        session.poll();
+        // The incoming message is already read; the outgoing message just gained an
+        // unread reaction and is visible.
+        session.state.read_upto.insert(1, 1);
+        session.mark_visible_read(1, &[2]);
+        assert_eq!(
+            handle.viewed(),
+            vec![(1, vec![2])],
+            "a visible outgoing row with unread reactions is submitted once"
+        );
+        assert_eq!(
+            session.state.read_upto.get(&1).copied(),
+            Some(1),
+            "reaction-only ids never advance the local inbox watermark"
+        );
+        assert_eq!(
+            session.state.messages[&1][&2].unread_reaction_state,
+            UnreadReactionState::Acknowledging,
+            "the submitted reaction candidate is disarmed until the authoritative event"
+        );
+        // The server's authoritative per-message event supersedes the optimistic
+        // Acknowledging: a cleared count clears the badge and the row.
+        handle.push(TgEvent::MessageUnreadReactions {
+            chat_id: 1,
+            message_id: 2,
+            has_unread_reactions: false,
+            unread_reaction_count: Some(0),
+        });
+        session.poll();
+        assert_eq!(session.state.chats[&1].unread_reaction_count, 0);
+        assert_eq!(
+            session.state.messages[&1][&2].unread_reaction_state,
+            UnreadReactionState::Clear
+        );
+        // Another reaction event re-arms the candidate; the row is submitted again.
+        handle.push(TgEvent::MessageUnreadReactions {
+            chat_id: 1,
+            message_id: 2,
+            has_unread_reactions: true,
+            unread_reaction_count: Some(1),
+        });
+        session.poll();
+        assert_eq!(
+            session.state.messages[&1][&2].unread_reaction_state,
+            UnreadReactionState::Unread
+        );
+        session.mark_visible_read(1, &[2]);
+        assert_eq!(
+            handle.viewed().len(),
+            2,
+            "a re-armed reaction candidate is acked again"
+        );
+    }
+    #[test]
+    fn unread_reaction_already_read_incoming_acks_reaction_only() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        session.open_chat(1);
+        let mut incoming = text_message(1, 1, false, "already-read");
+        incoming.unread_reaction_state = UnreadReactionState::Unread;
+        handle.push(TgEvent::NewMessage(incoming));
+        session.poll();
+        // The incoming message is already read (below the local watermark) but gained
+        // an unread reaction. Viewing it clears the reaction without touching the badge
+        // or re-advancing the read position.
+        session.state.read_upto.insert(1, 100);
+        session.mark_visible_read(1, &[1]);
+        assert_eq!(handle.viewed(), vec![(1, vec![1])]);
+        assert_eq!(
+            session.state.read_upto.get(&1).copied(),
+            Some(100),
+            "an already-read incoming message never moves the watermark"
+        );
+        assert_eq!(
+            session.state.messages[&1][&1].unread_reaction_state,
+            UnreadReactionState::Acknowledging
+        );
+    }
+    #[test]
+    fn unread_reaction_ack_gated_on_selected_chat_and_visible_ids() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        let mut outgoing = text_message(2, 1, true, "mine");
+        outgoing.unread_reaction_state = UnreadReactionState::Unread;
+        handle.push(TgEvent::NewMessage(outgoing));
+        session.poll();
+        // The chat is not open: no ack even though the row carries an unread reaction.
+        session.mark_visible_read(1, &[2]);
+        assert!(
+            handle.viewed().is_empty(),
+            "an unselected chat's unread reactions are not acked"
+        );
+        // Opening the chat arms the ack for a *visible* id; an off-screen id (not in the
+        // passed list) is never acked.
+        session.open_chat(1);
+        session.state.read_upto.insert(1, 1);
+        session.mark_visible_read(1, &[99]);
+        assert!(
+            handle.viewed().is_empty(),
+            "an off-screen id must not be acked"
+        );
+        session.mark_visible_read(1, &[2]);
+        assert_eq!(handle.viewed(), vec![(1, vec![2])]);
+    }
+    #[test]
+    fn stashed_unread_reaction_applied_on_history_insert_duplicate_kept() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        session.open_chat(1);
+        // The per-message event arrives before history (row not loaded) -> stashed.
+        handle.push(TgEvent::MessageUnreadReactions {
+            chat_id: 1,
+            message_id: 10,
+            has_unread_reactions: true,
+            unread_reaction_count: Some(1),
+        });
+        session.poll();
+        assert!(
+            !session.state.messages.contains_key(&1),
+            "the row is not yet loaded"
+        );
+        assert_eq!(session.state.early_unread_reactions.len(), 1);
+        // History arrives; its snapshot parses the row as `Clear`, but the stashed
+        // authoritative event state wins and the stash entry is removed.
+        let mut snapshot = text_message(10, 1, false, "old");
+        snapshot.unread_reaction_state = UnreadReactionState::Clear;
+        session.merge_history(1, &[snapshot]);
+        assert_eq!(
+            session.state.messages[&1][&10].unread_reaction_state,
+            UnreadReactionState::Unread,
+            "the stashed event state wins over the snapshot parse"
+        );
+        assert_eq!(session.state.early_unread_reactions.len(), 0);
+        // A duplicate snapshot for the same id does not clobber the known state.
+        let mut duplicate = text_message(10, 1, false, "old");
+        duplicate.unread_reaction_state = UnreadReactionState::Clear;
+        let added = session.merge_history(1, &[duplicate]);
+        assert_eq!(added, 0, "a duplicate snapshot adds nothing");
+        assert_eq!(
+            session.state.messages[&1][&10].unread_reaction_state,
+            UnreadReactionState::Unread,
+            "a duplicate snapshot must not clobber a known unread-reaction state"
+        );
+    }
+    #[test]
+    fn unread_reaction_forum_ack_uses_forum_topic_source() {
+        let (handle, mut session) = forum_session(-42, 7, true);
+        session.open_chat(-42);
+        let mut m = topic_text_message(5, -42, 3, true, "mine");
+        m.unread_reaction_state = UnreadReactionState::Unread;
+        session.insert_message(m);
+        session.state.read_upto.insert(-42, 1);
+        session.mark_visible_read(-42, &[5]);
+        // The reaction ack must route through the forum-topic history source, not the
+        // ordinary chat view, so per-topic read state is preserved.
+        let bodies = handle.sent_bodies_of_type("viewMessages");
+        assert_eq!(bodies.len(), 1, "exactly one viewMessages request is sent");
+        assert_eq!(
+            bodies[0]["source"]["@type"].as_str(),
+            Some("messageSourceForumTopicHistory"),
+            "forum reaction ack uses the forum-topic history source"
+        );
+        assert_eq!(bodies[0]["message_ids"].as_array().unwrap().len(), 1);
+    }
+    #[test]
+    fn unread_reaction_ack_requires_window_focus() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &handle);
+        // The outgoing row carries an unread reaction but the incoming row is already
+        // read, so only the reaction candidate could ever be acked.
+        session
+            .state
+            .messages
+            .get_mut(&5)
+            .unwrap()
+            .get_mut(&10)
+            .unwrap()
+            .unread_reaction_state = UnreadReactionState::Unread;
+        session.state.read_upto.insert(5, 100);
+        // An unfocused window never acks, even for a visible unread reaction.
+        render_chat_view_with_focus(&mut session, false);
+        assert!(
+            handle.viewed().is_empty(),
+            "an unfocused window must not ack an unread reaction"
+        );
+        // A focused window acks the visible outgoing row once.
+        render_chat_view_with_focus(&mut session, true);
+        assert_eq!(handle.viewed(), vec![(5, vec![10])]);
+        // Idle focus stays disarmed: the row is now `Acknowledging`, so a second focused
+        // frame does not re-submit it.
+        render_chat_view_with_focus(&mut session, true);
+        assert_eq!(handle.viewed().len(), 1, "no re-ack on idle focused frames");
+    }
+    #[test]
+    fn unread_reaction_placeholder_hydrates_keeps_edit_no_premature_watermark() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        session.open_chat(1);
+        // A content edit arrives for a not-yet-loaded row: the session builds a synthetic
+        // placeholder with `date == 0` so the edited content renders immediately.
+        session.apply(TgEvent::ContentUpdated {
+            chat_id: 1,
+            message_id: 10,
+            text: "edited".to_string(),
+            content_kind: ContentKind::NonText,
+            plain_text: false,
+            media: None,
+            poll: None,
+            custom_emoji: Vec::new(),
+            entities: Vec::new(),
+            speech: None,
+        });
+        let row = &session.state.messages[&1][&10];
+        assert_eq!(row.date, 0, "a placeholder has no confirmed date yet");
+        assert!(!row.is_outgoing, "a placeholder direction is unknown yet");
+        assert_eq!(row.text, "edited");
+        session.state.read_upto.insert(1, 0);
+        // A dateless placeholder never advances the inbox watermark, even though its
+        // placeholder defaults to incoming and sits above the watermark.
+        session.mark_visible_read(1, &[10]);
+        assert!(
+            handle.viewed().is_empty(),
+            "a dateless placeholder is not read-acked"
+        );
+        assert_eq!(
+            session.state.read_upto.get(&1).copied(),
+            Some(0),
+            "a dateless placeholder never moves the watermark"
+        );
+        // A confirmed snapshot (an outgoing forum-topic message) hydrates direction, date and
+        // topic without replacing the edited content.
+        let mut confirmed = topic_text_message(10, 1, 3, true, "server text");
+        confirmed.unread_reaction_state = UnreadReactionState::Unread;
+        session.insert_confirmed(confirmed);
+        let row = &session.state.messages[&1][&10];
+        assert_eq!(row.date, 100);
+        assert!(
+            row.is_outgoing,
+            "direction hydrates from the confirmed snapshot"
+        );
+        assert_eq!(
+            row.topic_id,
+            Some(3),
+            "topic hydrates from the confirmed snapshot"
+        );
+        assert_eq!(row.text, "edited", "edited content is never replaced");
+        assert_eq!(
+            row.content_kind,
+            ContentKind::NonText,
+            "the edited content kind is kept"
+        );
+        assert_eq!(
+            row.unread_reaction_state,
+            UnreadReactionState::Unread,
+            "a placeholder learns a real Unread state from the confirmation"
+        );
+        // Hydrated and now authoritative Unread: it may be reaction-only acked, still without
+        // moving the watermark (it is outgoing).
+        session.mark_visible_read(1, &[10]);
+        assert_eq!(handle.viewed(), vec![(1, vec![10])]);
+        assert_eq!(
+            session.state.read_upto.get(&1).copied(),
+            Some(0),
+            "a reaction-only ack never moves the watermark"
+        );
+    }
+    #[test]
+    fn occupied_merge_imports_unread_from_unknown_only_and_preserves_known() {
+        let fake = FakeClient::new();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        session.open_chat(1);
+        // A cached row with Unknown unread state learns a real Unread snapshot, then keeps it
+        // when a duplicate Clear snapshot arrives (a known state is never rolled back).
+        session.insert_confirmed(text_message(10, 1, false, "cached"));
+        assert_eq!(
+            session.state.messages[&1][&10].unread_reaction_state,
+            UnreadReactionState::Unknown
+        );
+        let mut unread = text_message(10, 1, false, "cached");
+        unread.unread_reaction_state = UnreadReactionState::Unread;
+        let added = session.merge_history(1, &[unread]);
+        assert_eq!(added, 0, "an occupied snapshot adds nothing");
+        assert_eq!(
+            session.state.messages[&1][&10].unread_reaction_state,
+            UnreadReactionState::Unread,
+            "Unknown learns a real Unread state"
+        );
+        let mut clear = text_message(10, 1, false, "cached");
+        clear.unread_reaction_state = UnreadReactionState::Clear;
+        session.merge_history(1, &[clear]);
+        assert_eq!(
+            session.state.messages[&1][&10].unread_reaction_state,
+            UnreadReactionState::Unread,
+            "a known Unread state is preserved"
+        );
+        // A known Acknowledging state is also preserved across a snapshot that says Clear.
+        let mut ack_msg = text_message(11, 1, false, "acting");
+        ack_msg.unread_reaction_state = UnreadReactionState::Unread;
+        session.insert_confirmed(ack_msg);
+        session.mark_visible_read(1, &[11]);
+        assert_eq!(
+            session.state.messages[&1][&11].unread_reaction_state,
+            UnreadReactionState::Acknowledging
+        );
+        let mut clear11 = text_message(11, 1, false, "acting");
+        clear11.unread_reaction_state = UnreadReactionState::Clear;
+        session.merge_history(1, &[clear11]);
+        assert_eq!(
+            session.state.messages[&1][&11].unread_reaction_state,
+            UnreadReactionState::Acknowledging,
+            "Acknowledging is never rolled back"
+        );
+    }
+    #[test]
+    fn seeded_badge_survives_missing_count_and_count_only_update_still_works() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        session.open_chat(1);
+        session
+            .state
+            .chats
+            .entry(1)
+            .or_insert_with(|| empty_chat(1))
+            .unread_reaction_count = 5;
+        session.insert_confirmed(text_message(10, 1, false, "row"));
+        // A per-message event with a missing/malformed count still clears the per-message
+        // state without fabricating a badge value: the seeded nonzero badge is preserved.
+        handle.push(TgEvent::MessageUnreadReactions {
+            chat_id: 1,
+            message_id: 10,
+            has_unread_reactions: false,
+            unread_reaction_count: None,
+        });
+        session.poll();
+        assert_eq!(
+            session.state.chats[&1].unread_reaction_count, 5,
+            "a None count leaves the existing badge untouched"
+        );
+        assert_eq!(
+            session.state.messages[&1][&10].unread_reaction_state,
+            UnreadReactionState::Clear,
+            "a valid per-message payload is still honored without a count"
+        );
+        // A valid count-only update still routes to the chat count and changes the badge.
+        handle.push(TgEvent::Chat(ChatUpdate::UnreadReactionCount {
+            chat_id: 1,
+            count: 3,
+        }));
+        session.poll();
+        assert_eq!(session.state.chats[&1].unread_reaction_count, 3);
+    }
+    #[test]
+    fn window_clear_preserves_acknowledging_and_does_not_reack() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        session.state.auth = AuthState::Ready;
+        session.open_chat(1);
+        let mut outgoing = text_message(10, 1, true, "mine");
+        outgoing.unread_reaction_state = UnreadReactionState::Unread;
+        session.insert_confirmed(outgoing);
+        session.mark_visible_read(1, &[10]);
+        assert_eq!(handle.viewed(), vec![(1, vec![10])]);
+        assert_eq!(
+            session.state.messages[&1][&10].unread_reaction_state,
+            UnreadReactionState::Acknowledging
+        );
+        // A pin jump to an unloaded message replaces the window: the Acknowledging state
+        // must survive into the bounded early map so the re-loaded row is not re-submitted.
+        session.jump_to_message(1, 500);
+        assert!(
+            !session.state.messages[&1].contains_key(&10),
+            "the window is replaced"
+        );
+        assert!(
+            session.state.early_unread_reactions.contains_key(&(1, 10)),
+            "Acknowledging is preserved across the window clear"
+        );
+        // The re-loaded window re-applies the stashed Acknowledging state.
+        let added = session.merge_history(1, &[text_message(10, 1, true, "reloaded")]);
+        assert_eq!(added, 1);
+        assert_eq!(
+            session.state.messages[&1][&10].unread_reaction_state,
+            UnreadReactionState::Acknowledging,
+            "the stashed Acknowledging state is restored on the reloaded row"
+        );
+        // The reloaded outgoing row is disarmed: no second reaction ack on the next frame.
+        session.mark_visible_read(1, &[10]);
+        assert_eq!(
+            handle.viewed().len(),
+            1,
+            "a history replacement does not re-ack"
+        );
+    }
+    #[test]
+    fn mixed_normal_and_reaction_ack_batch_dedup_and_watermark() {
+        let fake = FakeClient::new();
+        let handle = fake.clone();
+        let mut session = TelegramSession::new(Box::new(fake), &dummy_config());
+        session.open_chat(1);
+        // id 5: incoming above the watermark carrying an unread reaction (both a normal and a
+        // reaction candidate, so it must be submitted once). id 6: normal incoming only.
+        // id 7: outgoing reaction-only.
+        let mut both = text_message(5, 1, false, "both");
+        both.unread_reaction_state = UnreadReactionState::Unread;
+        session.insert_confirmed(both);
+        session.insert_confirmed(text_message(6, 1, false, "normal"));
+        let mut reaction = text_message(7, 1, true, "reaction");
+        reaction.unread_reaction_state = UnreadReactionState::Unread;
+        session.insert_confirmed(reaction);
+        session.mark_visible_read(1, &[5, 6, 7]);
+        // One deduplicated batch: normal ids first, then reaction ids not already present.
+        assert_eq!(handle.viewed(), vec![(1, vec![5, 6, 7])]);
+        // The inbox watermark advances only to the max normal incoming id (6), never to the
+        // reaction-only outgoing id (7).
+        assert_eq!(session.state.read_upto.get(&1).copied(), Some(6));
+        // The reaction candidates are disarmed; the normal-only row is untouched.
+        assert_eq!(
+            session.state.messages[&1][&5].unread_reaction_state,
+            UnreadReactionState::Acknowledging
+        );
+        assert_eq!(
+            session.state.messages[&1][&7].unread_reaction_state,
+            UnreadReactionState::Acknowledging
+        );
+        assert_eq!(
+            session.state.messages[&1][&6].unread_reaction_state,
+            UnreadReactionState::Unknown
+        );
+    }
+    #[test]
     fn history_reply_correlates_via_extra() {
         let fake = FakeClient::new();
         let handle = fake.clone();
@@ -51081,6 +52203,7 @@ mod tests {
             content_file_id: None,
             media_gate: Default::default(),
             reactions: None,
+            unread_reaction_state: UnreadReactionState::Unknown,
             poll: None,
             custom_emoji: Vec::new(),
             service_notice: None,
@@ -54379,6 +55502,26 @@ mod tests {
             },
         );
     }
+    /// Render `chat_view_ui` for one frame with an explicit window-focus flag, so a test
+    /// can prove that unread-reaction acks only happen for a focused chat view.
+    fn render_chat_view_with_focus(session: &mut TelegramSession, focused: bool) {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 800.0),
+                )),
+                focused,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    session.chat_view_ui(ui);
+                });
+            },
+        );
+    }
     #[test]
     fn sponsored_text_roster_renders_and_impresses_once() {
         let fake = FakeClient::new();
@@ -57261,6 +58404,549 @@ mod tests {
         let _ = run_chat_view(&ctx, &mut session, click_at(rect.center()));
         assert!(session.chat_settings.is_none(), "the modal closed");
         assert!(session.contact_profile.is_some(), "the profile opened");
+    }
+    /// Run one 1000x800 frame of the selected-chat pane in `mode` and return its text.
+    fn run_chat_pane(
+        ctx: &egui::Context,
+        session: &mut TelegramSession,
+        mode: ChatPaneMode,
+        events: Vec<egui::Event>,
+    ) -> String {
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 800.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| session.chat_pane_ui(ui, mode));
+            },
+        );
+        fn collect(shape: &egui::epaint::Shape, out: &mut String) {
+            match shape {
+                egui::epaint::Shape::Text(ts) if !ts.galley.job.text.is_empty() => {
+                    out.push_str(&ts.galley.job.text);
+                    out.push('\n');
+                }
+                egui::epaint::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        collect(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = String::new();
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut out);
+        }
+        out
+    }
+    fn key_press(key: egui::Key) -> Vec<egui::Event> {
+        vec![
+            egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+    const COMPACT: ChatPaneMode = ChatPaneMode {
+        compact_drawer: true,
+        narrow: false,
+    };
+    /// The header's chat identity (avatar + title) is one control that opens Chat
+    /// settings on Info (never the last-used tab), by pointer and by keyboard.
+    #[test]
+    fn chat_header_identity_opens_info_by_click_and_keyboard() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        establish_identity(&mut session, &fake);
+        seed_supergroup(&mut session, -8, 8, true);
+        session.open_chat(-8);
+        let ctx = egui::Context::default();
+        let mut text = String::new();
+        for _ in 0..3 {
+            text = run_chat_view(&ctx, &mut session, vec![]);
+        }
+        assert!(text.contains("Admin group"), "header title: {text}");
+        assert!(
+            !text.contains("Chat settings"),
+            "the collapsed header paints no settings text: {text}"
+        );
+        // The last-used tab was Moderation; the identity control still opens Info.
+        open_chat_settings(&mut session, ChatSettingsTab::Moderation);
+        session.chat_settings = None;
+        let rect = session
+            .chat_header_info_rect
+            .expect("the Info control was painted");
+        let _ = run_chat_view(&ctx, &mut session, click_at(rect.center()));
+        assert_eq!(
+            session.chat_settings,
+            Some(ChatSettingsState {
+                chat_id: -8,
+                tab: ChatSettingsTab::Info,
+            })
+        );
+        // Info identifies the chat and offers the administration route (the admin
+        // gate holds for this creator), which switches to Moderation.
+        for _ in 0..3 {
+            text = run_chat_view(&ctx, &mut session, vec![]);
+        }
+        assert!(text.contains("Chat settings"), "modal heading: {text}");
+        assert!(text.contains("Admin group - group"), "identity: {text}");
+        assert!(text.contains("Manage chat"), "admin route: {text}");
+        // Keyboard: close the modal, Tab to the Info control, press Enter.
+        session.chat_settings = None;
+        let _ = run_chat_view(&ctx, &mut session, vec![]);
+        let mut focused = false;
+        for _ in 0..12 {
+            let _ = run_chat_view(&ctx, &mut session, key_press(egui::Key::Tab));
+            let on_info = ctx
+                .memory(|m| m.focused())
+                .and_then(|id| ctx.read_response(id))
+                .is_some_and(|r| Some(r.rect) == session.chat_header_info_rect);
+            if on_info {
+                focused = true;
+                break;
+            }
+        }
+        assert!(focused, "Tab must reach the chat Info control");
+        let _ = run_chat_view(&ctx, &mut session, key_press(egui::Key::Enter));
+        assert!(session.test_chat_info_open(), "Enter opens Info");
+    }
+    /// A plain member of a private chat gets no administration route from Info, and
+    /// the Moderation tab stays gated off.
+    #[test]
+    fn chat_info_keeps_moderation_gates_for_private_chat() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let _ = run_chat_view(&ctx, &mut session, vec![]);
+        }
+        let rect = session
+            .chat_header_info_rect
+            .expect("the Info control was painted");
+        let _ = run_chat_view(&ctx, &mut session, click_at(rect.center()));
+        assert!(session.test_chat_info_open());
+        let mut text = String::new();
+        for _ in 0..3 {
+            text = run_chat_view(&ctx, &mut session, vec![]);
+        }
+        assert!(text.contains("private chat"), "identity kind: {text}");
+        assert!(!text.contains("Manage chat"), "no admin route: {text}");
+        assert!(
+            !session
+                .chat_settings_tabs()
+                .contains(&ChatSettingsTab::Moderation)
+        );
+    }
+    /// The compact drawer replaces only the chat body: the header (with the title)
+    /// stays, no timeline/composer/drop target runs, and the header toggle closes it
+    /// through the shared cleanup so the body returns.
+    #[test]
+    fn compact_drawer_keeps_header_and_closes_from_it() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        establish_identity(&mut session, &fake);
+        seed_supergroup(&mut session, -8, 8, true);
+        session.open_chat(-8);
+        session.drawer.open = true;
+        let ctx = egui::Context::default();
+        let mut text = String::new();
+        for _ in 0..3 {
+            session.begin_chat_drop_frame();
+            text = run_chat_pane(&ctx, &mut session, COMPACT, vec![]);
+            assert!(
+                session.composer_surface.is_none(),
+                "no drop target behind the compact drawer"
+            );
+            session.finish_chat_drop_frame();
+        }
+        assert!(text.contains("Admin group"), "header title kept: {text}");
+        assert!(
+            text.contains("Local folders"),
+            "the drawer replaces the body: {text}"
+        );
+        assert!(
+            !text.contains("Message\u{2026}"),
+            "no composer behind it: {text}"
+        );
+        assert!(
+            !text.contains("Loading history"),
+            "no timeline behind it: {text}"
+        );
+        let rect = session.drawer_toggle_rect.expect("the toggle was painted");
+        let _ = run_chat_pane(&ctx, &mut session, COMPACT, click_at(rect.center()));
+        assert!(!session.drawer.open, "the header toggle closes the drawer");
+        let text = run_chat_pane(&ctx, &mut session, COMPACT, vec![]);
+        assert!(text.contains("Message\u{2026}"), "the body is back: {text}");
+    }
+    /// The compact drawer never consumes a pending composer focus: it stays pending
+    /// until the drawer is dismissed and the composer renders.
+    #[test]
+    fn compact_drawer_keeps_pending_composer_focus_for_the_composer() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        establish_identity(&mut session, &fake);
+        seed_supergroup(&mut session, -8, 8, true);
+        session.open_chat(-8);
+        session.drawer.open = true;
+        session.set_composer_focus_pending(true);
+        let ctx = egui::Context::default();
+        let _ = run_chat_pane(&ctx, &mut session, COMPACT, vec![]);
+        assert!(session.drawer.open);
+        assert!(
+            session.composer_focus_pending(),
+            "the header/drawer must not consume the pending focus"
+        );
+        session.close_drawer();
+        let text = run_chat_pane(&ctx, &mut session, COMPACT, vec![]);
+        assert!(
+            text.contains("Message\u{2026}"),
+            "the composer renders: {text}"
+        );
+        assert!(
+            !session.composer_focus_pending(),
+            "the composer consumed the pending focus"
+        );
+    }
+    /// Opening Search or Members closes a compact drawer (so the inline panel can
+    /// render); with a side-panel drawer they leave it open.
+    #[test]
+    fn search_and_members_close_only_a_compact_drawer() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        establish_identity(&mut session, &fake);
+        let chat = r#"{"@type":"chat","id":-8,"title":"Group","type":{"@type":"chatTypeBasicGroup","basic_group_id":8}}"#;
+        session.apply(super::super::parse::parse_update(chat).unwrap());
+        session.apply(TgEvent::ArchiveUpdate(chat.into()));
+        session.apply(TgEvent::ArchiveUpdate(
+            serde_json::json!({
+                "@type":"basicGroup","id":8,"is_active":true,
+                "status":{"@type":"chatMemberStatusMember"}
+            })
+            .to_string(),
+        ));
+        session.open_chat(-8);
+        assert!(session.members_scope().is_some(), "a verified member");
+        session.drawer.open = true;
+        session.toggle_chat_search(ChatPaneMode::default());
+        assert!(session.chat_search_open && session.drawer.open);
+        session.toggle_members(ChatPaneMode::default());
+        assert!(session.members_visible && session.drawer.open);
+        session.toggle_members(ChatPaneMode::default());
+        session.toggle_chat_search(ChatPaneMode::default());
+        session.toggle_chat_search(COMPACT);
+        assert!(session.chat_search_open && !session.drawer.open);
+        session.drawer.open = true;
+        session.toggle_members(COMPACT);
+        assert!(session.members_visible && !session.drawer.open);
+        // With the drawer closed the inline roster and search bar render.
+        let ctx = egui::Context::default();
+        let text = run_chat_pane(&ctx, &mut session, COMPACT, vec![]);
+        assert!(!text.contains("Local folders"), "{text}");
+    }
+    /// Run one 1000x800 frame of the selected-chat pane in `mode` and return every
+    /// painted primitive in paint order, each with its clip rect (`Shape::Vec`
+    /// flattened).
+    fn run_chat_pane_shapes(
+        ctx: &egui::Context,
+        session: &mut TelegramSession,
+        mode: ChatPaneMode,
+    ) -> Vec<(egui::Rect, egui::epaint::Shape)> {
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 800.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| session.chat_pane_ui(ui, mode));
+            },
+        );
+        fn flatten(
+            clip: egui::Rect,
+            shape: &egui::epaint::Shape,
+            out: &mut Vec<(egui::Rect, egui::epaint::Shape)>,
+        ) {
+            match shape {
+                egui::epaint::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        flatten(clip, s, out);
+                    }
+                }
+                other => out.push((clip, other.clone())),
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            flatten(clipped.clip_rect, &clipped.shape, &mut out);
+        }
+        out
+    }
+    /// The visible area of the solid `color` wallpaper fill in `shapes`, with its
+    /// paint index, if one was painted.
+    fn wallpaper_fill(
+        shapes: &[(egui::Rect, egui::epaint::Shape)],
+        color: egui::Color32,
+    ) -> Option<(usize, egui::Rect)> {
+        shapes
+            .iter()
+            .enumerate()
+            .find_map(|(i, (clip, shape))| match shape {
+                egui::epaint::Shape::Rect(r) if r.fill == color => {
+                    Some((i, r.rect.intersect(*clip)))
+                }
+                _ => None,
+            })
+    }
+    /// The chat wallpaper is a backdrop for the chat body only: no header, Back,
+    /// notice or membership text painted before it may lie under its visible area
+    /// (it would be hidden on the same layer), the body (composer) paints over it,
+    /// and the compact drawer gets no wallpaper at all.
+    #[test]
+    fn chat_wallpaper_never_covers_the_header_or_notices() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        session.note = "Saved to media.".to_string();
+        let prefs = AppearancePrefs {
+            wallpaper: Wallpaper::Solid {
+                preset: SolidPreset::Emerald,
+            },
+            ..Default::default()
+        };
+        let slot = session.slot.clone();
+        session.set_appearance(Arc::new(prefs), &slot);
+        let color = SolidPreset::Emerald.color(&session.palette);
+        let mode = ChatPaneMode {
+            compact_drawer: true,
+            narrow: true,
+        };
+        let ctx = egui::Context::default();
+        let mut shapes = Vec::new();
+        for _ in 0..3 {
+            shapes = run_chat_pane_shapes(&ctx, &mut session, mode);
+        }
+        let (index, area) = wallpaper_fill(&shapes, color).expect("the wallpaper was painted");
+        assert!(
+            area.height() > 200.0 && area.width() > 500.0,
+            "the wallpaper fills the chat body: {area:?}"
+        );
+        let text_of = |shape: &egui::epaint::Shape| match shape {
+            egui::epaint::Shape::Text(ts) if !ts.galley.job.text.is_empty() => {
+                Some(ts.galley.job.text.clone())
+            }
+            _ => None,
+        };
+        let mut before = Vec::new();
+        for (clip, shape) in &shapes[..index] {
+            let Some(text) = text_of(shape) else {
+                continue;
+            };
+            let visible = shape.visual_bounding_rect().intersect(*clip);
+            assert!(
+                !visible.intersects(area),
+                "{text:?} at {visible:?} is painted under the wallpaper {area:?}"
+            );
+            before.push(text);
+        }
+        for expected in [BACK_TO_CHATS, "Alex", "Saved to media."] {
+            assert!(
+                before.iter().any(|t| t.contains(expected)),
+                "{expected:?} is painted before (above) the backdrop: {before:?}"
+            );
+        }
+        assert!(
+            shapes[index + 1..].iter().any(|(_, shape)| {
+                text_of(shape).is_some_and(|t| t.contains("Message\u{2026}"))
+                    && area.intersects(shape.visual_bounding_rect())
+            }),
+            "the composer paints over the backdrop"
+        );
+        // The per-chat override still wins over the global wallpaper.
+        let mut prefs = (*session.appearance).clone();
+        prefs.set_chat_wallpaper(
+            &slot,
+            "5",
+            Some(Wallpaper::Solid {
+                preset: SolidPreset::Sand,
+            }),
+        );
+        session.set_appearance(Arc::new(prefs), &slot);
+        let shapes = run_chat_pane_shapes(&ctx, &mut session, mode);
+        let sand = SolidPreset::Sand.color(&session.palette);
+        assert!(
+            wallpaper_fill(&shapes, sand).is_some(),
+            "per-chat wallpaper"
+        );
+        assert!(
+            wallpaper_fill(&shapes, color).is_none(),
+            "not the global one"
+        );
+        // The compact drawer replaces the body and gets no wallpaper.
+        session.drawer.open = true;
+        let shapes = run_chat_pane_shapes(&ctx, &mut session, mode);
+        assert!(
+            wallpaper_fill(&shapes, sand).is_none(),
+            "no drawer wallpaper"
+        );
+    }
+    /// A narrow Back click ends the chat pane in the same frame: the old chat's
+    /// composer drop target is never registered and no timeline/read work runs for
+    /// it; the unavailable fallback stops after its header too.
+    #[test]
+    fn narrow_back_stops_the_old_chat_body_in_the_same_frame() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        let mode = ChatPaneMode {
+            compact_drawer: true,
+            narrow: true,
+        };
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            session.begin_chat_drop_frame();
+            let _ = run_chat_pane(&ctx, &mut session, mode, vec![]);
+            assert_eq!(session.composer_surface_chat, Some(5), "drop target set");
+            session.finish_chat_drop_frame();
+        }
+        // A fresh unread incoming message would be read-acked by a body frame.
+        session.apply(TgEvent::NewMessage(text_message(12, 5, false, "fresh")));
+        fake.viewed.borrow_mut().clear();
+        let back = session.chat_header_back_rect.expect("Back was painted");
+        session.begin_chat_drop_frame();
+        let text = run_chat_pane(&ctx, &mut session, mode, click_at(back.center()));
+        assert_eq!(session.selected_chat, None, "Back closes the chat");
+        assert!(
+            session.composer_surface.is_none() && session.composer_surface_chat.is_none(),
+            "no drop target for the closed chat"
+        );
+        assert!(
+            fake.viewed().is_empty(),
+            "no read work: {:?}",
+            fake.viewed()
+        );
+        assert!(!text.contains("Message\u{2026}"), "no composer: {text}");
+        session.finish_chat_drop_frame();
+        // Control: the same message is acked by an ordinary body frame, so the empty
+        // ack list above really means the body did not run.
+        session.open_chat(5);
+        for _ in 0..3 {
+            let _ = run_chat_pane(&ctx, &mut session, mode, vec![]);
+        }
+        assert!(
+            fake.viewed()
+                .iter()
+                .any(|(chat, ids)| *chat == 5 && ids.contains(&12)),
+            "a body frame acks the fresh message: {:?}",
+            fake.viewed()
+        );
+        session.close_selected_chat();
+        // The unavailable fallback stops after its header as well.
+        session.selected_chat = Some(424_242);
+        let _ = run_chat_pane(&ctx, &mut session, mode, vec![]);
+        let back = session.chat_header_back_rect.expect("Back was painted");
+        let text = run_chat_pane(&ctx, &mut session, mode, click_at(back.center()));
+        assert_eq!(session.selected_chat, None, "Back closes the chat");
+        assert!(
+            !text.contains("This chat type is not available in the preview."),
+            "no stale fallback body: {text}"
+        );
+    }
+    /// A selected chat that is unavailable shows a clean fallback: no identity or
+    /// gated actions, Back when narrow, and a drawer that can still be closed.
+    #[test]
+    fn unavailable_chat_fallback_has_no_actions_and_closeable_drawer() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        establish_identity(&mut session, &fake);
+        session.selected_chat = Some(424_242);
+        session.drawer.open = true;
+        let mode = ChatPaneMode {
+            compact_drawer: true,
+            narrow: true,
+        };
+        let ctx = egui::Context::default();
+        let mut text = String::new();
+        for _ in 0..2 {
+            text = run_chat_pane(&ctx, &mut session, mode, vec![]);
+        }
+        assert!(text.contains("Local folders"), "the drawer shows: {text}");
+        assert!(text.contains(BACK_TO_CHATS), "narrow Back: {text}");
+        assert!(
+            !text.contains(crate::ui::toolbar::glyph::MORE)
+                && !text.contains(crate::ui::toolbar::glyph::SEARCH),
+            "no gated actions: {text}"
+        );
+        let rect = session.drawer_toggle_rect.expect("the toggle was painted");
+        let _ = run_chat_pane(&ctx, &mut session, mode, click_at(rect.center()));
+        assert!(!session.drawer.open, "the drawer closes");
+        let text = run_chat_pane(&ctx, &mut session, mode, vec![]);
+        assert!(
+            text.contains("This chat type is not available in the preview."),
+            "{text}"
+        );
+        let back = session.chat_header_back_rect.expect("Back was painted");
+        let _ = run_chat_pane(&ctx, &mut session, mode, click_at(back.center()));
+        assert_eq!(session.selected_chat, None, "Back closes the chat");
+        // No chat: the empty state keeps the drawer toggle reachable.
+        session.drawer.open = true;
+        let text = run_chat_pane(&ctx, &mut session, mode, vec![]);
+        assert!(text.contains("Local folders"), "the drawer shows: {text}");
+        let rect = session.drawer_toggle_rect.expect("the toggle was painted");
+        let _ = run_chat_pane(&ctx, &mut session, mode, click_at(rect.center()));
+        assert!(
+            !session.drawer.open,
+            "the empty-state toggle closes the drawer"
+        );
+    }
+    /// A healthy connected account paints no permanent status text; a real
+    /// operation note shows locally and can be dismissed.
+    #[test]
+    fn status_notices_show_only_real_notices() {
+        let fake = FakeClient::new();
+        let mut session =
+            TelegramSession::new(Box::new(fake.clone()), &config_in(&temp_session_dir()));
+        setup_regular_private(&mut session, &fake);
+        session.state.connection = ConnectionState::Ready;
+        let ctx = egui::Context::default();
+        let text = run_chat_view(&ctx, &mut session, vec![]);
+        assert!(
+            !text.contains("Telegram:") && !text.contains("Connected"),
+            "no permanent status: {text}"
+        );
+        session.state.connection = ConnectionState::WaitingForNetwork;
+        let text = run_chat_view(&ctx, &mut session, vec![]);
+        assert!(text.contains("Telegram: waiting for network"), "{text}");
+        session.note = "Saved to media.".to_string();
+        let text = run_chat_view(&ctx, &mut session, vec![]);
+        assert!(text.contains("Saved to media."), "{text}");
     }
     /// An admin supergroup paints no invite / join-request / slow-mode panels inline
     /// (their per-frame syncing still runs), and the Moderation tab paints them.
@@ -64844,6 +66530,7 @@ mod tests {
             content_file_id: None,
             media_gate: Default::default(),
             reactions: None,
+            unread_reaction_state: UnreadReactionState::Unknown,
             poll: None,
             custom_emoji: Vec::new(),
             service_notice: None,

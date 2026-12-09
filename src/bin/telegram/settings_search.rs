@@ -11,8 +11,9 @@
 //! * a tokenized, case-insensitive [`search`] that returns ranked matches
 //!   (title prefix > title substring > section/keyword), or every entry in
 //!   canonical section order for an empty query;
-//! * [`SettingsNav`] with [`show_sidebar`](SettingsNav::show_sidebar) for the
-//!   left-hand search + section list, plus [`entry_visible`](SettingsNav::entry_visible)
+//! * [`SettingsNav`] with [`search_field`](SettingsNav::search_field),
+//!   [`section_list`](SettingsNav::section_list) (wide sidebar) and
+//!   [`section_picker`](SettingsNav::section_picker) (compact drop-down), plus [`entry_visible`](SettingsNav::entry_visible)
 //!   and [`section_matches`](SettingsNav::section_matches) so the host can hide
 //!   rows/sections that do not match the current query.
 //!
@@ -753,6 +754,15 @@ pub fn search(query: &str) -> Vec<&'static SettingEntry> {
     scored.into_iter().map(|(_, _, entry)| entry).collect()
 }
 
+/// What [`SettingsNav::section_list`] drew this frame.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct SectionListOutput {
+    /// The section row clicked this frame, if any ("All" is reported as `None`).
+    pub clicked: Option<SettingsSection>,
+    /// Screen rect of every row drawn, "All" first, in draw order.
+    pub rows: Vec<egui::Rect>,
+}
+
 /// Caller-owned navigation state for the settings sidebar.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SettingsNav {
@@ -828,45 +838,89 @@ impl SettingsNav {
             .count()
     }
 
-    /// Render the settings sidebar: a search box followed by the section list with
-    /// per-section match counts.
-    ///
-    /// The host owns the panel wrapping this `ui`. Returns `Some(section)` when a
-    /// section row was clicked this frame; clicking "All" is reflected by setting
-    /// [`selected_section`](Self::selected_section) back to `None` (and yields
-    /// `None` here). Selecting a section never applies anything — the host merely
-    /// reads [`SettingsNav`] to choose which section body to render.
-    pub fn show_sidebar(ui: &mut egui::Ui, nav: &mut SettingsNav) -> Option<SettingsSection> {
-        let mut clicked: Option<SettingsSection> = None;
+    /// Label for the "All" entry, with the number of entries matching the query.
+    #[must_use]
+    pub fn all_label(&self) -> String {
+        format!("All ({})", self.total_count())
+    }
 
+    /// Label for `section`, with the number of its entries matching the query.
+    #[must_use]
+    pub fn section_label(&self, section: SettingsSection) -> String {
+        format!("{} ({})", section.label(), self.section_count(section))
+    }
+
+    /// Label for the current selection ("All" or the selected section), with its count.
+    #[must_use]
+    pub fn selection_label(&self) -> String {
+        match self.selected_section {
+            Some(section) => self.section_label(section),
+            None => self.all_label(),
+        }
+    }
+
+    /// Render the settings search box bound to [`query`](Self::query).
+    ///
+    /// The field takes exactly the width the `ui` has left: egui subtracts the frame
+    /// margin from the available width, so the outer rect never spills past the
+    /// host's allocation. The id is global so focus survives a layout switch.
+    pub fn search_field(ui: &mut egui::Ui, nav: &mut SettingsNav) -> egui::Response {
         ui.add(
             egui::TextEdit::singleline(&mut nav.query)
-                .desired_width(ui.available_width())
-                .hint_text("Search settings…"),
-        );
-        ui.separator();
+                .id(egui::Id::new("settings-search"))
+                .desired_width(f32::INFINITY)
+                .hint_text("Search settings..."),
+        )
+    }
 
-        // "All" row, always available, clears any section filter.
-        let all_count = nav.total_count();
-        let all_selected = nav.selected_section.is_none();
-        if ui
-            .selectable_label(all_selected, format!("All ({all_count})"))
-            .clicked()
-        {
-            nav.selected_section = None;
-        }
-
-        for section in nav.visible_sections() {
-            let count = nav.section_count(section);
-            let selected = nav.selected_section == Some(section);
-            let label = format!("{} ({count})", section.label());
-            if ui.selectable_label(selected, label).clicked() {
-                nav.selected_section = Some(section);
-                clicked = Some(section);
+    /// Render the vertical section list: an "All" row followed by every section that
+    /// matches the query, each with its match count, one full-width row per line.
+    ///
+    /// Clicking "All" sets [`selected_section`](Self::selected_section) back to
+    /// `None`; clicking a section selects it and reports it in
+    /// [`SectionListOutput::clicked`]. Selecting a section never applies anything.
+    pub fn section_list(ui: &mut egui::Ui, nav: &mut SettingsNav) -> SectionListOutput {
+        let mut out = SectionListOutput::default();
+        ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+            let all = ui.selectable_label(nav.selected_section.is_none(), nav.all_label());
+            if all.clicked() {
+                nav.selected_section = None;
             }
-        }
+            out.rows.push(all.rect);
+            for section in nav.visible_sections() {
+                let selected = nav.selected_section == Some(section);
+                let row = ui.selectable_label(selected, nav.section_label(section));
+                if row.clicked() {
+                    nav.selected_section = Some(section);
+                    out.clicked = Some(section);
+                }
+                out.rows.push(row.rect);
+            }
+        });
+        out
+    }
 
-        clicked
+    /// Render a compact drop-down picker ("All" or one section, with counts) that
+    /// fills the available width. Used instead of [`section_list`](Self::section_list)
+    /// when the dialog is too narrow for a sidebar.
+    pub fn section_picker(ui: &mut egui::Ui, nav: &mut SettingsNav) -> egui::Response {
+        let width = ui.available_width();
+        let all_label = nav.all_label();
+        let labels: Vec<(SettingsSection, String)> = nav
+            .visible_sections()
+            .into_iter()
+            .map(|section| (section, nav.section_label(section)))
+            .collect();
+        egui::ComboBox::from_id_salt("settings-section-picker")
+            .width(width)
+            .selected_text(nav.selection_label())
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut nav.selected_section, None, all_label);
+                for (section, label) in labels {
+                    ui.selectable_value(&mut nav.selected_section, Some(section), label);
+                }
+            })
+            .response
     }
 
     /// Total entries matching the query across all sections (for the "All" badge).
@@ -998,15 +1052,66 @@ mod tests {
     }
 
     #[test]
-    fn show_sidebar_smoke_runs_without_panicking() {
+    fn sidebar_helpers_stack_vertically_inside_a_narrow_column() {
+        // Even when the host ui is horizontal (the 0.1.2 bug), a top-down child
+        // column must yield a search field above a vertical list of rows, all
+        // inside the column.
+        let column = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(200.0, 400.0));
         let ctx = egui::Context::default();
+        let mut search = egui::Rect::NOTHING;
+        let mut list = SectionListOutput::default();
+        let mut picker = egui::Rect::NOTHING;
+        let mut nav = SettingsNav::new();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let mut nav = SettingsNav::new();
-                nav.query = "proxy".to_string();
-                let _ = SettingsNav::show_sidebar(ui, &mut nav);
+                ui.horizontal(|ui| {
+                    let mut col = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(column)
+                            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                    );
+                    search = SettingsNav::search_field(&mut col, &mut nav).rect;
+                    list = SettingsNav::section_list(&mut col, &mut nav);
+                    picker = SettingsNav::section_picker(&mut col, &mut nav).rect;
+                });
             });
         });
+        assert!(column.contains_rect(search), "search {search:?} spills out");
+        assert!(
+            search.width() > column.width() - 2.0,
+            "search {search:?} must fill the column"
+        );
+        assert_eq!(list.rows.len(), SettingsSection::ALL.len() + 1);
+        let mut prev_bottom = search.bottom();
+        for row in &list.rows {
+            assert!(column.contains_rect(*row), "row {row:?} spills out");
+            assert!(row.top() >= prev_bottom - 0.5, "rows must stack vertically");
+            assert!(
+                (row.left() - column.left()).abs() < 0.5,
+                "rows left-aligned"
+            );
+            assert!(row.width() > column.width() - 2.0, "rows are full width");
+            prev_bottom = row.bottom();
+        }
+        assert!(column.contains_rect(picker), "picker {picker:?} spills out");
+        assert!(list.clicked.is_none());
+    }
+
+    #[test]
+    fn labels_carry_query_counts_and_selection() {
+        let mut nav = SettingsNav::new();
+        assert_eq!(nav.all_label(), format!("All ({})", ENTRIES.len()));
+        assert_eq!(nav.selection_label(), nav.all_label());
+        nav.query = "proxy".to_string();
+        let proxy_count = ENTRIES
+            .iter()
+            .filter(|e| e.section == SettingsSection::ProxyAndNetwork && nav.query_matches(e))
+            .count();
+        nav.selected_section = Some(SettingsSection::ProxyAndNetwork);
+        assert_eq!(
+            nav.selection_label(),
+            format!("Proxy & network ({proxy_count})")
+        );
     }
 
     #[test]

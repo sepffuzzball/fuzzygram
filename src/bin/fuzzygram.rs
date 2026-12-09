@@ -40,7 +40,9 @@ use telegram::privacy_prefs::{
     FilterAction, FilterRule, FilterScope, KeywordAlert, MAX_FILTERS, MAX_KEYWORD_ALERTS,
     MAX_PATTERN_CHARS, NotificationRedaction, PrivacyPrefs,
 };
-use telegram::session::{AvatarTarget, PackCopyTarget, TelegramSession, avatar_color, initials};
+use telegram::session::{
+    AvatarTarget, ChatPaneMode, PackCopyTarget, TelegramSession, avatar_color, initials,
+};
 use telegram::settings_presets::{self, PresetsUi, SettingsSnapshot};
 use telegram::settings_search::{SettingsNav, SettingsSection};
 use telegram::shortcuts::{self, ShortcutAction};
@@ -67,6 +69,29 @@ const LOCAL_ONLY_NOTE: &str = "Local metadata only — no Telegram connection, n
 /// The radius (px) of the round active-account avatar button. 18 px fits the 64 px
 /// rail content width (68 px rail minus the 2 px inner margin on each side).
 const ACCOUNT_AVATAR_RADIUS: f32 = 18.0;
+
+/// Below this window width the single-pane narrow layout is used (no rail or list
+/// side panel).
+const NARROW_WIDTH: f32 = 720.0;
+/// From this window width the media drawer gets a side panel; below it an open
+/// drawer replaces the chat body (the compact drawer).
+const DRAWER_SIDEBAR_MIN_WIDTH: f32 = 900.0;
+/// The minimum width of a resizable side panel (chat list or media drawer).
+const SIDEBAR_MIN_WIDTH: f32 = 200.0;
+/// The chat view width the wide dual-sidebar layout (chat list + drawer) keeps free.
+const CENTER_TARGET_WIDTH: f32 = 360.0;
+
+/// The chat-list cap in the wide dual-sidebar layout: the window minus the rail, the
+/// target center width and the drawer's minimum, never below the panel minimum.
+fn dual_sidebar_list_cap(window_width: f32, rail_width: f32) -> f32 {
+    (window_width - rail_width - CENTER_TARGET_WIDTH - SIDEBAR_MIN_WIDTH).max(SIDEBAR_MIN_WIDTH)
+}
+
+/// The drawer cap in the wide dual-sidebar layout, measured against the width the
+/// rail and chat list actually left, so the center keeps its target width.
+fn dual_sidebar_drawer_cap(available_width: f32) -> f32 {
+    (available_width - CENTER_TARGET_WIDTH).max(SIDEBAR_MIN_WIDTH)
+}
 
 /// One entry in the active-account avatar popup menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1648,6 +1673,88 @@ struct AlertEditorUi {
     draft_case_sensitive: bool,
 }
 
+/// Gap kept between the global settings dialog's frame and every window edge.
+const SETTINGS_EDGE: f32 = 16.0;
+/// Largest outer size of the global settings dialog on big screens.
+const SETTINGS_MAX_SIZE: egui::Vec2 = egui::vec2(1040.0, 820.0);
+/// Smallest usable inner size of the dialog on tiny windows.
+const SETTINGS_MIN_INNER: egui::Vec2 = egui::vec2(240.0, 200.0);
+/// Width bounds of the wide-layout section sidebar.
+const SETTINGS_NAV_MIN_W: f32 = 180.0;
+const SETTINGS_NAV_MAX_W: f32 = 220.0;
+/// Gutter between the sidebar and the content column; the divider sits in its middle.
+const SETTINGS_GUTTER: f32 = 17.0;
+/// Narrowest content column the wide layout may produce. Below
+/// `NAV_MIN + GUTTER + CONTENT_MIN` the dialog switches to the compact single column.
+const SETTINGS_CONTENT_MIN_W: f32 = 380.0;
+/// Height egui's default horizontal [`egui::Separator`] allocates.
+const SETTINGS_SEPARATOR_H: f32 = 6.0;
+
+/// Child `Ui` confined to `rect` with an explicit top-down, left-aligned layout, so
+/// it never inherits a parent's horizontal direction, and clipped to its rect.
+fn settings_column(ui: &mut egui::Ui, id_salt: &'static str, rect: egui::Rect) -> egui::Ui {
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(id_salt)
+            .max_rect(rect)
+            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+    );
+    child.set_clip_rect(rect.intersect(ui.clip_rect()));
+    child
+}
+
+/// A single-line settings path field as wide as the `ui`'s real available width,
+/// less the field's own horizontal margins, so it never pushes past its column.
+fn settings_path_field(ui: &mut egui::Ui, text: &mut String, hint: &str) -> egui::Response {
+    let margin = egui::Margin::symmetric(4, 2);
+    let width = (ui.available_width() - margin.sum().x).max(0.0);
+    ui.add(
+        egui::TextEdit::singleline(text)
+            .margin(margin)
+            .desired_width(width)
+            .hint_text(hint),
+    )
+}
+
+/// Geometry and real scroll outputs of the global settings modal's last frame.
+#[cfg(test)]
+struct SettingsLayoutProbe {
+    /// The window's content rect the dialog was sized against.
+    screen: egui::Rect,
+    /// Outer rect of the modal frame.
+    modal: egui::Rect,
+    /// Rect reserved between the heading and the Done footer.
+    body_area: egui::Rect,
+    /// Whether the single-column compact layout was used.
+    compact: bool,
+    search: egui::Rect,
+    /// Wide layout: every sidebar row ("All" first).
+    nav_rows: Vec<egui::Rect>,
+    /// Compact layout: the section picker.
+    picker: Option<egui::Rect>,
+    /// Wide layout: the sidebar column.
+    nav_column: Option<egui::Rect>,
+    content_column: egui::Rect,
+    nav_scroll: Option<egui::scroll_area::ScrollAreaOutput<()>>,
+    body_scroll: egui::scroll_area::ScrollAreaOutput<()>,
+    done: egui::Rect,
+}
+
+/// Drop the inner value of a real [`egui::scroll_area::ScrollAreaOutput`], keeping
+/// its id, state and geometry for test assertions.
+#[cfg(test)]
+fn strip_scroll_output<R>(
+    output: egui::scroll_area::ScrollAreaOutput<R>,
+) -> egui::scroll_area::ScrollAreaOutput<()> {
+    egui::scroll_area::ScrollAreaOutput {
+        inner: (),
+        id: output.id,
+        state: output.state,
+        content_size: output.content_size,
+        inner_rect: output.inner_rect,
+    }
+}
+
 struct TelegramApp {
     /// The shared multi-client transport. `None` only in the fatal startup error
     /// state (where no session can exist) or in hermetic tests.
@@ -1799,18 +1906,20 @@ struct TelegramApp {
     /// Geometry of the Settings "Check now" button, captured for tests.
     #[cfg(test)]
     update_check_now_rect: Option<egui::Rect>,
-    /// Scroll output of the settings-modal nav ScrollArea, captured for tests.
+    /// Geometry and scroll outputs of the global settings modal's last frame,
+    /// captured for tests.
     #[cfg(test)]
-    settings_nav_scroll: Option<egui::scroll_area::ScrollAreaOutput<()>>,
-    /// Scroll output of the settings-modal body ScrollArea, captured for tests.
+    settings_layout: Option<SettingsLayoutProbe>,
+    /// Named widget rects (and the clip they were painted under) recorded by the
+    /// settings rows this frame, captured for tests.
     #[cfg(test)]
-    settings_body_scroll: Option<egui::scroll_area::ScrollAreaOutput<()>>,
+    settings_row_rects: Vec<(&'static str, egui::Rect, egui::Rect)>,
     /// Geometry of the active-account avatar button drawn this frame, captured for
     /// tests so a click can be simulated and placement can be asserted.
     #[cfg(test)]
     last_account_avatar_rect: Option<egui::Rect>,
     /// Whether the avatar button this frame was drawn in the left rail (true) or
-    /// in the toolbar (false).
+    /// in the central pane's local list/auth controls (false).
     #[cfg(test)]
     last_account_avatar_in_rail: bool,
     /// Inner rect of the `tg_rail` panel on the last frame it was drawn, captured
@@ -1818,6 +1927,10 @@ struct TelegramApp {
     /// panel bottom.
     #[cfg(test)]
     last_rail_inner_rect: Option<egui::Rect>,
+    /// Rect of the central panel on the last frame it was drawn, captured so tests can
+    /// assert the center keeps its width next to both side panels.
+    #[cfg(test)]
+    last_central_rect: Option<egui::Rect>,
     /// Rect of the Settings > Accounts "Remove this account" button on the last frame
     /// it was drawn (None when hidden), captured so tests can assert the gating and
     /// simulate a click.
@@ -2125,15 +2238,17 @@ impl TelegramApp {
                     #[cfg(test)]
                     update_check_now_rect: None,
                     #[cfg(test)]
-                    settings_nav_scroll: None,
+                    settings_layout: None,
                     #[cfg(test)]
-                    settings_body_scroll: None,
+                    settings_row_rects: Vec::new(),
                     #[cfg(test)]
                     last_account_avatar_rect: None,
                     #[cfg(test)]
                     last_account_avatar_in_rail: false,
                     #[cfg(test)]
                     last_rail_inner_rect: None,
+                    #[cfg(test)]
+                    last_central_rect: None,
                     #[cfg(test)]
                     last_account_remove_rect: None,
                     base_config: config,
@@ -2260,15 +2375,17 @@ impl TelegramApp {
             #[cfg(test)]
             update_check_now_rect: None,
             #[cfg(test)]
-            settings_nav_scroll: None,
+            settings_layout: None,
             #[cfg(test)]
-            settings_body_scroll: None,
+            settings_row_rects: Vec::new(),
             #[cfg(test)]
             last_account_avatar_rect: None,
             #[cfg(test)]
             last_account_avatar_in_rail: false,
             #[cfg(test)]
             last_rail_inner_rect: None,
+            #[cfg(test)]
+            last_central_rect: None,
             #[cfg(test)]
             last_account_remove_rect: None,
             base_config: config.clone(),
@@ -2931,7 +3048,22 @@ impl TelegramApp {
                 .selectable_label(id == self.registry.active(), self.account_switcher_text(id))
                 .clicked(),
             AccountMenuEntry::AddAccount => ui.button("Add account").clicked(),
-            AccountMenuEntry::Settings => ui.button("Settings").clicked(),
+            // The app's only Settings entry point: the gear glyph and its label, both
+            // opening the modal (the former duplicate toolbar gear is gone).
+            AccountMenuEntry::Settings => {
+                ui.horizontal(|ui| {
+                    let icon = ui::toolbar::icon_button(
+                        ui,
+                        ui::toolbar::Icon::Settings,
+                        "Settings",
+                        true,
+                        self.settings_open,
+                    );
+                    let text = ui.button("Settings");
+                    icon.clicked() || text.clicked()
+                })
+                .inner
+            }
         };
         if clicked {
             self.account_menu_dispatch(entry, ui.ctx());
@@ -3201,15 +3333,17 @@ impl TelegramApp {
             #[cfg(test)]
             update_check_now_rect: None,
             #[cfg(test)]
-            settings_nav_scroll: None,
+            settings_layout: None,
             #[cfg(test)]
-            settings_body_scroll: None,
+            settings_row_rects: Vec::new(),
             #[cfg(test)]
             last_account_avatar_rect: None,
             #[cfg(test)]
             last_account_avatar_in_rail: false,
             #[cfg(test)]
             last_rail_inner_rect: None,
+            #[cfg(test)]
+            last_central_rect: None,
             #[cfg(test)]
             last_account_remove_rect: None,
             base_config,
@@ -3225,6 +3359,8 @@ impl TelegramApp {
         if !self.settings_open {
             return;
         }
+        #[cfg(test)]
+        self.settings_row_rects.clear();
         let previous_theme = self.theme;
         let previous_scale = self.scale;
         let theme_ids = self.theme_ids();
@@ -3232,79 +3368,129 @@ impl TelegramApp {
         // because `begin_logout` needs `&mut self` after the session borrow ends.
         let mut logout_slot: Option<u32> = None;
         let mut close = false;
-        // Size the modal from the window so every section fits: ~90% of the content
-        // area, capped for very large screens, with a floor for small windows.
+        // Size the dialog so its frame keeps SETTINGS_EDGE clear of every window
+        // edge: the outer size is the window minus the edges (capped on big
+        // screens), and the content gets that minus the popup frame's chrome.
         let screen = ctx.content_rect();
-        let modal_w = (screen.width() * 0.9).clamp(360.0, 1280.0);
-        let modal_h = (screen.height() * 0.85).clamp(320.0, 960.0);
+        let style = ctx.style();
+        let chrome = style.spacing.menu_margin.sum()
+            + egui::Vec2::splat(2.0 * style.visuals.window_stroke().width);
+        let outer = (screen.size() - egui::Vec2::splat(2.0 * SETTINGS_EDGE)).min(SETTINGS_MAX_SIZE);
+        let inner = (outer - chrome).max(SETTINGS_MIN_INNER);
         let modal = egui::Modal::new(egui::Id::new("telegram-settings")).show(ctx, |ui| {
-            ui.set_width(modal_w);
+            ui.set_width(inner.x);
+            // Fixed header.
+            let top = ui.cursor().top();
             ui.heading("Settings");
             ui.separator();
-            // Leave room for the heading and the Done row.
-            let body_h = (modal_h - 90.0).max(200.0);
-            ui.horizontal(|ui| {
-                // The columns are sized explicitly (`allocate_ui`) because a
-                // `set_height` before a ScrollArea pins the cursor and leaves the
-                // scroll viewport no room.
-                // Left: searchable sidebar, scrolling independently.
-                ui.allocate_ui(
-                    egui::vec2((modal_w * 0.24).clamp(160.0, 260.0), body_h),
-                    |ui| {
-                        // The sidebar owns the query + section selection; any row
-                        // click is reflected directly in `settings_nav`.
-                        let nav = egui::ScrollArea::vertical()
-                            .id_salt("settings-nav")
-                            .max_height(body_h)
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                let _ = SettingsNav::show_sidebar(ui, &mut self.settings_nav);
-                            });
-                        #[cfg(test)]
-                        {
-                            self.settings_nav_scroll = Some(egui::scroll_area::ScrollAreaOutput {
-                                inner: (),
-                                id: nav.id,
-                                state: nav.state,
-                                content_size: nav.content_size,
-                                inner_rect: nav.inner_rect,
-                            });
-                        }
-                        let _ = nav;
-                    },
+            let header_h = ui.cursor().top() - top;
+            // Fixed footer: gap, separator, gap, Done button.
+            let item_gap = ui.spacing().item_spacing.y;
+            let button_h = ui.spacing().interact_size.y.max(
+                ui.text_style_height(&egui::TextStyle::Button)
+                    + 2.0 * ui.spacing().button_padding.y,
+            );
+            let footer_h = 2.0 * item_gap + SETTINGS_SEPARATOR_H + button_h;
+            let body_h = (inner.y - header_h - footer_h).max(120.0);
+            // Reserve the body once; the columns below are explicit, disjoint child
+            // rects inside it, each with its own top-down layout and scroll scope.
+            let (body_area, _) =
+                ui.allocate_exact_size(egui::vec2(inner.x, body_h), egui::Sense::hover());
+            let compact = inner.x < SETTINGS_NAV_MIN_W + SETTINGS_GUTTER + SETTINGS_CONTENT_MIN_W;
+            let (search, nav_rows, picker, nav_column, content_column, nav_scroll, body_scroll);
+            if compact {
+                // One column: search and a section picker above the scrolling body.
+                let mut col = settings_column(ui, "settings-compact-column", body_area);
+                search = SettingsNav::search_field(&mut col, &mut self.settings_nav).rect;
+                picker = Some(SettingsNav::section_picker(&mut col, &mut self.settings_nav).rect);
+                col.separator();
+                nav_rows = Vec::new();
+                nav_column = None;
+                content_column = body_area;
+                nav_scroll = None;
+                body_scroll = egui::ScrollArea::vertical()
+                    .id_salt("settings-body")
+                    .max_height(col.available_height())
+                    .auto_shrink([false, false])
+                    .show(&mut col, |ui| {
+                        self.settings_rows_ui(ui, &theme_ids, &mut logout_slot);
+                    });
+            } else {
+                // Two columns: sidebar | gutter with divider | content.
+                let nav_w = (inner.x * 0.24).clamp(SETTINGS_NAV_MIN_W, SETTINGS_NAV_MAX_W);
+                let nav_rect =
+                    egui::Rect::from_min_size(body_area.min, egui::vec2(nav_w, body_area.height()));
+                let content_rect = egui::Rect::from_min_max(
+                    egui::pos2(nav_rect.right() + SETTINGS_GUTTER, body_area.top()),
+                    body_area.max,
                 );
-                ui.separator();
-                // Right: sectioned rows, gated by `entry_visible`, filling the
-                // remaining width and scrolling independently.
-                ui.with_layout(
-                    egui::Layout::top_down_justified(egui::Align::Center),
-                    |ui| {
-                        let body = egui::ScrollArea::vertical()
-                            .id_salt("settings-body")
-                            .max_height(body_h)
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                self.settings_rows_ui(ui, &theme_ids, &mut logout_slot);
-                            });
-                        #[cfg(test)]
-                        {
-                            self.settings_body_scroll = Some(egui::scroll_area::ScrollAreaOutput {
-                                inner: (),
-                                id: body.id,
-                                state: body.state,
-                                content_size: body.content_size,
-                                inner_rect: body.inner_rect,
-                            });
-                        }
-                        let _ = body;
-                    },
+                ui.painter().vline(
+                    nav_rect.right() + SETTINGS_GUTTER / 2.0,
+                    body_area.y_range(),
+                    ui.visuals().widgets.noninteractive.bg_stroke,
                 );
-            });
+                // Sidebar: the search stays pinned above the scrolling section list.
+                let mut nav_ui = settings_column(ui, "settings-nav-column", nav_rect);
+                search = SettingsNav::search_field(&mut nav_ui, &mut self.settings_nav).rect;
+                nav_ui.separator();
+                let list = egui::ScrollArea::vertical()
+                    .id_salt("settings-nav")
+                    .max_height(nav_ui.available_height())
+                    .auto_shrink([false, false])
+                    .show(&mut nav_ui, |ui| {
+                        SettingsNav::section_list(ui, &mut self.settings_nav)
+                    });
+                nav_rows = list.inner.rows.clone();
+                nav_scroll = Some(list);
+                picker = None;
+                nav_column = Some(nav_rect);
+                content_column = content_rect;
+                let mut body_ui = settings_column(ui, "settings-body-column", content_rect);
+                body_scroll = egui::ScrollArea::vertical()
+                    .id_salt("settings-body")
+                    .max_height(body_ui.available_height())
+                    .auto_shrink([false, false])
+                    .show(&mut body_ui, |ui| {
+                        self.settings_rows_ui(ui, &theme_ids, &mut logout_slot);
+                    });
+            }
             ui.separator();
-            if ui.button("Done").clicked() {
+            let done = ui.button("Done");
+            if done.clicked() {
                 close = true;
             }
+            #[cfg(test)]
+            {
+                self.settings_layout = Some(SettingsLayoutProbe {
+                    screen,
+                    modal: egui::Rect::NOTHING,
+                    body_area,
+                    compact,
+                    search,
+                    nav_rows,
+                    picker,
+                    nav_column,
+                    content_column,
+                    nav_scroll: nav_scroll.map(strip_scroll_output),
+                    body_scroll: strip_scroll_output(body_scroll),
+                    done: done.rect,
+                });
+            }
+            #[cfg(not(test))]
+            let _ = (
+                search,
+                nav_rows,
+                picker,
+                nav_column,
+                content_column,
+                nav_scroll,
+                body_scroll,
+            );
         });
+        #[cfg(test)]
+        if let Some(probe) = self.settings_layout.as_mut() {
+            probe.modal = modal.response.rect;
+        }
         if self.theme != previous_theme {
             // Install the effective theme: if the active account has a per-account
             // override, the changed global theme must not override it.
@@ -3772,6 +3958,12 @@ impl TelegramApp {
         });
     }
 
+    /// Record a named settings-row widget rect and its clip for tests.
+    #[cfg(test)]
+    fn record_settings_row(&mut self, name: &'static str, ui: &egui::Ui, rect: egui::Rect) {
+        self.settings_row_rects.push((name, rect, ui.clip_rect()));
+    }
+
     /// The wallpaper gallery: preset swatches plus a custom image path. Any choice
     /// mutates the shared appearance prefs and is persisted through `save`.
     fn wallpaper_picker_ui(&mut self, ui: &mut egui::Ui) {
@@ -3821,20 +4013,29 @@ impl TelegramApp {
                 }
             }
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("Custom image").strong());
             if matches!(&self.appearance.wallpaper, Wallpaper::Image { .. }) {
                 ui.weak("Custom image set");
             }
         });
-        ui.horizontal(|ui| {
-            ui.label("Choose image:");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.appearance_ui.wallpaper_image_path)
-                    .hint_text("/absolute/path/to/image")
-                    .desired_width(200.0),
-            );
-            if ui.button("Apply").clicked() {
+        // Label, field and actions stack so a narrow body column never clips them:
+        // the field takes the column's real width and the actions wrap underneath.
+        ui.label("Choose image:");
+        let field = settings_path_field(
+            ui,
+            &mut self.appearance_ui.wallpaper_image_path,
+            "/absolute/path/to/image",
+        );
+        #[cfg(test)]
+        self.record_settings_row("wallpaper_path", ui, field.rect);
+        #[cfg(not(test))]
+        let _ = field;
+        ui.horizontal_wrapped(|ui| {
+            let apply = ui.button("Apply");
+            #[cfg(test)]
+            self.record_settings_row("wallpaper_apply", ui, apply.rect);
+            if apply.clicked() {
                 let path = PathBuf::from(self.appearance_ui.wallpaper_image_path.trim());
                 match wallpaper::validate_image_path(&path) {
                     Ok(canonical) => match canonical.to_str() {
@@ -3852,10 +4053,13 @@ impl TelegramApp {
                     Err(err) => self.appearance_ui.wallpaper_image_error = Some(err),
                 }
             }
-            if matches!(&self.appearance.wallpaper, Wallpaper::Image { .. })
-                && ui.button("Remove image").clicked()
-            {
-                changed = Some(Wallpaper::Theme);
+            if matches!(&self.appearance.wallpaper, Wallpaper::Image { .. }) {
+                let remove = ui.button("Remove image");
+                #[cfg(test)]
+                self.record_settings_row("wallpaper_remove", ui, remove.rect);
+                if remove.clicked() {
+                    changed = Some(Wallpaper::Theme);
+                }
             }
         });
         if let Some(err) = &self.appearance_ui.wallpaper_image_error {
@@ -5505,17 +5709,25 @@ impl TelegramApp {
         if self.settings_nav.entry_visible("export_settings") {
             ui.label(egui::RichText::new("Export settings").strong());
             let json = settings_presets::export_json(&self.settings_snapshot());
-            ui.horizontal(|ui| {
-                ui.label("Path:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.export_path)
-                        .desired_width(250.0)
-                        .hint_text("fuzzygram-settings.json"),
-                );
-                if ui.button("Copy to clipboard").clicked() {
+            // Label, field and actions stack so a narrow body column never clips
+            // them: the field takes the column's real width, the actions wrap below.
+            ui.label("Path:");
+            let field = settings_path_field(ui, &mut self.export_path, "fuzzygram-settings.json");
+            #[cfg(test)]
+            self.record_settings_row("export_path", ui, field.rect);
+            #[cfg(not(test))]
+            let _ = field;
+            ui.horizontal_wrapped(|ui| {
+                let copy = ui.button("Copy to clipboard");
+                #[cfg(test)]
+                self.record_settings_row("export_copy", ui, copy.rect);
+                if copy.clicked() {
                     self.copy_export(&json);
                 }
-                if ui.button("Save to file").clicked() {
+                let save = ui.button("Save to file");
+                #[cfg(test)]
+                self.record_settings_row("export_save", ui, save.rect);
+                if save.clicked() {
                     self.save_export(&json);
                 }
             });
@@ -5694,8 +5906,73 @@ impl TelegramApp {
         });
     }
 
-    fn error_screen(&self, ctx: &egui::Context) {
+    /// Schedule the wake-ups that must happen on a quiet connection whatever the body
+    /// draws: the active session's bounded waits and the transient account notice's
+    /// expiry (so the toast disappears on time without input).
+    fn schedule_repaints(&self, ctx: &egui::Context, active: u32) {
+        if let Some(delay) = self
+            .sessions
+            .get(&active)
+            .and_then(|session| session.next_repaint_after())
+        {
+            ctx.request_repaint_after(delay);
+        }
+        if let Some((_, till)) = &self.account_notice {
+            ctx.request_repaint_after(till.saturating_duration_since(Instant::now()));
+        }
+    }
+
+    /// The transient account notice (add success / errors / switch) as a small,
+    /// non-interactive toast at the bottom left, beside the rail-pinned or local
+    /// avatar. Painted directly on a foreground layer so it shows on its first frame
+    /// and never takes input from the panels below.
+    fn account_notice_ui(&self, ctx: &egui::Context, palette: ui::theme::Palette) {
+        let Some((text, _)) = &self.account_notice else {
+            return;
+        };
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("account_notice_toast"),
+        ));
+        let screen = ctx.content_rect();
+        let wrap = (screen.width() - 48.0).clamp(80.0, 320.0);
+        let galley = painter.layout(
+            text.clone(),
+            egui::FontId::proportional(12.0),
+            palette.text,
+            wrap,
+        );
+        let pad = egui::vec2(10.0, 6.0);
+        let size = galley.size() + pad * 2.0;
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(screen.left() + 12.0, screen.bottom() - 12.0 - size.y),
+            size,
+        );
+        painter.rect(
+            rect,
+            6.0,
+            palette.raised,
+            egui::Stroke::new(1.0_f32, palette.border),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(rect.min + pad, galley, palette.text);
+    }
+
+    /// The no-session screen. The account avatar stays reachable in its local
+    /// controls (switch account, add account, Settings). Returns whether the avatar
+    /// menu switched accounts this frame.
+    fn error_screen(&mut self, ctx: &egui::Context) -> bool {
+        let active = self.registry.active();
+        let mut switched = false;
         egui::CentralPanel::default().show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                self.account_avatar_button_ui(ui, ACCOUNT_AVATAR_RADIUS, false);
+            });
+            switched = self.registry.active() != active;
+            if switched {
+                ctx.request_repaint();
+                return;
+            }
             ui.heading("Telegram connection");
             ui.label(
                 egui::RichText::new(self.error.as_deref().unwrap_or("unknown error"))
@@ -5706,6 +5983,7 @@ impl TelegramApp {
             ui.label(format!("session dir: {}", self.session_dir.display()));
             ui.weak("Check the native library path, session directory, and required environment variables.");
         });
+        switched
     }
 
     /// Record the active session's last-opened folder/chat, but only when the user
@@ -6070,9 +6348,16 @@ impl TelegramApp {
                 self.switch_account(slot);
             }
             self.show_window(ctx);
+            let compact_drawer = ctx.content_rect().width() < DRAWER_SIDEBAR_MIN_WIDTH;
             if let Some(session) = self.sessions.get_mut(&slot) {
                 session.open_chat(chat_id);
                 if focus_composer {
+                    // A Reply must land in the composer: a compact drawer (which replaces
+                    // the chat body) is dismissed so the composer renders and consumes
+                    // the pending focus through its normal path.
+                    if compact_drawer {
+                        session.close_drawer();
+                    }
                     session.set_composer_focus_pending(true);
                 }
             }
@@ -6138,24 +6423,10 @@ impl eframe::App for TelegramApp {
         self.publish_notify_state(ctx);
 
         let width = ctx.content_rect().width();
-        let narrow = width < 720.0;
+        let narrow = width < NARROW_WIDTH;
         // Below this width the drawer gets a full content pane instead of
         // squeezing the composer between two sidebars.
-        let drawer_in_sidebar = width >= 900.0;
-        let palette = self.effective_theme().resolve(ctx.theme());
-        let toolbar = egui::Frame::side_top_panel(&ctx.style())
-            .fill(palette.panel)
-            .inner_margin(egui::Margin::symmetric(10, 4));
-        let active = self.registry.active();
-        // The left rail is only drawn for a wide, ready window; when it is not drawn
-        // (narrow, or the active account not ready) the account avatar is shown at the
-        // left end of the toolbar instead. It is never in both places in one frame.
-        let rail_visible = self
-            .sessions
-            .get(&active)
-            .is_some_and(|s| s.is_authenticated())
-            && !narrow;
-        let mut account_avatar_drawn = false;
+        let drawer_in_sidebar = width >= DRAWER_SIDEBAR_MIN_WIDTH;
 
         // A leftover shortcut-capture from a previously-closed Settings dialog must never
         // block account switching: clear it as soon as the dialog is not open.
@@ -6165,13 +6436,14 @@ impl eframe::App for TelegramApp {
         }
 
         // The one small dismissible update-available banner (only when a newer
-        // release is found and not dismissed). Rendered above the toolbar.
+        // release is found and not dismissed). Rendered above everything else.
         self.update_notice_ui(ctx);
 
         // Ctrl/Cmd+1..3 account switching. Skipped while a text field is focused (or
         // when the app wants keyboard input) so typing is never stolen, and while a
         // shortcut is being captured in Settings. Position 0..2 maps to the slot at
         // that display order, resolved against the effective (rebindable) binding.
+        let active = self.registry.active();
         if !ctx.memory(|m| m.focused().is_some())
             && !ctx.wants_keyboard_input()
             && self.composer_ui.shortcut_capture.is_none()
@@ -6194,79 +6466,38 @@ impl eframe::App for TelegramApp {
             }
         }
 
-        egui::TopBottomPanel::top("tg_status")
-            .frame(toolbar)
-            .show(ctx, |ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    if ui::toolbar::icon_button(
-                        ui,
-                        ui::toolbar::Icon::Settings,
-                        "Settings",
-                        true,
-                        self.settings_open,
-                    )
-                    .clicked()
-                    {
-                        self.settings_open = true;
-                    }
-                    if let Some(session) = self.sessions.get_mut(&active) {
-                        session.drawer_toggle_ui(ui);
-                    }
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        if !rail_visible {
-                            self.account_avatar_button_ui(ui, ACCOUNT_AVATAR_RADIUS, false);
-                            account_avatar_drawn = true;
-                        }
-                        // The transient account notice (add success / errors) lives in the
-                        // toolbar, on the left where the avatar sits when it is here; it is
-                        // shown whether or not the avatar is drawn in the toolbar.
-                        if let Some((text, _)) = &self.account_notice {
-                            ui.weak(text);
-                        }
-                        if let Some(session) = self.sessions.get_mut(&active) {
-                            if let Some(delay) = session.next_repaint_after() {
-                                ctx.request_repaint_after(delay);
-                            }
-                            if narrow
-                                && session.state.auth.is_ready()
-                                && session.selected_chat.is_some()
-                                && !session.drawer.open
-                                && ui.button("← Chats").clicked()
-                            {
-                                session.close_selected_chat();
-                            }
-                            ui.separator();
-                            session.status_ui(ui);
-                        }
-                    });
-                });
-            });
-
-        // The switcher may have changed the active slot above; re-read it so this
+        // The shortcut may have changed the active slot above; re-read it so this
         // frame renders the account the user just selected. The palette must be
         // resolved before the mutable session borrow so the per-account theme (which
         // reads the registry) does not alias the session borrow.
         let active = self.registry.active();
         let palette = self.effective_theme().resolve(ctx.theme());
+        // Bounded waits (history timeouts, debounce deadlines, Mini App runtime) and the
+        // transient account notice must wake the UI on a quiet connection whatever the
+        // body below draws, so they are scheduled here, independent of the layout.
+        self.schedule_repaints(ctx, active);
+        // The transient account notice (add success / errors / switch) is a small
+        // floating toast near the account avatar rather than a permanent strip.
+        self.account_notice_ui(ctx, palette);
         // Density metrics drive the rail and chat-list widths (classic layout).
         let metrics = self.appearance.density.metrics();
-        // Cap for the resizable chat-list and media-drawer side panels: the panels reuse
-        // the stored width from the previous frame (egui PanelState), so without a cap a
-        // single over-wide child lets the panel creep wider every frame and squeeze the
-        // chat view. A fraction of the window, never below the 200px minimum.
-        let sidebar_cap = (ctx.content_rect().width() * 0.6).max(200.0);
-        // The slim left rail (account switcher + folder rail) is rendered before the
-        // session borrow so the switcher can re-borrow `self` without conflict.
+        // Cap for a lone resizable side panel (chat list or media drawer): the panels
+        // reuse the stored width from the previous frame (egui PanelState), so without
+        // a cap a single over-wide child lets the panel creep wider every frame and
+        // squeeze the chat view. A fraction of the window, never below the 200px minimum.
+        let sidebar_cap = (width * 0.6).max(200.0);
+        // The slim left rail (folder rail + the account avatar pinned at its bottom) is
+        // only drawn for a wide, ready window. Otherwise the avatar lives in the local
+        // list/auth controls of the central pane; it is never in both places in a frame.
         let ready = self
             .sessions
             .get(&active)
             .is_some_and(|s| s.is_authenticated());
-        // The rail's switcher can change the active slot; track it so a stale panel is
+        let rail_visible = ready && !narrow;
+        // The avatar menu can change the active slot; track it so a stale panel is
         // never drawn for an account the user just left (see the repaint below).
-        let pre_rail_active = active;
         let mut rail_switched = false;
-        if ready && !narrow {
+        if rail_visible {
             egui::SidePanel::left("tg_rail")
                 .frame(crate::ui::appearance::rail_panel_frame(&ctx.style()).fill(palette.panel))
                 .exact_width(metrics.rail_width)
@@ -6279,10 +6510,8 @@ impl eframe::App for TelegramApp {
                     // Pin the active-account avatar to the bottom of the rail; the folder
                     // rail scroll area fills the space above it and still scrolls.
                     ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-                        if !account_avatar_drawn {
-                            self.account_avatar_button_ui(ui, ACCOUNT_AVATAR_RADIUS, true);
-                            ui.separator();
-                        }
+                        self.account_avatar_button_ui(ui, ACCOUNT_AVATAR_RADIUS, true);
+                        ui.separator();
                         ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
                             egui::ScrollArea::vertical()
                                 .auto_shrink([false, false])
@@ -6290,7 +6519,7 @@ impl eframe::App for TelegramApp {
                                     // Re-resolve the active slot in case the avatar menu just
                                     // changed it, so the folder rail never draws a stale account.
                                     let now = self.registry.active();
-                                    rail_switched = now != pre_rail_active;
+                                    rail_switched = now != active;
                                     if let Some(session) = self.sessions.get_mut(&now) {
                                         session.set_palette(palette);
                                         session.set_appearance(
@@ -6308,6 +6537,8 @@ impl eframe::App for TelegramApp {
                     });
                 });
         }
+        // Set when the avatar in the central pane's local controls switches accounts.
+        let mut local_switched = false;
         if rail_switched {
             // The rail changed accounts this frame: skip drawing the chat/list/thread so
             // a panel for the previous account never flashes with the wrong palette. A
@@ -6325,12 +6556,30 @@ impl eframe::App for TelegramApp {
             session.set_media_prefs(self.media.clone());
             session.set_message_prefs(self.message_prefs.clone());
             session.set_language_prefs(self.language_prefs.clone());
-            if session.state.auth.is_ready() && !narrow {
+            let auth_ready = session.state.auth.is_ready();
+            let drawer_open = session.drawer_open();
+            let has_chat = session.selected_chat.is_some();
+            // Wide dual-sidebar mode (chat list + drawer side panel): the two panels
+            // share the room left by the rail and a target center width, the list
+            // leaving at least the drawer's minimum and the drawer then capped against
+            // what the list actually left. Otherwise the single-panel cap applies.
+            let dual = auth_ready && !narrow && drawer_open && drawer_in_sidebar;
+            let rail_width = if rail_visible {
+                metrics.rail_width
+            } else {
+                0.0
+            };
+            let list_cap = if dual {
+                dual_sidebar_list_cap(width, rail_width)
+            } else {
+                sidebar_cap
+            };
+            if auth_ready && !narrow {
                 egui::SidePanel::left("tg_chats")
                     .frame(egui::Frame::side_top_panel(&ctx.style()).fill(palette.panel))
                     .default_width(metrics.list_width_default)
-                    .min_width(200.0)
-                    .max_width(sidebar_cap)
+                    .min_width(SIDEBAR_MIN_WIDTH)
+                    .max_width(list_cap)
                     .resizable(true)
                     .show(ctx, |ui| {
                         egui::ScrollArea::vertical()
@@ -6341,11 +6590,16 @@ impl eframe::App for TelegramApp {
             // On-demand connected media drawer: browse saved roots/folders, create
             // nested folders, and accept drags. Only shown when the account catalog is
             // available and the user toggled it open.
-            if session.state.auth.is_ready() && session.drawer.open && drawer_in_sidebar {
+            if auth_ready && drawer_open && drawer_in_sidebar {
+                let drawer_cap = if dual {
+                    dual_sidebar_drawer_cap(ctx.available_rect().width())
+                } else {
+                    sidebar_cap
+                };
                 egui::SidePanel::right("tg_drawer")
                     .frame(egui::Frame::side_top_panel(&ctx.style()).fill(palette.panel))
                     .default_width(300.0)
-                    .max_width(sidebar_cap)
+                    .max_width(drawer_cap)
                     .resizable(true)
                     .show(ctx, |ui| {
                         egui::ScrollArea::vertical()
@@ -6355,49 +6609,99 @@ impl eframe::App for TelegramApp {
             }
             let frame = egui::Frame::central_panel(&ctx.style()).fill(palette.timeline);
             egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-                if session.state.auth.is_ready() {
-                    if session.drawer.open && !drawer_in_sidebar {
-                        egui::ScrollArea::vertical()
-                            .id_salt("tg_drawer_compact")
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| session.drawer_ui(ui));
-                    } else if narrow && session.selected_chat.is_none() {
-                        egui::ScrollArea::vertical()
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                // The folder rail is hidden below 720pt, so surface the
-                                // compact folder picker at the top of the chat list to
-                                // keep list switching reachable (matches the rail entries).
-                                session.list_picker_ui(ui);
-                                ui.separator();
-                                session.chat_list_ui(ui);
-                            });
-                    } else {
-                        session.chat_view_ui(ui);
+                #[cfg(test)]
+                {
+                    self.last_central_rect = Some(ui.max_rect());
+                }
+                if auth_ready && !(narrow && !has_chat) {
+                    // The selected chat's own header sits above its body (or the compact
+                    // drawer); with no chat a clean empty state keeps the drawer toggle.
+                    if let Some(session) = self.sessions.get_mut(&active) {
+                        if drawer_in_sidebar {
+                            // Room for a drawer side panel: the plain chat view.
+                            session.chat_view_ui(ui);
+                        } else {
+                            session.chat_pane_ui(
+                                ui,
+                                ChatPaneMode {
+                                    compact_drawer: true,
+                                    narrow,
+                                },
+                            );
+                        }
                     }
-                } else {
+                    return;
+                }
+                // Narrow list or sign-in: compact local controls with the account avatar
+                // (the rail is not drawn), outside any scroller so they stay reachable.
+                ui.horizontal(|ui| {
+                    self.account_avatar_button_ui(ui, ACCOUNT_AVATAR_RADIUS, false);
+                    local_switched = self.registry.active() != active;
+                    if auth_ready
+                        && !local_switched
+                        && let Some(session) = self.sessions.get_mut(&active)
+                    {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            session.drawer_toggle_ui(ui);
+                        });
+                    }
+                });
+                if local_switched {
+                    return;
+                }
+                let Some(session) = self.sessions.get_mut(&active) else {
+                    return;
+                };
+                session.status_notices_ui(ui);
+                if !auth_ready {
                     ui.push_id((active, self.incarnation), |ui| {
                         session.auth_ui(ui);
                     });
+                } else if session.drawer_open() {
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .id_salt("tg_drawer_compact")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| session.drawer_ui(ui));
+                } else {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            // The folder rail is hidden below 720pt, so surface the
+                            // compact folder picker at the top of the chat list to
+                            // keep list switching reachable (matches the rail entries).
+                            session.list_picker_ui(ui);
+                            ui.separator();
+                            session.chat_list_ui(ui);
+                        });
                 }
             });
-            session.finish_chat_drop_frame();
-            // Account-level windows (Downloads, media-export modal) must render whenever the
-            // account is authenticated, even with no chat open and in the compact layout, so
-            // they are drawn here — after the sidebar/chat view so modals sit on top — and
-            // never from chat_view_ui. The host draws them only for the active account.
-            if session.state.auth.is_ready() {
-                session.account_windows_ui(ctx);
+            // The drop frame begun above always ends on the same session, even when the
+            // local avatar menu switched accounts mid-frame.
+            if let Some(session) = self.sessions.get_mut(&active) {
+                session.finish_chat_drop_frame();
+                // Account-level windows (Downloads, media-export modal) must render whenever
+                // the account is authenticated, even with no chat open and in the compact
+                // layout, so they are drawn here - after the sidebar/chat view so modals sit
+                // on top - and never from chat_view_ui. The host draws them only for the
+                // active account, and not on a frame that just left it.
+                if !local_switched && session.state.auth.is_ready() {
+                    session.account_windows_ui(ctx);
+                }
+            }
+            if local_switched {
+                ctx.request_repaint();
             }
         } else {
-            self.error_screen(ctx);
+            local_switched = self.error_screen(ctx);
         }
+        let switched = rail_switched || local_switched;
         self.settings_ui(ctx);
         // The own-profile editor is drawn after Settings so it stacks above it when
         // opened from Settings > Accounts, and independently of the chat view (it works
-        // with no chat selected and in the narrow layout). Skipped on the frame the rail
-        // switched accounts, like the panels above.
-        if !rail_switched {
+        // with no chat selected and in the narrow layout). Skipped on the frame the
+        // avatar menu switched accounts, like the panels above.
+        if !switched {
             let active = self.registry.active();
             if let Some(session) = self.sessions.get_mut(&active)
                 && session.state.auth.is_ready()
@@ -7030,7 +7334,7 @@ mod tests {
     use crate::telegram::local_chats::LocalChats;
     use crate::telegram::model::{
         AuthState, ChatInfo, ChatKind, ChatPermissions, ChatUpdate, ContentKind, Message,
-        NotificationBody, NotificationGroupKind, NotificationItem, TgEvent,
+        NotificationBody, NotificationGroupKind, NotificationItem, TgEvent, UnreadReactionState,
     };
     use crate::telegram::notifications::SoundPlayer;
     use eframe::App;
@@ -7523,6 +7827,7 @@ mod tests {
             content_file_id: None,
             media_gate: Default::default(),
             reactions: None,
+            unread_reaction_state: UnreadReactionState::Unknown,
             poll: None,
             custom_emoji: Vec::new(),
             service_notice: None,
@@ -9862,59 +10167,405 @@ mod tests {
         );
     }
 
-    /// Settings modal scrollability: the body ScrollArea must keep a real viewport
-    /// (its height close to the `body_h` budget) with content taller than itself, and
-    /// nav/body must scroll independently under distinct ids.
-    #[test]
-    fn settings_modal_body_scrollarea_has_room_and_distinct_ids() {
-        let temp = tempfile::tempdir().unwrap();
-        let (mut app, _) = test_app_with_slots(&temp, 0);
-        app.settings_open = true;
-        let ctx = egui::Context::default();
-        // A short window so the default settings rows overflow the modal body.
-        ctx.set_visuals(egui::Visuals::light());
-        ctx.all_styles_mut(|styles| styles.spacing.item_spacing = egui::vec2(8.0, 8.0));
+    /// Run one frame of the production `settings_ui` at `size` and return its probe.
+    fn settings_frame(
+        app: &mut TelegramApp,
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        events: Vec<egui::Event>,
+    ) -> SettingsLayoutProbe {
+        app.settings_layout = None;
         let _ = ctx.run(
             egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(900.0, 500.0),
-                )),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                events,
                 ..Default::default()
             },
             |ctx| app.settings_ui(ctx),
         );
-        // The test hook stores the last frame's ScrollArea outputs on the app.
-        let nav = app
-            .settings_nav_scroll
-            .expect("the nav ScrollArea must render and report via the test hook");
-        let body = app
-            .settings_body_scroll
-            .expect("the body ScrollArea must render and report via the test hook");
-        let body_h = (500.0_f32 * 0.85).clamp(320.0, 960.0);
-        let body_h = (body_h - 90.0).max(200.0);
-        let viewport_h = body.inner_rect.height();
+        app.settings_layout
+            .take()
+            .expect("settings_ui must render and report its layout via the test hook")
+    }
+
+    /// Open the settings modal at `size` and let the modal area settle.
+    fn settled_settings(
+        size: egui::Vec2,
+    ) -> (
+        tempfile::TempDir,
+        TelegramApp,
+        egui::Context,
+        SettingsLayoutProbe,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 0);
+        app.settings_open = true;
+        let ctx = egui::Context::default();
+        ctx.set_visuals(egui::Visuals::light());
+        ctx.all_styles_mut(|styles| styles.spacing.item_spacing = egui::vec2(8.0, 8.0));
+        for _ in 0..3 {
+            let _ = settings_frame(&mut app, &ctx, size, vec![]);
+        }
+        let probe = settings_frame(&mut app, &ctx, size, vec![]);
+        (temp, app, ctx, probe)
+    }
+
+    /// Shared checks: the dialog keeps clear of the window, header/body/footer stack
+    /// in order, and the body ScrollArea is a real, overflowing viewport inside the
+    /// body area.
+    fn assert_settings_frame_fits(p: &SettingsLayoutProbe) {
+        let allowed = p.screen.shrink(SETTINGS_EDGE - 0.5);
         assert!(
-            viewport_h > 100.0,
-            "the body ScrollArea viewport must be taller than 100 px, got {viewport_h}"
-        );
-        let nav_h = nav.inner_rect.height();
-        assert!(
-            nav_h > 100.0,
-            "the nav ScrollArea viewport must be taller than 100 px, got {nav_h}"
+            allowed.contains_rect(p.modal),
+            "modal {:?} must keep {SETTINGS_EDGE} pt clear of the window {:?}",
+            p.modal,
+            p.screen
         );
         assert!(
-            (viewport_h - body_h).abs() < 30.0,
-            "viewport {viewport_h} must be close to the body budget {body_h}"
+            p.modal.contains_rect(p.body_area),
+            "body area inside the modal"
+        );
+        assert!(p.modal.contains_rect(p.done), "Done inside the modal");
+        assert!(
+            p.done.top() >= p.body_area.bottom(),
+            "Done sits below the body"
+        );
+        let body = &p.body_scroll;
+        assert!(
+            p.body_area.expand(0.5).contains_rect(body.inner_rect),
+            "body viewport {:?} must stay inside the body area {:?}",
+            body.inner_rect,
+            p.body_area
         );
         assert!(
-            body.content_size.y > viewport_h,
-            "body content {:?} must be taller than the viewport {viewport_h}",
-            body.content_size
+            body.inner_rect.height() > 150.0,
+            "body viewport must have real height, got {:?}",
+            body.inner_rect
         );
-        assert_ne!(
-            nav.id, body.id,
-            "nav and body ScrollAreas must not share one id"
+        assert!(
+            body.content_size.y > body.inner_rect.height(),
+            "default rows {:?} must overflow the viewport {:?}",
+            body.content_size,
+            body.inner_rect
+        );
+    }
+
+    /// Wheel over the body moves only the body's offset.
+    fn assert_wheel_scrolls_body_only(
+        app: &mut TelegramApp,
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        before: &SettingsLayoutProbe,
+    ) {
+        let pointer = before.body_scroll.inner_rect.center();
+        let nav_before = before.nav_scroll.as_ref().map(|n| n.state.offset);
+        assert_eq!(
+            before.body_scroll.state.offset.y, 0.0,
+            "body starts at the top"
+        );
+        let _ = settings_frame(
+            app,
+            ctx,
+            size,
+            vec![
+                egui::Event::PointerMoved(pointer),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -240.0),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let mut after = settings_frame(app, ctx, size, vec![egui::Event::PointerMoved(pointer)]);
+        for _ in 0..20 {
+            after = settings_frame(app, ctx, size, vec![egui::Event::PointerMoved(pointer)]);
+        }
+        assert!(
+            after.body_scroll.state.offset.y > 1.0,
+            "wheel over the body must scroll it, offset {:?}",
+            after.body_scroll.state.offset
+        );
+        assert_eq!(
+            after.nav_scroll.as_ref().map(|n| n.state.offset),
+            nav_before,
+            "wheel over the body must not scroll the sidebar"
+        );
+        assert_eq!(
+            after.body_scroll.inner_rect, before.body_scroll.inner_rect,
+            "scrolling must not move the body viewport"
+        );
+        if let (Some(a), Some(b)) = (&after.nav_column, &before.nav_column) {
+            assert_eq!(a, b, "scrolling must not move the sidebar");
+        }
+    }
+
+    /// Desktop (900x500): two disjoint, top-aligned columns separated by a gutter;
+    /// the search is pinned above a vertical section list; the content column is
+    /// generously wide and scrolls on its own.
+    #[test]
+    fn settings_modal_desktop_layout_has_sidebar_and_wide_body() {
+        let size = egui::vec2(900.0, 500.0);
+        let (_temp, mut app, ctx, p) = settled_settings(size);
+        assert!(!p.compact, "900 pt must use the two-column layout");
+        assert_settings_frame_fits(&p);
+        assert_eq!(
+            app.settings_nav,
+            SettingsNav::new(),
+            "default: no query, All"
+        );
+
+        let nav = p.nav_column.expect("wide layout has a sidebar column");
+        let content = p.content_column;
+        assert!(
+            (SETTINGS_NAV_MIN_W..=SETTINGS_NAV_MAX_W).contains(&nav.width()),
+            "sidebar width {} out of bounds",
+            nav.width()
+        );
+        assert!(
+            content.width() >= SETTINGS_CONTENT_MIN_W,
+            "content column {} too narrow",
+            content.width()
+        );
+        assert!(
+            nav.right() + SETTINGS_GUTTER <= content.left() + 0.5,
+            "columns must be disjoint with a gutter: {nav:?} {content:?}"
+        );
+        assert_eq!(nav.top(), content.top(), "columns are top-aligned");
+        assert_eq!(nav.top(), p.body_area.top());
+
+        // Search pinned at the top of the sidebar, filling it, never past it.
+        assert!(
+            nav.expand(0.5).contains_rect(p.search),
+            "search {:?} spills",
+            p.search
+        );
+        assert!(
+            (p.search.top() - nav.top()).abs() < 1.0,
+            "search is top-aligned"
+        );
+        assert!(
+            p.search.width() > nav.width() - 2.0,
+            "search fills the sidebar"
+        );
+
+        // Section rows: All + every section, stacked vertically, left-aligned.
+        assert_eq!(p.nav_rows.len(), SettingsSection::ALL.len() + 1);
+        let nav_scroll = p.nav_scroll.as_ref().expect("sidebar ScrollArea");
+        assert!(nav_scroll.inner_rect.top() >= p.search.bottom());
+        let mut prev = p.search.bottom();
+        for row in &p.nav_rows {
+            assert!(row.top() >= prev - 0.5, "rows stack vertically: {row:?}");
+            assert!(
+                row.left() >= nav.left() - 0.5 && row.right() <= nav.right() + 0.5,
+                "row {row:?} must stay inside the sidebar {nav:?}"
+            );
+            assert!((row.left() - nav.left()).abs() < 1.0, "rows left-aligned");
+            prev = row.bottom();
+        }
+
+        // Body: top-aligned in the content column, full width and height.
+        let body = &p.body_scroll;
+        assert!(content.expand(0.5).contains_rect(body.inner_rect));
+        assert!((body.inner_rect.top() - content.top()).abs() < 1.0);
+        assert!((body.inner_rect.left() - content.left()).abs() < 1.0);
+        assert!(
+            body.inner_rect.width() >= SETTINGS_CONTENT_MIN_W - 20.0,
+            "body viewport {:?} must be generously wide",
+            body.inner_rect
+        );
+        assert!((body.inner_rect.height() - content.height()).abs() < 1.0);
+        assert_ne!(nav_scroll.id, body.id, "nav and body scroll ids differ");
+
+        assert_wheel_scrolls_body_only(&mut app, &ctx, size, &p);
+    }
+
+    /// Compact (600x420): one column with search and a section picker above the
+    /// body, no sidebar, and the body fully below the controls.
+    #[test]
+    fn settings_modal_compact_layout_stacks_controls_above_body() {
+        let size = egui::vec2(600.0, 420.0);
+        let (_temp, mut app, ctx, p) = settled_settings(size);
+        assert!(p.compact, "600 pt must use the compact layout");
+        assert_settings_frame_fits(&p);
+        assert!(p.nav_column.is_none() && p.nav_scroll.is_none());
+        assert!(
+            p.nav_rows.is_empty(),
+            "no row of section tabs in compact mode"
+        );
+        assert_eq!(
+            app.settings_nav,
+            SettingsNav::new(),
+            "default: no query, All"
+        );
+
+        let area = p.body_area;
+        let picker = p.picker.expect("compact layout has a section picker");
+        assert!(
+            area.expand(0.5).contains_rect(p.search),
+            "search {:?} spills",
+            p.search
+        );
+        assert!(
+            area.expand(0.5).contains_rect(picker),
+            "picker {picker:?} spills"
+        );
+        assert!(
+            (p.search.top() - area.top()).abs() < 1.0,
+            "search is top-aligned"
+        );
+        assert!(
+            p.search.width() > area.width() - 2.0,
+            "search fills the column"
+        );
+        assert!(picker.top() >= p.search.bottom(), "picker below the search");
+        assert!(
+            (picker.left() - area.left()).abs() < 1.0,
+            "picker left-aligned"
+        );
+
+        let body = &p.body_scroll;
+        assert!(
+            body.inner_rect.top() >= picker.bottom(),
+            "body {:?} must sit fully below the controls {picker:?}",
+            body.inner_rect
+        );
+        assert!(
+            body.inner_rect.width() > area.width() * 0.9,
+            "body {:?} must use the column width {:?}",
+            body.inner_rect,
+            area
+        );
+
+        assert_wheel_scrolls_body_only(&mut app, &ctx, size, &p);
+    }
+
+    /// Render the settings modal at `size` with `section` selected, wheel-scrolling
+    /// the body until the row widget `name` is fully inside the body viewport, and
+    /// return the frame's probe with that widget's rect and paint clip.
+    fn settings_row_in_view(
+        app: &mut TelegramApp,
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        section: SettingsSection,
+        name: &str,
+    ) -> (SettingsLayoutProbe, egui::Rect, egui::Rect) {
+        app.settings_nav.selected_section = Some(section);
+        let find = |app: &TelegramApp| {
+            app.settings_row_rects
+                .iter()
+                .find(|(n, _, _)| *n == name)
+                .map(|(_, rect, clip)| (*rect, *clip))
+                .unwrap_or_else(|| panic!("settings row {name} was not rendered"))
+        };
+        for _ in 0..3 {
+            let probe = settings_frame(app, ctx, size, vec![]);
+            let body = probe.body_scroll.inner_rect;
+            let (rect, clip) = find(app);
+            if rect.top() >= body.top() && rect.bottom() <= body.bottom() {
+                return (probe, rect, clip);
+            }
+            // Scroll the body (its real persisted ScrollArea state) so the row is
+            // centred in the viewport.
+            let mut state = probe.body_scroll.state;
+            state.offset.y = (state.offset.y + rect.center().y - body.center().y).max(0.0);
+            state.store(ctx, probe.body_scroll.id);
+        }
+        panic!("settings row {name} never scrolled into the body viewport");
+    }
+
+    /// A phone-narrow compact settings modal keeps the custom-wallpaper and the
+    /// export rows inside the body column: each path field fits the column and every
+    /// action button wraps underneath it, fully inside the body viewport and its
+    /// paint clip, and stays clickable with its original feedback.
+    #[test]
+    fn settings_compact_wallpaper_and_export_actions_fit_the_body_column() {
+        let size = egui::vec2(360.0, 640.0);
+        let (_temp, mut app, ctx, p) = settled_settings(size);
+        assert!(p.compact, "360 pt must use the compact layout");
+        assert_settings_frame_fits(&p);
+        // A stored image wallpaper also shows the Remove image action.
+        Arc::make_mut(&mut app.appearance).wallpaper = Wallpaper::Image {
+            path: "/nonexistent/fuzzygram-test-wallpaper.png".to_string(),
+        };
+        let rows = [
+            (SettingsSection::Appearance, "wallpaper_path"),
+            (SettingsSection::Appearance, "wallpaper_apply"),
+            (SettingsSection::Appearance, "wallpaper_remove"),
+            (SettingsSection::Advanced, "export_path"),
+            (SettingsSection::Advanced, "export_copy"),
+            (SettingsSection::Advanced, "export_save"),
+        ];
+        for (section, name) in rows {
+            let (probe, rect, clip) = settings_row_in_view(&mut app, &ctx, size, section, name);
+            let body = probe.body_scroll.inner_rect;
+            assert!(rect.width() > 0.0, "{name} has a real width: {rect:?}");
+            assert!(
+                body.expand(0.5).contains_rect(rect),
+                "{name} {rect:?} must stay inside the body viewport {body:?}"
+            );
+            assert!(
+                clip.expand(0.5).contains_rect(rect),
+                "{name} {rect:?} must not be clipped by {clip:?}"
+            );
+            assert!(
+                probe.content_column.expand(0.5).contains_rect(clip),
+                "{name} clip {clip:?} must lie in the body column {:?}",
+                probe.content_column
+            );
+        }
+        // The action buttons sit under their field, not beside it.
+        let rect_of = |app: &TelegramApp, name: &str| {
+            app.settings_row_rects
+                .iter()
+                .find(|(n, _, _)| *n == name)
+                .map(|(_, rect, _)| *rect)
+                .unwrap()
+        };
+        let (_, apply, _) = settings_row_in_view(
+            &mut app,
+            &ctx,
+            size,
+            SettingsSection::Appearance,
+            "wallpaper_apply",
+        );
+        let field = rect_of(&app, "wallpaper_path");
+        assert!(apply.top() >= field.bottom(), "Apply wraps under the field");
+        // Apply stays actionable: an empty path reports the path-free error and keeps
+        // the stored wallpaper.
+        app.appearance_ui.wallpaper_image_path.clear();
+        let pos = apply.center();
+        for pressed in [true, false] {
+            let _ = settings_frame(
+                &mut app,
+                &ctx,
+                size,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert_eq!(
+            app.appearance_ui.wallpaper_image_error.as_deref(),
+            Some("wallpaper image is not found")
+        );
+        assert!(matches!(app.appearance.wallpaper, Wallpaper::Image { .. }));
+        let (_, save, _) = settings_row_in_view(
+            &mut app,
+            &ctx,
+            size,
+            SettingsSection::Advanced,
+            "export_save",
+        );
+        let field = rect_of(&app, "export_path");
+        assert!(
+            save.top() >= field.bottom(),
+            "Save to file wraps under the field"
         );
     }
 
@@ -10223,5 +10874,330 @@ mod tests {
             Some(1),
             "clicking Remove this account must arm removal for the active slot"
         );
+    }
+
+    // ------------------------------------------------ chat header / layout
+
+    /// Make slot 0 ready and open one visible group chat titled `title`, with a
+    /// healthy connection so no transient status notice is due.
+    fn ready_app_with_open_chat(
+        temp: &tempfile::TempDir,
+        title: &str,
+    ) -> (TelegramApp, BTreeMap<u32, super::test_client::FakeClient>) {
+        let (mut app, handles) = test_app_with_slots(temp, 0);
+        make_ready_many_folders(&mut app);
+        let client = handles.get(&0).unwrap().clone();
+        let session = app.sessions.get_mut(&0).unwrap();
+        seed_chat(session, &client, 5, 0, ChatKind::BasicGroup, None);
+        client.push(TgEvent::Chat(ChatUpdate::Title {
+            chat_id: 5,
+            title: title.to_string(),
+        }));
+        session.poll();
+        session.state.connection = crate::telegram::model::ConnectionState::Ready;
+        // Let the once-per-incarnation startup resolution run first so it does not
+        // reset the selection made below.
+        run_update_frame(&mut app, &egui::Context::default());
+        let session = app.sessions.get_mut(&0).unwrap();
+        session.open_chat(5);
+        assert_eq!(session.selected_chat, Some(5), "the chat is open");
+        (app, handles)
+    }
+
+    /// Run one full `update` frame at `size` with `events`, returning its text.
+    fn update_frame_at(
+        app: &mut TelegramApp,
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        events: Vec<egui::Event>,
+    ) -> String {
+        let mut frame = eframe::Frame::_new_kittest();
+        run_app_frame_sized(app, ctx, events, size, |a, c| {
+            a.update(c, &mut frame);
+            String::new()
+        })
+    }
+
+    /// Click `pos` across three full frames (move, press, release) at `size`.
+    fn click_update_at(
+        app: &mut TelegramApp,
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        pos: egui::Pos2,
+    ) -> String {
+        update_frame_at(app, ctx, size, vec![egui::Event::PointerMoved(pos)]);
+        update_frame_at(
+            app,
+            ctx,
+            size,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        update_frame_at(
+            app,
+            ctx,
+            size,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        )
+    }
+
+    /// The central panel's inner margin: `last_central_rect` is its inner rect.
+    const CENTRAL_MARGIN: f32 = 8.0;
+
+    /// The removed global status strip leaves no panel behind.
+    fn assert_no_status_strip(ctx: &egui::Context, text: &str) {
+        assert!(
+            egui::containers::panel::PanelState::load(ctx, egui::Id::new("tg_status")).is_none(),
+            "the global tg_status strip must be gone"
+        );
+        for permanent in [
+            "Telegram: Connected",
+            "Connected \u{b7}",
+            "Local DB encrypted",
+        ] {
+            assert!(
+                !text.contains(permanent),
+                "no permanent status text {permanent:?}: {text}"
+            );
+        }
+    }
+
+    /// The selected chat's header (its title) stays visible with the media drawer
+    /// open on both sides of the 720 and 900 pt boundaries: below 900 the drawer
+    /// replaces only the chat body (no drawer side panel), from 900 it is a side
+    /// panel next to the body. The rail (with the avatar) appears from 720 on, and
+    /// the narrow layout carries Back in the chat header.
+    #[test]
+    fn chat_header_stays_with_drawer_across_720_and_900_boundaries() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _handles) = ready_app_with_open_chat(&temp, "Header Title");
+        app.sessions.get_mut(&0).unwrap().drawer.open = true;
+        for (width, wide, side_drawer) in [
+            (719.0, false, false),
+            (720.0, true, false),
+            (899.0, true, false),
+            (900.0, true, true),
+        ] {
+            let size = egui::vec2(width, 800.0);
+            let ctx = egui::Context::default();
+            let mut text = String::new();
+            for _ in 0..3 {
+                app.last_account_avatar_rect = None;
+                app.last_central_rect = None;
+                app.sessions.get_mut(&0).unwrap().test_clear_header_rects();
+                text = update_frame_at(&mut app, &ctx, size, vec![]);
+            }
+            assert!(
+                text.contains("Header Title"),
+                "{width}: the chat header title must stay visible: {text}"
+            );
+            let session = app.sessions.get(&0).unwrap();
+            assert!(session.drawer_open(), "{width}: drawer stays open");
+            let (info, back, toggle) = session.test_header_rects();
+            assert!(info.is_some(), "{width}: the Info control is painted");
+            assert!(toggle.is_some(), "{width}: the drawer toggle is reachable");
+            assert_eq!(back.is_some(), !wide, "{width}: Back only when narrow");
+            let central = app.last_central_rect.expect("central panel drawn");
+            if side_drawer {
+                assert!(
+                    central.right() < width - 150.0,
+                    "{width}: a drawer side panel sits right of the chat {central:?}"
+                );
+                assert!(
+                    text.contains("Text posting is unavailable in this chat."),
+                    "{width}: the chat body stays beside the drawer: {text}"
+                );
+            } else {
+                assert!(
+                    (central.right() + CENTRAL_MARGIN - width).abs() <= 1.0,
+                    "{width}: no drawer side panel below 900 {central:?}"
+                );
+                assert!(
+                    !text.contains("Text posting is unavailable in this chat."),
+                    "{width}: the compact drawer replaces the body: {text}"
+                );
+            }
+            if wide {
+                assert!(
+                    app.last_account_avatar_rect.is_some() && app.last_account_avatar_in_rail,
+                    "{width}: the avatar is pinned to the rail"
+                );
+            } else {
+                assert!(
+                    app.last_account_avatar_rect.is_none(),
+                    "{width}: no avatar strip above an open narrow chat"
+                );
+            }
+            assert_no_status_strip(&ctx, &text);
+        }
+    }
+
+    /// Compact drawer (800 pt): the header toggle closes it through the session
+    /// cleanup and the chat body returns; narrow (600 pt): Back in the chat header
+    /// closes the chat and the list's local controls show the account avatar.
+    #[test]
+    fn compact_drawer_closes_and_narrow_back_reaches_avatar() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _handles) = ready_app_with_open_chat(&temp, "Header Title");
+        app.sessions.get_mut(&0).unwrap().drawer.open = true;
+        let size = egui::vec2(800.0, 700.0);
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            update_frame_at(&mut app, &ctx, size, vec![]);
+        }
+        let (_, _, toggle) = app.sessions.get(&0).unwrap().test_header_rects();
+        let toggle = toggle.expect("drawer toggle painted in the chat header");
+        click_update_at(&mut app, &ctx, size, toggle.center());
+        assert!(!app.sessions.get(&0).unwrap().drawer_open(), "closed");
+        let text = update_frame_at(&mut app, &ctx, size, vec![]);
+        assert!(text.contains("Header Title"), "{text}");
+        assert!(
+            text.contains("Text posting is unavailable in this chat."),
+            "the body is back: {text}"
+        );
+
+        let size = egui::vec2(600.0, 700.0);
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            update_frame_at(&mut app, &ctx, size, vec![]);
+        }
+        let (_, back, _) = app.sessions.get(&0).unwrap().test_header_rects();
+        let back = back.expect("narrow Back painted in the chat header");
+        click_update_at(&mut app, &ctx, size, back.center());
+        assert_eq!(app.sessions.get(&0).unwrap().selected_chat, None);
+        app.last_account_avatar_rect = None;
+        let text = update_frame_at(&mut app, &ctx, size, vec![]);
+        assert!(
+            app.last_account_avatar_rect.is_some() && !app.last_account_avatar_in_rail,
+            "the narrow list controls carry the avatar"
+        );
+        assert!(
+            app.sessions
+                .get(&0)
+                .unwrap()
+                .test_header_rects()
+                .2
+                .is_some(),
+            "the no-chat drawer toggle stays in the local controls"
+        );
+        assert_no_status_strip(&ctx, &text);
+    }
+
+    /// Not ready and no session: the avatar (the account menu with Settings) stays
+    /// reachable in the local auth / error controls, never in a top strip.
+    #[test]
+    fn account_avatar_reachable_when_not_ready_or_without_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 0);
+        for size in [egui::vec2(1000.0, 800.0), egui::vec2(600.0, 800.0)] {
+            let ctx = egui::Context::default();
+            app.last_account_avatar_rect = None;
+            let text = update_frame_at(&mut app, &ctx, size, vec![]);
+            assert!(app.last_account_avatar_rect.is_some(), "not ready {size:?}");
+            assert!(!app.last_account_avatar_in_rail);
+            assert_no_status_strip(&ctx, &text);
+        }
+        app.sessions.remove(&0);
+        for size in [egui::vec2(1000.0, 800.0), egui::vec2(600.0, 800.0)] {
+            let ctx = egui::Context::default();
+            app.last_account_avatar_rect = None;
+            let text = update_frame_at(&mut app, &ctx, size, vec![]);
+            assert!(text.contains("Telegram connection"), "error screen: {text}");
+            assert!(
+                app.last_account_avatar_rect.is_some(),
+                "no session {size:?}"
+            );
+            assert!(!app.last_account_avatar_in_rail);
+            assert_no_status_strip(&ctx, &text);
+        }
+    }
+
+    /// With both the chat list and the drawer side panel open, the center keeps its
+    /// target width even with the widest list default; a lone list keeps the 60% cap.
+    #[test]
+    fn dual_sidebars_keep_center_width() {
+        assert_eq!(dual_sidebar_list_cap(900.0, 68.0), 272.0);
+        assert_eq!(dual_sidebar_drawer_cap(560.0), 200.0);
+        assert_eq!(dual_sidebar_list_cap(700.0, 68.0), SIDEBAR_MIN_WIDTH);
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _handles) = ready_app_with_open_chat(&temp, "Header Title");
+        Arc::make_mut(&mut app.appearance).density = Density::Spacious;
+        let rail = app.appearance.density.metrics().rail_width;
+        for width in [900.0, 1000.0, 1280.0] {
+            let size = egui::vec2(width, 800.0);
+            let ctx = egui::Context::default();
+            app.sessions.get_mut(&0).unwrap().drawer.open = true;
+            for _ in 0..4 {
+                update_frame_at(&mut app, &ctx, size, vec![]);
+            }
+            let central = app.last_central_rect.expect("central panel drawn");
+            assert!(
+                central.width() + 2.0 * CENTRAL_MARGIN >= CENTER_TARGET_WIDTH - 1.0,
+                "{width}: center {central:?} must keep {CENTER_TARGET_WIDTH} pt"
+            );
+            assert!(
+                central.right() < width - 150.0,
+                "{width}: drawer panel shown"
+            );
+            // A lone chat list (drawer closed) keeps the ordinary 60% cap.
+            app.sessions.get_mut(&0).unwrap().close_drawer();
+            for _ in 0..4 {
+                update_frame_at(&mut app, &ctx, size, vec![]);
+            }
+            let central = app.last_central_rect.expect("central panel drawn");
+            let list = central.left() - CENTRAL_MARGIN - rail;
+            assert!(
+                list <= width * 0.6 + 1.0 && list >= SIDEBAR_MIN_WIDTH - 1.0,
+                "{width}: lone list width {list} keeps the single-panel cap"
+            );
+            assert!(
+                (central.right() + CENTRAL_MARGIN - width).abs() <= 1.0,
+                "{width}: no drawer"
+            );
+        }
+    }
+
+    /// The transient account notice schedules its own expiry repaint, whatever the
+    /// body draws, and renders as a toast.
+    #[test]
+    fn account_notice_schedules_expiry_repaint() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app_with_slots(&temp, 0);
+        app.sessions.remove(&0);
+        app.account_notice = Some((
+            "Switched to account 0.".to_string(),
+            Instant::now() + Duration::from_secs(2),
+        ));
+        let ctx = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 800.0),
+                )),
+                ..Default::default()
+            },
+            |c| app.update(c, &mut frame),
+        );
+        let delay = output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .expect("root viewport output")
+            .repaint_delay;
+        assert!(
+            delay <= Duration::from_secs(2),
+            "the notice expiry must be scheduled, got {delay:?}"
+        );
+        assert!(collect_text(&output.shapes).contains("Switched to account 0."));
     }
 }

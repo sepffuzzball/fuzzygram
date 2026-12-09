@@ -18,7 +18,7 @@
 ; session and settings.
 
 #ifndef AppVersion
-  #define AppVersion "0.1.2"
+  #define AppVersion "0.1.3"
 #endif
 #ifndef StageDir
   #define StageDir "stage"

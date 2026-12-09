@@ -28,7 +28,7 @@ use crate::telegram::model::{
     ContentKind, EmojiSpan, ForwardOrigin, ForwardOriginKind, GroupCallInfo,
     GroupCallParticipantUpdate, GroupCallVideoInfo, Message, NotificationBody,
     NotificationGroupKind, NotificationItem, ParticipantSender, RasterPreviewRef, ReplyRef,
-    ReplyResult, TgEvent, TimelineMedia, UserInfo, UserKind,
+    ReplyResult, TgEvent, TimelineMedia, UserInfo, UserKind, unread_reaction_state_from,
 };
 use crate::telegram::moderation::is_moderation_extra;
 use crate::telegram::network_stats::is_network_stats_extra;
@@ -1000,13 +1000,42 @@ pub fn parse_update(raw: &str) -> Option<TgEvent> {
                 count,
             }))
         }
-        "updateChatUnreadReactionCount" | "updateMessageUnreadReactions" => {
+        "updateChatUnreadReactionCount" => {
             let chat_id = i64_at(&v, "chat_id")?;
             let count = i64_at(&v, "unread_reaction_count")?.max(0);
             Some(TgEvent::Chat(ChatUpdate::UnreadReactionCount {
                 chat_id,
                 count,
             }))
+        }
+        // A per-message unread-reaction change. Split from the chat-level count so a
+        // visible, already-read or outgoing message can be acknowledged individually.
+        // The chat count is carried only when TDLib actually reported it (a valid count is
+        // clamped at 0; missing/malformed is `None`, never fabricated as 0), while the
+        // per-message payload is honored even without a count. If the per-message payload is
+        // unusable (missing message id / non-array `unread_reactions`) the update falls back
+        // to the prior count-only chat route; with no usable payload it is dropped.
+        "updateMessageUnreadReactions" => {
+            let chat_id = i64_at(&v, "chat_id")?;
+            let unread_reaction_count = i64_at(&v, "unread_reaction_count").map(|n| n.max(0));
+            let count_only = || {
+                unread_reaction_count
+                    .map(|count| TgEvent::Chat(ChatUpdate::UnreadReactionCount { chat_id, count }))
+            };
+            match (i64_at(&v, "message_id"), v.get("unread_reactions")) {
+                (Some(message_id), Some(unread_reactions)) if unread_reactions.is_array() => {
+                    let has_unread_reactions = unread_reactions
+                        .as_array()
+                        .is_some_and(|arr| !arr.is_empty());
+                    Some(TgEvent::MessageUnreadReactions {
+                        chat_id,
+                        message_id,
+                        has_unread_reactions,
+                        unread_reaction_count,
+                    })
+                }
+                _ => count_only(),
+            }
         }
         "updateForumTopic" => {
             // Only the authoritative unread counts are tracked; all other fields are
@@ -1787,6 +1816,7 @@ pub(crate) fn message_from(v: &Value) -> Option<Message> {
         content_file_id: primary_content_file_id(v),
         media_gate: media_gate_of(v),
         reactions,
+        unread_reaction_state: unread_reaction_state_from(v),
         poll,
         custom_emoji,
         service_notice: service_notice_of(v.get("content")),
@@ -3394,6 +3424,69 @@ mod tests {
         assert_eq!(m.via_bot_user_id, 0);
     }
     #[test]
+    fn message_from_parses_unread_reactions_state() {
+        let empty = serde_json::json!({
+            "@type":"message","id":1,"chat_id":5,"date":100,
+            "unread_reactions":[],
+            "content":{"@type":"messageText","text":{"@type":"formattedText","text":"hi"}},
+        });
+        let m = super::message_from(&empty).unwrap();
+        assert_eq!(m.unread_reaction_state, UnreadReactionState::Clear);
+        assert!(
+            m.reactions.is_none(),
+            "server reactions are not conflated with the unread-reaction marker"
+        );
+        let reacted = serde_json::json!({
+            "@type":"message","id":2,"chat_id":5,"date":100,
+            "unread_reactions":[{"@type":"unreadReaction","type":{"@type":"reactionTypeEmoji","emoji":"x"}}],
+            "content":{"@type":"messageText","text":{"@type":"formattedText","text":"hi"}},
+        });
+        let m = super::message_from(&reacted).unwrap();
+        assert_eq!(m.unread_reaction_state, UnreadReactionState::Unread);
+        // A snapshot message carrying *server* reactions (`interaction_info.reactions`)
+        // and an unread-reaction marker keeps the two fields independent: the parsed
+        // reactions are populated while the per-message unread state is derived solely
+        // from `unread_reactions`.
+        let with_reactions = serde_json::json!({
+            "@type":"message","id":5,"chat_id":5,"date":100,
+            "unread_reactions":[],
+            "interaction_info":{
+                "reactions":{
+                    "@type":"messageReactions",
+                    "reactions":[
+                        {"@type":"messageReaction","reaction":{"@type":"reactionTypeEmoji","emoji":"x"},"is_chosen":false,"total_count":1}
+                    ]
+                },
+                "view_count":0,
+                "forward_count":0,
+                "reply_info":{"reply_count":0}
+            },
+            "content":{"@type":"messageText","text":{"@type":"formattedText","text":"hi"}},
+        });
+        let m = super::message_from(&with_reactions).unwrap();
+        assert!(m.reactions.is_some(), "server reactions are parsed");
+        assert_eq!(
+            m.unread_reaction_state,
+            UnreadReactionState::Clear,
+            "the unread marker is derived from `unread_reactions`, not the server reactions"
+        );
+        // Missing field -> Unknown (a synthetic message carries no reaction metadata).
+        let missing = serde_json::json!({
+            "@type":"message","id":3,"chat_id":5,"date":100,
+            "content":{"@type":"messageText","text":{"@type":"formattedText","text":"hi"}},
+        });
+        let m = super::message_from(&missing).unwrap();
+        assert_eq!(m.unread_reaction_state, UnreadReactionState::Unknown);
+        // Malformed (non-array) field -> Unknown (fail closed).
+        let malformed = serde_json::json!({
+            "@type":"message","id":4,"chat_id":5,"date":100,
+            "unread_reactions":7,
+            "content":{"@type":"messageText","text":{"@type":"formattedText","text":"hi"}},
+        });
+        let m = super::message_from(&malformed).unwrap();
+        assert_eq!(m.unread_reaction_state, UnreadReactionState::Unknown);
+    }
+    #[test]
     fn update_message_edited_routes_edit_date() {
         let update = serde_json::json!({
             "@type":"updateMessageEdited","chat_id":5,"message_id":10,
@@ -4147,7 +4240,9 @@ mod tests {
             }))
         ));
     }
-    use crate::telegram::model::{AuthState, ChatUpdate, ContentKind, ReplyResult, UserKind};
+    use crate::telegram::model::{
+        AuthState, ChatUpdate, ContentKind, ReplyResult, UnreadReactionState, UserKind,
+    };
     #[test]
     fn new_message_text_and_int64_string_ids() {
         let raw = r#"{
@@ -4454,17 +4549,126 @@ mod tests {
         }
     }
     #[test]
-    fn parse_update_message_unread_reactions_sets_chat_count() {
+    fn parse_update_message_unread_reactions_routes_to_per_message_event() {
         let read = r#"{"@type":"updateMessageUnreadReactions","chat_id":777000123,"message_id":2097152,"unread_reactions":[],"unread_reaction_count":1}"#;
         match parse_update(read).unwrap() {
-            TgEvent::Chat(ChatUpdate::UnreadReactionCount { chat_id, count }) => {
+            TgEvent::MessageUnreadReactions {
+                chat_id,
+                message_id,
+                has_unread_reactions,
+                unread_reaction_count,
+            } => {
                 assert_eq!(chat_id, 777000123);
-                assert_eq!(count, 1);
+                assert_eq!(message_id, 2097152);
+                assert!(
+                    !has_unread_reactions,
+                    "an empty unread_reactions array carries no unread reactions"
+                );
+                assert_eq!(unread_reaction_count, Some(1));
             }
             other => panic!(
-                "expected UnreadReactionCount from updateMessageUnreadReactions, got {other:?}"
+                "expected MessageUnreadReactions from updateMessageUnreadReactions, got {other:?}"
             ),
         }
+        // A non-empty array only if it actually carries reactions; the chat count stays
+        // clamped at 0 (never negative).
+        let reacted = r#"{"@type":"updateMessageUnreadReactions","chat_id":777000123,"message_id":2097153,"unread_reactions":[{"@type":"unreadReaction","type":{"@type":"reactionTypeEmoji","emoji":"\u2764"}}],"unread_reaction_count":-3}"#;
+        match parse_update(reacted).unwrap() {
+            TgEvent::MessageUnreadReactions {
+                has_unread_reactions,
+                unread_reaction_count,
+                ..
+            } => {
+                assert!(has_unread_reactions);
+                assert_eq!(
+                    unread_reaction_count,
+                    Some(0),
+                    "a negative count clamps to 0"
+                );
+            }
+            other => panic!("expected MessageUnreadReactions, got {other:?}"),
+        }
+        // A usable per-message payload is honored even when the count is missing/malformed:
+        // the count is `None` (never fabricated as 0) but the message state still changes.
+        let no_count = r#"{"@type":"updateMessageUnreadReactions","chat_id":777000123,"message_id":2097154,"unread_reactions":[{"@type":"unreadReaction","type":{"@type":"reactionTypeEmoji","emoji":"x"}}]}"#;
+        match parse_update(no_count).unwrap() {
+            TgEvent::MessageUnreadReactions {
+                has_unread_reactions,
+                unread_reaction_count,
+                ..
+            } => {
+                assert!(has_unread_reactions);
+                assert_eq!(
+                    unread_reaction_count, None,
+                    "a missing count stays None, never fabricated as 0"
+                );
+            }
+            other => panic!("expected MessageUnreadReactions, got {other:?}"),
+        }
+        // A malformed (non-integer) count is `None` too, and never zeroes the badge.
+        let bad_count = r#"{"@type":"updateMessageUnreadReactions","chat_id":777000123,"message_id":2097155,"unread_reactions":[],"unread_reaction_count":true}"#;
+        match parse_update(bad_count).unwrap() {
+            TgEvent::MessageUnreadReactions {
+                unread_reaction_count,
+                ..
+            } => {
+                assert_eq!(
+                    unread_reaction_count, None,
+                    "a malformed count stays None, never fabricated as 0"
+                );
+            }
+            other => panic!("expected MessageUnreadReactions, got {other:?}"),
+        }
+    }
+    #[test]
+    fn parse_update_chat_unread_reaction_count_routing_is_unchanged() {
+        let direct = r#"{"@type":"updateChatUnreadReactionCount","chat_id":777000123,"unread_reaction_count":2}"#;
+        match parse_update(direct).unwrap() {
+            TgEvent::Chat(ChatUpdate::UnreadReactionCount { chat_id, count }) => {
+                assert_eq!(chat_id, 777000123);
+                assert_eq!(count, 2);
+            }
+            other => {
+                panic!("updateChatUnreadReactionCount must stay a chat-level update, got {other:?}")
+            }
+        }
+        // A missing count still drops the update (fail closed).
+        assert!(
+            parse_update(r#"{"@type":"updateChatUnreadReactionCount","chat_id":777000123}"#)
+                .is_none()
+        );
+    }
+    #[test]
+    fn parse_update_message_unread_reactions_routes_per_message_or_falls_back_to_count() {
+        // A usable per-message payload routes to the per-message event.
+        let ok = r#"{"@type":"updateMessageUnreadReactions","chat_id":5,"message_id":10,"unread_reactions":[],"unread_reaction_count":1}"#;
+        assert!(matches!(
+            parse_update(ok).unwrap(),
+            TgEvent::MessageUnreadReactions { .. }
+        ));
+        // Missing message id: the per-message payload is unusable, but the chat count is
+        // valid, so the update falls back to the prior count-only routing.
+        let no_id = r#"{"@type":"updateMessageUnreadReactions","chat_id":5,"unread_reactions":[],"unread_reaction_count":1}"#;
+        match parse_update(no_id).unwrap() {
+            TgEvent::Chat(ChatUpdate::UnreadReactionCount { chat_id, count }) => {
+                assert_eq!(chat_id, 5);
+                assert_eq!(count, 1);
+            }
+            other => panic!("expected count-only fallback for a missing message id, got {other:?}"),
+        }
+        // Malformed (non-array) unread_reactions: same count-only fallback.
+        let bad_array = r#"{"@type":"updateMessageUnreadReactions","chat_id":5,"message_id":10,"unread_reactions":7,"unread_reaction_count":1}"#;
+        match parse_update(bad_array).unwrap() {
+            TgEvent::Chat(ChatUpdate::UnreadReactionCount { chat_id, count }) => {
+                assert_eq!(chat_id, 5);
+                assert_eq!(count, 1);
+            }
+            other => panic!("expected count-only fallback for a malformed array, got {other:?}"),
+        }
+        // Neither payload usable (missing id AND missing count) -> dropped.
+        assert!(parse_update(r#"{"@type":"updateMessageUnreadReactions","chat_id":5}"#).is_none());
+        // A missing chat id -> dropped.
+        assert!(parse_update(r#"{"@type":"updateMessageUnreadReactions","message_id":10,"unread_reactions":[],"unread_reaction_count":1}"#).is_none());
     }
     #[test]
     fn parse_unread_count_update_missing_count_dropped() {

@@ -1447,7 +1447,7 @@ pub fn spawn(
 mod tests {
     use super::*;
     use crate::telegram::desktop_notify::RecordingToasts;
-    use crate::telegram::model::Message;
+    use crate::telegram::model::{Message, UnreadReactionState};
     use crate::telegram::privacy_prefs::{FilterAction, FilterRule, FilterScope, KeywordAlert};
     use crate::telegram::rich_text::{EntityKind, TextEntity};
     use std::time::Duration;
@@ -1472,6 +1472,7 @@ mod tests {
             content_file_id: None,
             media_gate: Default::default(),
             reactions: None,
+            unread_reaction_state: UnreadReactionState::Unknown,
             poll: None,
             custom_emoji: Vec::new(),
             service_notice: None,

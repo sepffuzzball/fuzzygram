@@ -1,6 +1,6 @@
 [package]
 name = "fuzzygram"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 description = "A local, per-account catalog for Telegram GIFs and stickers (metadata only)."
 license = "MIT OR Apache-2.0"
@@ -32,6 +32,7 @@ desktop = [
     "dep:zbus",
     "dep:rfd",
     "dep:getrandom",
+    "dep:chrono",
 ]
 
 [[bin]]
@@ -121,6 +122,13 @@ zbus = { version = "5", optional = true, default-features = false, features = ["
 # edge; the lockfile package list is unchanged. Optional and gated by the `desktop`
 # feature (the binary is the only consumer).
 getrandom = { version = "0.4", optional = true }
+
+# Local message-time rendering. Message bubbles display send/edit times in the
+# computer's local timezone at each instant (honouring historical and DST
+# offsets), so chrono's `clock` feature (the `Local` timezone) is enabled and
+# default features are off to keep the rest of chrono out of the tree. Optional
+# and gated by the `desktop` feature (the desktop binary is the sole consumer).
+chrono = { version = "0.4", optional = true, default-features = false, features = ["clock"] }
 
 # Native file dialogs for the own-profile photo picker. The Linux backend is the
 # XDG Desktop Portal: we disable default features (which would pull the Wayland

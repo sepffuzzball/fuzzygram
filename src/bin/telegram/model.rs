@@ -448,6 +448,48 @@ pub struct EmojiSpan {
     /// The `custom_emoji_id` to resolve (`textEntityTypeCustomEmoji.custom_emoji_id`).
     pub custom_emoji_id: i64,
 }
+/// The per-message unread-reaction tracking state, taken from TDLib's authoritative
+/// `message.unread_reactions` array (or the split `updateMessageUnreadReactions` event).
+/// This drives **only** whether a visible row is submitted to `viewMessages` to clear its
+/// unread reactions; the chat-level badge is never derived from it (that stays
+/// server-authoritative and is updated only when TDLib reports a count).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnreadReactionState {
+    /// The state is unknown: the `unread_reactions` array was absent (e.g. a synthetic
+    /// message with no reaction metadata) or malformed. Fail closed: never assumed unread.
+    Unknown,
+    /// TDLib reported an empty `unread_reactions` array: the message has no unread
+    /// reactions (already read/cleared).
+    Clear,
+    /// TDLib reported a non-empty `unread_reactions` array: the message still carries at
+    /// least one unread reaction.
+    Unread,
+    /// The host locally submitted this message to `viewMessages` to clear its unread
+    /// reactions, and is still awaiting the authoritative TDLib per-message event. It is
+    /// not re-submitted on idle frames; a subsequent `updateMessageUnreadReactions` event
+    /// supersedes this state (to `Clear` or `Unread`) and re-arms the candidate logic.
+    Acknowledging,
+}
+/// Derive the per-message unread-reaction state from a TDLib `message` object. Shared by
+/// every message parser (chat history, in-chat search, notifications) so the semantics are
+/// identical everywhere: a missing or malformed `unread_reactions` field yields
+/// [`UnreadReactionState::Unknown`]; a present-but-empty array yields
+/// [`UnreadReactionState::Clear`]; a non-empty array yields
+/// [`UnreadReactionState::Unread`]. Never fabricates `Unread` without TDLib's word.
+pub fn unread_reaction_state_from(v: &Value) -> UnreadReactionState {
+    let Some(arr) = v.get("unread_reactions") else {
+        return UnreadReactionState::Unknown;
+    };
+    if !arr.is_array() {
+        return UnreadReactionState::Unknown;
+    }
+    let arr = arr.as_array().expect("unread_reactions checked as array");
+    if arr.is_empty() {
+        UnreadReactionState::Clear
+    } else {
+        UnreadReactionState::Unread
+    }
+}
 /// A parsed message (text label only; no media decode).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Message {
@@ -481,6 +523,10 @@ pub struct Message {
     /// Server-reported reactions for this message (`interaction_info.reactions`), if present.
     /// Strictly server state: no optimistic chosen/count mutation is ever applied locally.
     pub reactions: Option<reactions::MessageReactions>,
+    /// The per-message unread-reaction tracking state, taken from TDLib's authoritative
+    /// `message.unread_reactions` array (or the split `updateMessageUnreadReactions` event).
+    /// `Unknown` for synthetic messages that carry no reaction metadata; never assumed unread.
+    pub unread_reaction_state: UnreadReactionState,
     /// The parsed poll when the message content is `messagePoll`; `None` otherwise.
     pub poll: Option<polls::Poll>,
     /// Byte ranges of custom-emoji spans in [`Message::text`] (from
@@ -1292,6 +1338,19 @@ pub enum TgEvent {
         forwards: Option<i32>,
         reply_count: Option<i32>,
     },
+    /// The authoritative per-message unread-reaction state changed for one message
+    /// (`updateMessageUnreadReactions`). Split out from the chat-level count so a visible,
+    /// already-read or outgoing message can be acknowledged without touching the chat badge.
+    /// `has_unread_reactions` is derived from the parsed `unread_reactions` array; the
+    /// `unread_reaction_count` is the server-reported chat count (clamped at 0, `None` when
+    /// TDLib omitted or malformed it), which the session stores verbatim (never optimistic,
+    /// never fabricated as 0).
+    MessageUnreadReactions {
+        chat_id: i64,
+        message_id: i64,
+        has_unread_reactions: bool,
+        unread_reaction_count: Option<i64>,
+    },
     PollUpdated(polls::Poll),
     /// The chat's default reply markup changed (`updateChatReplyMarkup`). This is
     /// the **only** authoritative source for a chat's ordinary reply keyboard.
@@ -1819,6 +1878,18 @@ impl fmt::Debug for TgEvent {
                 .field("views", views)
                 .field("forwards", forwards)
                 .field("reply_count", reply_count)
+                .finish(),
+            TgEvent::MessageUnreadReactions {
+                chat_id,
+                message_id,
+                has_unread_reactions,
+                unread_reaction_count,
+            } => f
+                .debug_struct("MessageUnreadReactions")
+                .field("chat_id", chat_id)
+                .field("message_id", message_id)
+                .field("has_unread_reactions", has_unread_reactions)
+                .field("unread_reaction_count", unread_reaction_count)
                 .finish(),
             TgEvent::PollUpdated(p) => f.debug_tuple("PollUpdated").field(p).finish(),
             TgEvent::ChatReplyMarkup {

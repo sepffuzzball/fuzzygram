@@ -28,7 +28,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::telegram::model::{ContentKind, Message, SearchPage, SearchReply};
+use crate::telegram::model::{
+    ContentKind, Message, SearchPage, SearchReply, unread_reaction_state_from,
+};
 use crate::telegram::rich;
 
 /// Monotonic `@extra` prefix dedicated to this coordinator, distinct from the
@@ -149,6 +151,7 @@ fn search_message(v: &Value) -> Option<Message> {
         content_file_id: None,
         media_gate: Default::default(),
         reactions: None,
+        unread_reaction_state: unread_reaction_state_from(v),
         poll: None,
         custom_emoji: Vec::new(),
         service_notice: None,
@@ -605,6 +608,7 @@ impl Default for SearchCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::telegram::model::UnreadReactionState;
     use serde_json::json;
 
     #[test]
@@ -778,6 +782,7 @@ mod tests {
                 content_file_id: None,
                 media_gate: Default::default(),
                 reactions: None,
+                unread_reaction_state: UnreadReactionState::Unknown,
                 poll: None,
                 custom_emoji: Vec::new(),
                 service_notice: None,
@@ -933,6 +938,7 @@ mod tests {
                     content_file_id: None,
                     media_gate: Default::default(),
                     reactions: None,
+                    unread_reaction_state: UnreadReactionState::Unknown,
                     poll: None,
                     custom_emoji: Vec::new(),
                     service_notice: None,
@@ -981,6 +987,7 @@ mod tests {
             content_file_id: None,
             media_gate: Default::default(),
             reactions: None,
+            unread_reaction_state: UnreadReactionState::Unknown,
             poll: None,
             custom_emoji: Vec::new(),
             service_notice: None,
